@@ -1344,7 +1344,9 @@ impl Shell {
             .id("mention-rows")
             .flex()
             .flex_col()
-            .max_h(px(320.))
+            // Seven rows, so the popover fits above a composer in the middle of a small window
+            // (the empty state on a 768 px screen) instead of being pushed down over it.
+            .max_h(px(224.))
             .overflow_y_scroll()
             .track_scroll(&self.mention_scroll);
         let note = |glyph: &'static str, text: String| {
