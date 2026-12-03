@@ -11,20 +11,43 @@ use std::{
 use async_channel::Receiver;
 use serde_json::{Value, json};
 
+use crate::config::{ConfigOption, Subagent};
+
+/// What the ACP connection reports to the UI. Every variant maps to a real ACP frame; nothing
+/// here is synthesised by the app.
 pub enum Event {
-    Ready(String),
+    /// `session/new` (or `session/load`) answered: the session id and its `configOptions`.
+    Ready(String, Vec<ConfigOption>),
     Permission(Permission),
-    Thinking,
+    /// `agent_thought_chunk` text.
+    Thought(String),
+    /// `agent_message_chunk` text.
     Text(String),
-    Tool {
-        id: String,
-        title: Option<String>,
-        status: Option<String>,
-        output: String,
-    },
+    /// `tool_call` / `tool_call_update`: omitted fields stay `None` (a patch).
+    Tool(ToolPatch),
+    /// `config_option_update`, or the answer to `session/set_config_option`.
+    Config(Vec<ConfigOption>),
+    /// `session/set_config_option` failed.
+    ConfigError(String),
+    /// `session_info_update` with a prime-agent `subagents` roster row.
+    Subagents(Vec<Subagent>),
+    /// `session_info_update` with prime-agent quiescence counts.
+    Outstanding(u64),
     Finished(String),
     PromptError(String),
     Disconnected(String),
+}
+
+/// One `tool_call` / `tool_call_update`, as a patch over the call with that id.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct ToolPatch {
+    pub id: String,
+    pub title: Option<String>,
+    pub kind: Option<String>,
+    pub status: Option<String>,
+    pub raw_input: Option<Value>,
+    pub locations: Vec<String>,
+    pub output: String,
 }
 
 pub struct Permission {
@@ -83,6 +106,7 @@ enum Message {
     Prompt(Vec<Value>),
     Permission(Value, Option<String>),
     Cancel,
+    SetConfig(String, String),
     Close,
     Frame(Value),
     Closed,
@@ -115,6 +139,11 @@ impl Agent {
 
     pub fn permission(&self, id: Value, option: Option<String>) -> bool {
         self.0.send(Message::Permission(id, option)).is_ok()
+    }
+
+    /// `session/set_config_option` with an opaque value from the option's own list.
+    pub fn set_config(&self, config_id: String, value: String) -> bool {
+        self.0.send(Message::SetConfig(config_id, value)).is_ok()
     }
 }
 
@@ -221,6 +250,7 @@ fn run(
     let mut active = None;
     let mut prompt_capabilities = Value::Null;
     let mut permissions = Vec::new();
+    let mut config_requests = Vec::new();
 
     loop {
         let wait = deadline.map_or(Duration::from_secs(3600), |deadline| {
@@ -268,6 +298,18 @@ fn run(
                     send(&mut input, &permission_response(&id, option.as_deref()))?;
                 }
             }
+            Message::SetConfig(config_id, value) => {
+                if let Some(id) = &session {
+                    send(
+                        &mut input,
+                        &json!({"jsonrpc":"2.0","id":next_id,"method":"session/set_config_option",
+                        "params":{"sessionId":id,"configId":config_id,"value":value}}),
+                    )?;
+                    config_requests.push(next_id);
+                    next_id += 1;
+                }
+                continue;
+            }
             Message::Cancel => {
                 for permission in permissions.drain(..) {
                     send(&mut input, &permission_response(&permission, None))?;
@@ -303,11 +345,21 @@ fn run(
                             )?;
                         }
                     } else if method == "session/update"
-                        && active.is_some()
                         && frame["params"]["sessionId"].as_str() == session.as_deref()
-                        && let Some(event) = update(&frame["params"]["update"])
+                        && session.is_some()
                     {
-                        emit(event)?;
+                        let value = &frame["params"]["update"];
+                        // Turn output only while a prompt runs; session-scoped updates (pickers,
+                        // subagent roster) at any time.
+                        let session_scoped = matches!(
+                            value["sessionUpdate"].as_str(),
+                            Some("config_option_update" | "session_info_update")
+                        );
+                        if active.is_some() || session_scoped {
+                            for event in updates(value) {
+                                emit(event)?;
+                            }
+                        }
                     }
                     continue;
                 }
@@ -354,7 +406,18 @@ fn run(
                         };
                         session = Some(id.clone());
                         deadline = None;
-                        emit(Event::Ready(id))?;
+                        let config = ConfigOption::parse_list(&frame["result"]["configOptions"]);
+                        emit(Event::Ready(id, config))?;
+                    }
+                    Some(id) if config_requests.contains(&id) => {
+                        config_requests.retain(|pending| *pending != id);
+                        if let Some(message) = error {
+                            emit(Event::ConfigError(message.into()))?;
+                        } else {
+                            emit(Event::Config(ConfigOption::parse_list(
+                                &frame["result"]["configOptions"],
+                            )))?;
+                        }
                     }
                     Some(id) if active == Some(id) => {
                         for permission in permissions.drain(..) {
@@ -417,26 +480,74 @@ fn permission_response(id: &Value, option: Option<&str>) -> Value {
     json!({"jsonrpc":"2.0","id":id,"result":{"outcome":outcome}})
 }
 
+/// The namespace of prime-agent's `_meta` payloads.
+const META: &str = "ai.primeintellect.prime-agent";
+
+#[cfg(test)]
 fn update(value: &Value) -> Option<Event> {
+    updates(value).into_iter().next()
+}
+
+/// Maps one `session/update` payload to UI events (a `session_info_update` can carry several).
+pub fn updates(value: &Value) -> Vec<Event> {
     let text = |key: &str| value[key].as_str().map(str::to_owned);
-    match value["sessionUpdate"].as_str()? {
-        "agent_thought_chunk" => Some(Event::Thinking),
+    let Some(kind) = value["sessionUpdate"].as_str() else {
+        return Vec::new();
+    };
+    match kind {
+        "agent_thought_chunk" => value["content"]["text"]
+            .as_str()
+            .map(|text| Event::Thought(text.into()))
+            .into_iter()
+            .collect(),
         "agent_message_chunk" => value["content"]["text"]
             .as_str()
-            .map(|text| Event::Text(text.into())),
-        "tool_call" | "tool_call_update" => Some(Event::Tool {
-            id: text("toolCallId")?,
-            title: text("title"),
-            status: text("status"),
-            output: value["content"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|part| part["content"]["text"].as_str())
-                .collect::<Vec<_>>()
-                .join("\n"),
-        }),
-        _ => None,
+            .map(|text| Event::Text(text.into()))
+            .into_iter()
+            .collect(),
+        "tool_call" | "tool_call_update" => {
+            let Some(id) = text("toolCallId") else {
+                return Vec::new();
+            };
+            vec![Event::Tool(ToolPatch {
+                id,
+                title: text("title"),
+                kind: text("kind"),
+                status: text("status"),
+                raw_input: value.get("rawInput").filter(|v| !v.is_null()).cloned(),
+                locations: value["locations"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|location| location["path"].as_str().map(str::to_owned))
+                    .collect(),
+                output: value["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|part| part["content"]["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            })]
+        }
+        "config_option_update" => vec![Event::Config(ConfigOption::parse_list(
+            &value["configOptions"],
+        ))],
+        "session_info_update" => {
+            let meta = &value["_meta"][META];
+            let mut events = Vec::new();
+            if let Some(rows) = meta["subagents"].as_array() {
+                let rows: Vec<Subagent> = rows.iter().filter_map(Subagent::parse).collect();
+                if !rows.is_empty() {
+                    events.push(Event::Subagents(rows));
+                }
+            }
+            if let Some(n) = meta["quiescence"]["outstandingSubagents"].as_u64() {
+                events.push(Event::Outstanding(n));
+            }
+            events
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -449,7 +560,7 @@ mod tests {
         let frame = json!({"sessionUpdate":"tool_call_update","toolCallId":"1",
             "content":[{"type":"content","content":{"type":"text","text":"result"}}]});
         assert!(
-            matches!(update(&frame), Some(Event::Tool { id, title:None, status:None, output })
+            matches!(update(&frame), Some(Event::Tool(ToolPatch { id, title: None, status: None, output, .. }))
             if id == "1" && output == "result")
         );
     }

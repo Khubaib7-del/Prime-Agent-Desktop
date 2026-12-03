@@ -18,6 +18,7 @@ const DIFF_LIMIT: u64 = 96 * 1024;
 pub struct Attachment {
     pub path: PathBuf,
     pub name: String,
+    #[allow(dead_code)]
     pub size: usize,
     pub content: Value,
 }
