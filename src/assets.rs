@@ -1,5 +1,6 @@
-//! App assets: the Lucide outline icons and the Prime Agent mark (embedded), with Oxyn's brand
-//! marks behind them so `brand/<id>.svg` keeps resolving for model logos.
+//! App assets: Hugeicons stroke-rounded icons (MIT), the Prime Agent butterfly and the working
+//! pulse diamonds (embedded), with Oxyn's brand marks behind them so `brand/<id>.svg` keeps
+//! resolving for model logos.
 
 use std::borrow::Cow;
 
@@ -15,6 +16,7 @@ macro_rules! icons {
 }
 
 icons!(
+    "add-circle",
     "arrow-down",
     "arrow-up",
     "arrow-up-right",
@@ -30,8 +32,10 @@ icons!(
     "circle-alert",
     "clock",
     "code",
+    "command",
     "copy",
     "cpu",
+    "crop",
     "ellipsis",
     "external-link",
     "file",
@@ -70,20 +74,29 @@ icons!(
     "sun",
     "terminal",
     "trash-2",
+    "undo",
     "user",
     "wrench",
     "x",
 );
 
-const PRIME_MARK: &[u8] = include_bytes!("../assets/brand/prime-mark.svg");
+const BRAND: &[(&str, &[u8])] = &[
+    ("brand/prime-mark.svg", include_bytes!("../assets/brand/prime-mark.svg")),
+    ("brand/diamond.svg", include_bytes!("../assets/brand/diamond.svg")),
+    ("brand/diamond-outline.svg", include_bytes!("../assets/brand/diamond-outline.svg")),
+    ("brand/diamond-dot.svg", include_bytes!("../assets/brand/diamond-dot.svg")),
+];
 
-/// Serves `icons/<name>.svg`, `brand/prime-mark.svg`, then Oxyn's brand marks.
+/// The butterfly's width over its height (the cropped mark's viewBox, 178 x 114).
+pub const MARK_ASPECT: f32 = 178. / 114.;
+
+/// Serves `icons/<name>.svg`, the app's `brand/*.svg`, then Oxyn's brand marks.
 pub struct Assets;
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        if path == "brand/prime-mark.svg" {
-            return Ok(Some(Cow::Borrowed(PRIME_MARK)));
+        if let Some((_, bytes)) = BRAND.iter().find(|(p, _)| *p == path) {
+            return Ok(Some(Cow::Borrowed(*bytes)));
         }
         if let Some(name) = path
             .strip_prefix("icons/")
@@ -103,6 +116,7 @@ impl AssetSource for Assets {
             .map(|(n, _)| SharedString::from(format!("icons/{n}.svg")))
             .filter(|p| p.starts_with(path))
             .collect();
+        all.extend(BRAND.iter().map(|(p, _)| SharedString::from(*p)).filter(|p| p.starts_with(path)));
         all.extend(BrandAssets.list(path)?);
         Ok(all)
     }
@@ -123,11 +137,12 @@ pub fn icon(name: &'static str, size: f32, color: Hsla) -> Svg {
         .text_color(color)
 }
 
-/// The Prime Agent mark.
-pub fn prime_mark(size: f32, color: Hsla) -> impl IntoElement {
+/// The Prime Agent butterfly, `height` px tall (it is wider than tall).
+pub fn prime_mark(height: f32, color: Hsla) -> impl IntoElement {
     svg()
         .path("brand/prime-mark.svg")
-        .size(px(size))
+        .w(px(height * MARK_ASPECT))
+        .h(px(height))
         .flex_none()
         .text_color(color)
 }
@@ -142,7 +157,10 @@ mod tests {
             let bytes = Assets.load(&format!("icons/{name}.svg")).unwrap().unwrap();
             assert!(std::str::from_utf8(&bytes).unwrap().contains("<svg"));
         }
-        assert!(Assets.load("brand/prime-mark.svg").unwrap().is_some());
+        for (path, _) in BRAND {
+            let bytes = Assets.load(path).unwrap().unwrap();
+            assert!(std::str::from_utf8(&bytes).unwrap().contains("currentColor"));
+        }
         assert!(Assets.load("icons/does-not-exist.svg").unwrap().is_none());
     }
 }
