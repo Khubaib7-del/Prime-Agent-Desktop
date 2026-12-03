@@ -130,7 +130,8 @@ pub fn has_icon(name: &str) -> bool {
 }
 
 /// An outline icon `size` px square in `color`.
-pub fn icon(name: &'static str, size: f32, color: Hsla) -> Svg {
+pub fn icon(name: impl AsRef<str>, size: f32, color: Hsla) -> Svg {
+    let name = name.as_ref();
     debug_assert!(has_icon(name), "missing icon {name}");
     svg()
         .path(SharedString::from(format!("icons/{name}.svg")))

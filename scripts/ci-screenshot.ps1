@@ -1,10 +1,13 @@
 # Launches the built app with no Prime Agent binary (the shell opens in its idle, empty state),
 # maximizes its window, captures the primary screen to screenshot.png and closes the app.
-# Used by the Windows CI job; runs locally too: pwsh scripts/ci-screenshot.ps1
+# -Open palette | mention[:query] sets PRIME_DESKTOP_OPEN so the command palette or the @ popover
+# is open in the capture.
+# Used by the Windows CI job; runs locally too: pwsh scripts/ci-screenshot.ps1 [-Open palette]
 param(
   [string]$Exe = "target/debug/prime-agent-desktop.exe",
   [string]$Out = "screenshot.png",
-  [int]$Wait = 10
+  [int]$Wait = 10,
+  [string]$Open = ""
 )
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.Windows.Forms
@@ -20,6 +23,7 @@ public static class Win32 {
 "@
 [Win32]::SetProcessDPIAware() | Out-Null
 $env:PRIME_AGENT_PATH = "prime-agent-missing.exe"
+if ($Open) { $env:PRIME_DESKTOP_OPEN = $Open } else { Remove-Item Env:PRIME_DESKTOP_OPEN -ErrorAction SilentlyContinue }
 $app = Start-Process -FilePath $Exe -PassThru
 try {
   Start-Sleep -Seconds $Wait

@@ -10,7 +10,9 @@ mod conversation;
 mod flight;
 mod input;
 mod markdown;
+mod mention;
 mod motion;
+mod palette;
 mod session;
 mod shell;
 mod splash;
@@ -23,6 +25,7 @@ fn main() {
         .with_assets(assets::Assets)
         .run(|cx: &mut App| {
             input::bind_keys(cx);
+            oxyn_gpui::bind_ime_keys(cx);
             cx.bind_keys([
                 KeyBinding::new("ctrl-n", shell::NewSession, Some("PrimeDesktop")),
                 KeyBinding::new("ctrl-o", shell::OpenWorkspace, Some("PrimeDesktop")),
@@ -31,6 +34,12 @@ fn main() {
                 KeyBinding::new("ctrl-alt-b", shell::ToggleRightPane, Some("PrimeDesktop")),
                 KeyBinding::new("ctrl-shift-l", shell::ToggleTheme, Some("PrimeDesktop")),
                 KeyBinding::new("escape", shell::StopRun, Some("PrimeDesktop")),
+                KeyBinding::new("ctrl-k", shell::OpenPalette, Some("PrimeDesktop")),
+                KeyBinding::new("up", shell::PaletteUp, Some("CommandPalette")),
+                KeyBinding::new("down", shell::PaletteDown, Some("CommandPalette")),
+                KeyBinding::new("tab", shell::PaletteNextGroup, Some("CommandPalette")),
+                KeyBinding::new("shift-tab", shell::PalettePreviousGroup, Some("CommandPalette")),
+                KeyBinding::new("escape", shell::ClosePalette, Some("CommandPalette")),
             ]);
             let preferred = size(px(1280.), px(820.));
             let window_size = cx.primary_display().map_or(preferred, |display| {

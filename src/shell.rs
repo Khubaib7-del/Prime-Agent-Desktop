@@ -4,25 +4,29 @@
 //! visible agent state comes from an ACP event (`crate::agent::Event`).
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use gpui::{
     AnyElement, AnyView, App, ClickEvent, Context, Div, ElementId, Entity, ExternalPaths,
-    FocusHandle, Focusable, FollowMode, FontWeight, IntoElement, ListAlignment, ListState,
-    PathPromptOptions, Render, Stateful, WeakEntity, Window, anchored, deferred, div, list,
-    prelude::*, px,
+    FocusHandle, Focusable, FollowMode, FontWeight, HighlightStyle, IntoElement, ListAlignment,
+    ListState, PathPromptOptions, Render, ScrollHandle, SharedString, Stateful, StyledText,
+    WeakEntity, Window, anchored, deferred, div, list, prelude::*, px,
 };
 use oxyn_core::{
     AgentState, ClockMs,
-    primitives::layout::{Tab, Tabs},
+    composer::parts::{Trigger, active_token},
+    primitives::{
+        command::PaletteKey,
+        layout::{Tab, Tabs},
+    },
     run::{AgentNode, CancelledBy, RunGraph, Target, ToolCall, ToolCallState, ToolErrorKind, ToolKind, TreeVariant},
     text::{Shimmer, ShimmerVariant, TimerView},
 };
-use oxyn_gpui::{ShimmerText, SubagentTreeEl, TabsEl, TimerText, ToolCallRowEl};
+use oxyn_gpui::{ImeEvent, ImeInput, ShimmerText, SubagentTreeEl, TabsEl, TimerText, ToolCallRowEl};
 
 use crate::{
     agent::{Agent, Event, Permission},
@@ -30,9 +34,12 @@ use crate::{
     clock,
     config::{Pickers, split_provider},
     conversation::{Conversation, Step, Tool, groups, summary},
-    input::{PromptEvent, PromptInput},
+    input::{PopupKey, PromptEvent, PromptInput},
     flight::{self, Flight, Pose},
-    markdown, motion,
+    markdown,
+    mention::{self, Mention},
+    motion::{self, Reveal},
+    palette::{self, CommandPalette},
     session::History,
     splash, stream,
     theme::{self, Palette, radius, text},
@@ -48,7 +55,13 @@ gpui::actions!(
         ToggleSidebar,
         ToggleRightPane,
         StopRun,
-        ToggleTheme
+        ToggleTheme,
+        OpenPalette,
+        PaletteUp,
+        PaletteDown,
+        PaletteNextGroup,
+        PalettePreviousGroup,
+        ClosePalette
     ]
 );
 
@@ -63,6 +76,11 @@ const FLIGHT_SEED: u64 = 0x5052_494D_4501;
 const TRAIL_TAIL: usize = 40;
 /// Most ACP events applied in one update (one redraw); the rest wait for the next.
 const EVENT_BATCH: usize = 512;
+
+/// A workspace's file index is rebuilt (in the background) when the popover opens after this.
+const INDEX_FRESH: Duration = Duration::from_secs(20);
+/// Rows the `@` popover ranks and shows.
+const MENTION_ROWS: usize = 40;
 
 const PLACEHOLDER_NEW: &str = "Ask Prime Agent to work on this folder";
 const PLACEHOLDER_FOLLOW: &str = "Press ↑ to recall previous messages";
@@ -108,6 +126,21 @@ pub struct Shell {
     /// the empty state is off screen, so it resumes without a jump).
     flight: Flight,
     flight_ms: Option<u64>,
+    /// The Ctrl+K command palette while it is open (or fading out), its query field, its
+    /// open / close motion and its row scroller.
+    commands: Option<CommandPalette>,
+    commands_input: Entity<ImeInput>,
+    commands_reveal: Reveal,
+    commands_scroll: ScrollHandle,
+    /// The `@` popover while the caret is in a mention token.
+    mention_popup: Option<MentionPopup>,
+    mention_reveal: Reveal,
+    mention_scroll: ScrollHandle,
+    /// Escape closed the popover for the token starting here; it stays closed until the token
+    /// changes.
+    mention_dismissed: Option<usize>,
+    /// File indexes by workspace folder.
+    indexes: HashMap<PathBuf, IndexState>,
 }
 
 struct Session {
@@ -123,8 +156,26 @@ struct Session {
     sent: Vec<String>,
     recall: Option<usize>,
     attachments: Vec<Attachment>,
+    /// Files and folders picked from the `@` popover (sent while their chip is in the draft).
+    mentions: Vec<Mention>,
     status: Option<String>,
     permissions: Vec<Permission>,
+}
+
+enum IndexState {
+    /// A walk is running; the index it replaces (if any) stays usable meanwhile.
+    Loading(Option<Arc<mention::Index>>),
+    Ready(Arc<mention::Index>, Instant),
+}
+
+struct MentionPopup {
+    /// Byte offset of the `@` in the draft.
+    start: usize,
+    query: String,
+    active: usize,
+    matches: Vec<mention::Match>,
+    /// `None` while the first walk of this folder runs.
+    index: Option<Arc<mention::Index>>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -155,6 +206,7 @@ impl Session {
             sent,
             recall: None,
             attachments: Vec::new(),
+            mentions: Vec::new(),
             status: None,
             permissions: Vec::new(),
         }
@@ -182,6 +234,13 @@ impl Shell {
         let handle = draft.read(cx).focus_handle().clone();
         window.focus(&handle, cx);
         cx.subscribe_in(&draft, window, Self::prompt_event).detach();
+        let commands_input = cx.new(|cx| {
+            let mut input = ImeInput::new(cx, "Type a command or search sessions");
+            input.set_bare(true);
+            input.set_theme(palette.theme, cx);
+            input
+        });
+        cx.subscribe_in(&commands_input, window, Self::palette_input_event).detach();
         let (mut history, storage_error) = match History::read_all() {
             Ok(history) => (history, None),
             Err(error) => (Vec::new(), Some(format!("History · {error}"))),
@@ -212,10 +271,35 @@ impl Shell {
             last_tick_s: 0,
             flight: Flight::new(FLIGHT_SEED),
             flight_ms: None,
+            commands: None,
+            commands_input,
+            commands_reveal: Reveal::new(motion::reduced()),
+            commands_scroll: ScrollHandle::new(),
+            mention_popup: None,
+            mention_reveal: Reveal::new(motion::reduced()),
+            mention_scroll: ScrollHandle::new(),
+            mention_dismissed: None,
+            indexes: HashMap::new(),
         };
         shell.connect(active, cx);
         Self::start_ticker(cx);
+        Self::open_on_start(window, cx);
         shell
+    }
+
+    /// `PRIME_DESKTOP_OPEN=palette` opens the command palette at launch, and
+    /// `PRIME_DESKTOP_OPEN=mention[:query]` types `@query` into the composer so the `@` popover
+    /// opens over the launch folder. CI uses these for its screenshots.
+    fn open_on_start(window: &mut Window, cx: &mut Context<Self>) {
+        let Ok(open) = std::env::var("PRIME_DESKTOP_OPEN") else { return };
+        cx.defer_in(window, move |shell, window, cx| {
+            if open == "palette" {
+                shell.open_palette(window, cx);
+            } else if let Some(query) = open.strip_prefix("mention") {
+                let text = format!("@{}", query.trim_start_matches(':'));
+                shell.draft.update(cx, |input, cx| input.insert(&text, window, cx));
+            }
+        });
     }
 
     fn session(&self) -> &Session {
@@ -354,8 +438,11 @@ impl Shell {
         self.sessions[self.active].draft = self.draft.read(cx).text().to_owned();
         self.active = index;
         self.menu = None;
+        self.close_mentions(cx);
+        self.mention_dismissed = None;
         let next = self.session();
         let draft = next.draft.clone();
+        let chips: Vec<String> = next.mentions.iter().map(Mention::token).collect();
         let placeholder = if next.conversation.turns.is_empty() {
             PLACEHOLDER_NEW
         } else {
@@ -363,6 +450,7 @@ impl Shell {
         };
         next.list.set_follow_mode(FollowMode::Tail);
         self.draft.update(cx, |input, cx| {
+            input.set_chips(chips, cx);
             input.set_text(&draft, cx);
             input.set_placeholder(placeholder, cx);
         });
@@ -400,7 +488,21 @@ impl Shell {
     ) {
         match event {
             PromptEvent::Submit => self.send(window, cx),
-            PromptEvent::Changed => cx.notify(),
+            PromptEvent::Changed | PromptEvent::Moved => {
+                if *event == PromptEvent::Changed {
+                    // A dismissed token stays dismissed only while it is the one being typed.
+                    let caret = self.draft.read(cx).caret();
+                    let text = self.draft.read(cx).text().to_owned();
+                    if self.mention_dismissed.is_some()
+                        && active_token(&text, caret).map(|(_, start, _)| start) != self.mention_dismissed
+                    {
+                        self.mention_dismissed = None;
+                    }
+                }
+                self.refresh_mentions(cx);
+                cx.notify()
+            }
+            PromptEvent::Popup(key) => self.mention_key(*key, window, cx),
             PromptEvent::RecallPrevious | PromptEvent::RecallNext => {
                 let previous = *event == PromptEvent::RecallPrevious;
                 let session = &mut self.sessions[self.active];
@@ -463,6 +565,10 @@ impl Shell {
                 .iter()
                 .map(|attachment| attachment.content.clone()),
         );
+        // Mentions whose chip is still in the prompt: embedded text when the agent takes
+        // embedded context, links otherwise (ACP `resource` / `resource_link`).
+        let embeds = session.agent.as_ref().is_some_and(Agent::embeds_context);
+        content.extend(mention::blocks(&prompt, &session.mentions, embeds));
         let names = session
             .attachments
             .iter()
@@ -481,8 +587,12 @@ impl Shell {
             .is_some_and(|agent| agent.prompt(content))
         {
             session.attachments.clear();
+            session.mentions.clear();
             session.status = None;
+            self.mention_popup = None;
             self.draft.update(cx, |draft, cx| {
+                draft.set_popup(false);
+                draft.set_chips(Vec::new(), cx);
                 draft.set_text("", cx);
                 draft.set_placeholder(PLACEHOLDER_FOLLOW, cx);
             });
@@ -730,7 +840,647 @@ impl Shell {
         };
         let palette = self.palette;
         self.draft.update(cx, |input, cx| input.set_palette(palette, cx));
+        self.commands_input.update(cx, |input, cx| input.set_theme(palette.theme, cx));
         cx.notify();
+    }
+
+    // ── command palette ──
+
+    fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picker_open {
+            return;
+        }
+        let session = self.session();
+        let sessions = self
+            .sessions
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(i, s)| *i != self.active && !s.conversation.turns.is_empty())
+            .map(|(i, s)| {
+                let folder = s.history.workspace.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                (i, s.title(), folder)
+            })
+            .collect();
+        self.commands = Some(CommandPalette::new(palette::Context {
+            busy: session.conversation.busy,
+            can_attach: !session.conversation.busy && session.attachments.len() < MAX_ATTACHMENTS,
+            dark: self.palette.dark,
+            sidebar_open: self.sidebar.open,
+            pane_open: self.details.open,
+            sessions,
+        }));
+        self.commands_reveal.set(true, Instant::now());
+        self.commands_scroll.set_offset(gpui::point(px(0.), px(0.)));
+        self.menu = None;
+        self.close_mentions(cx);
+        let theme = self.palette.theme;
+        self.commands_input.update(cx, |input, cx| {
+            input.set_text("", cx);
+            input.set_theme(theme, cx);
+        });
+        let handle = self.commands_input.read(cx).focus().clone();
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    /// Starts the close; the overlay is dropped in `render` once it has faded out.
+    fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.commands.is_none() || !self.commands_reveal.shown() {
+            return;
+        }
+        self.commands_reveal.set(false, Instant::now());
+        let handle = self.draft.read(cx).focus_handle().clone();
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    /// The palette is open and taking input (not fading out).
+    fn palette_live(&self) -> bool {
+        self.commands.is_some() && self.commands_reveal.shown()
+    }
+
+    fn palette_input_event(
+        &mut self,
+        input: &Entity<ImeInput>,
+        event: &ImeEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.palette_live() {
+            return;
+        }
+        match event {
+            ImeEvent::Changed => {
+                let query = input.read(cx).text().to_owned();
+                if let Some(commands) = &mut self.commands {
+                    commands.set_query(&query);
+                }
+                self.commands_scroll.set_offset(gpui::point(px(0.), px(0.)));
+                cx.notify();
+            }
+            ImeEvent::Enter { .. } => self.palette_key(PaletteKey::Enter, window, cx),
+            _ => {}
+        }
+    }
+
+    fn palette_key(&mut self, key: PaletteKey, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.palette_live() {
+            return;
+        }
+        let outcome = match &mut self.commands {
+            Some(commands) => commands.key(key, clock::now()),
+            None => return,
+        };
+        self.palette_result(outcome, window, cx);
+    }
+
+    /// Scrolls the active row into view (rows sit between their section headings).
+    fn reveal_active_command(&self) {
+        let Some(commands) = &self.commands else { return };
+        let active = commands.model.active;
+        let mut seen = 0;
+        for (n, section) in commands.sections().iter().enumerate() {
+            if active < seen + section.rows.len() {
+                self.commands_scroll.scroll_to_item(active + n + 1);
+                return;
+            }
+            seen += section.rows.len();
+        }
+    }
+
+    fn palette_result(&mut self, outcome: palette::Outcome, window: &mut Window, cx: &mut Context<Self>) {
+        let run = match outcome {
+            palette::Outcome::Stay => {
+                self.reveal_active_command();
+                cx.notify();
+                return;
+            }
+            palette::Outcome::Close => {
+                self.close_palette(window, cx);
+                return;
+            }
+            palette::Outcome::Run(run) => run,
+        };
+        self.close_palette(window, cx);
+        match run {
+            palette::Run::NewSession => {
+                let workspace = self.session().history.workspace.clone();
+                self.new_session(workspace, window, cx)
+            }
+            palette::Run::OpenFolder => self.choose_paths(true, window, cx),
+            palette::Run::AttachFiles => self.choose_paths(false, window, cx),
+            palette::Run::MentionFile => {
+                self.draft.update(cx, |input, cx| {
+                    let caret = input.caret();
+                    let text = input.text();
+                    // Start a new word so the trigger is recognised.
+                    let spaced = caret > 0 && !text[..caret].ends_with(char::is_whitespace);
+                    input.insert(if spaced { " @" } else { "@" }, window, cx);
+                });
+            }
+            palette::Run::ToggleSidebar => {
+                self.sidebar.toggle(Instant::now());
+                cx.notify();
+            }
+            palette::Run::TogglePane => self.toggle_details(cx),
+            palette::Run::ShowReview | palette::Run::ShowSubagents => {
+                self.right_tab = if run == palette::Run::ShowReview { RightTab::Review } else { RightTab::Subagents };
+                if self.details.open {
+                    self.refresh_changes(cx);
+                } else {
+                    self.toggle_details(cx);
+                }
+            }
+            palette::Run::RevealFolder => {
+                let folder = self.session().history.workspace.clone();
+                cx.reveal_path(&folder);
+            }
+            palette::Run::ToggleTheme => self.toggle_theme(cx),
+            palette::Run::Stop => self.stop(cx),
+            palette::Run::Session(index) if index < self.sessions.len() => self.select(index, window, cx),
+            palette::Run::Session(_) => {}
+        }
+    }
+
+    fn palette_overlay(&self, now: Instant, cx: &Context<Self>) -> Option<AnyElement> {
+        let commands = self.commands.as_ref()?;
+        let model = &commands.model;
+        let (shown, _) = self.commands_reveal.value(now);
+        let p = self.palette;
+        let mut rows = div()
+            .id("palette-rows")
+            .flex()
+            .flex_col()
+            .p(px(6.))
+            .max_h(px(380.))
+            .overflow_y_scroll()
+            .track_scroll(&self.commands_scroll);
+        let mut flat = 0usize;
+        let sections = commands.sections();
+        if sections.is_empty() {
+            rows = rows.child(
+                div()
+                    .h(px(64.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(p.subtle)
+                    .child("No matching commands or sessions"),
+            );
+        }
+        for section in sections {
+            rows = rows.child(
+                div()
+                    .px(px(10.))
+                    .pt(px(8.))
+                    .pb(px(4.))
+                    .text_size(px(text::FOOTNOTE))
+                    .text_color(p.subtle)
+                    .child(section.label.clone()),
+            );
+            for (item, hit) in section.rows {
+                let row = flat;
+                flat += 1;
+                let command = &model.items[item];
+                let active = model.active == row;
+                let glyph = command.icon.clone().unwrap_or_default();
+                let label: SharedString = command.label.clone().into();
+                let highlights = palette::byte_ranges(&label, &hit.ranges).into_iter().map(|range| {
+                    (
+                        range,
+                        HighlightStyle {
+                            font_weight: Some(FontWeight::SEMIBOLD),
+                            ..Default::default()
+                        },
+                    )
+                });
+                rows = rows.child(
+                    div()
+                        .id(("palette-row", row))
+                        .h(px(36.))
+                        .px(px(10.))
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(10.))
+                        .rounded(px(8.))
+                        .when(active, |r| r.bg(p.hover))
+                        .cursor_pointer()
+                        .child(
+                            div()
+                                .size(px(16.))
+                                .flex_none()
+                                .when(crate::assets::has_icon(&glyph), |slot| {
+                                    slot.child(icon(&glyph, 16., if active { p.fg } else { p.muted }))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(StyledText::new(label.clone()).with_highlights(highlights)),
+                        )
+                        .when_some(command.hint.clone(), |r, hint| {
+                            r.child(div().max_w(px(160.)).truncate().text_size(px(text::FOOTNOTE)).text_color(p.subtle).child(hint))
+                        })
+                        .when_some(command.shortcut.clone(), |r, keys| {
+                            r.child(
+                                div()
+                                    .flex_none()
+                                    .px(px(6.))
+                                    .h(px(20.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(5.))
+                                    .border_1()
+                                    .border_color(p.hairline)
+                                    .text_size(px(text::FOOTNOTE))
+                                    .text_color(p.subtle)
+                                    .child(keys),
+                            )
+                        })
+                        .on_mouse_move(cx.listener(move |shell, _, _, cx| {
+                            if let Some(palette) = &mut shell.commands
+                                && palette.model.active != row
+                            {
+                                palette.model.hover(row);
+                                cx.notify();
+                            }
+                        }))
+                        .on_click(cx.listener(move |shell, _, window, cx| {
+                            if !shell.palette_live() {
+                                return;
+                            }
+                            let outcome = match &mut shell.commands {
+                                Some(palette) => palette.click(item, clock::now()),
+                                None => return,
+                            };
+                            shell.palette_result(outcome, window, cx);
+                        })),
+                );
+            }
+        }
+        let footer = div()
+            .h(px(34.))
+            .px(px(14.))
+            .flex()
+            .items_center()
+            .gap(px(14.))
+            .border_t_1()
+            .border_color(p.hairline)
+            .text_size(px(text::FOOTNOTE))
+            .text_color(p.subtle)
+            .child(key_hint(p, "↑↓", "Navigate"))
+            .child(key_hint(p, "Enter", "Run"))
+            .child(key_hint(p, "Tab", "Next group"))
+            .child(div().flex_1())
+            .child(key_hint(p, "Esc", "Close"));
+        let panel = div()
+            .id("palette")
+            .key_context("CommandPalette")
+            .w(px(580.))
+            .max_w(relative_px(0.9))
+            .flex()
+            .flex_col()
+            .rounded(px(radius::COMPOSER))
+            .bg(p.raised)
+            .border_1()
+            .border_color(p.border)
+            .shadow_lg()
+            .overflow_hidden()
+            .text_size(px(text::UI))
+            .text_color(p.fg)
+            .opacity(shown)
+            .mt(px(10. * (1. - shown)))
+            .on_action(cx.listener(|shell, _: &PaletteUp, window, cx| shell.palette_key(PaletteKey::Up, window, cx)))
+            .on_action(cx.listener(|shell, _: &PaletteDown, window, cx| shell.palette_key(PaletteKey::Down, window, cx)))
+            .on_action(cx.listener(|shell, _: &PaletteNextGroup, window, cx| shell.palette_key(PaletteKey::Tab, window, cx)))
+            .on_action(cx.listener(|shell, _: &PalettePreviousGroup, window, cx| {
+                shell.palette_key(PaletteKey::ShiftTab, window, cx)
+            }))
+            .on_action(cx.listener(|shell, _: &ClosePalette, window, cx| shell.close_palette(window, cx)))
+            .on_mouse_down_out(cx.listener(|shell, _, window, cx| shell.close_palette(window, cx)))
+            .child(
+                div()
+                    .h(px(50.))
+                    .px(px(14.))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .border_b_1()
+                    .border_color(p.hairline)
+                    .child(icon("search", 17., p.muted))
+                    .child(div().flex_1().min_w_0().text_size(px(15.)).child(self.commands_input.clone())),
+            )
+            .child(rows)
+            .child(footer);
+        Some(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .flex()
+                .justify_center()
+                .items_start()
+                .pt(px(72.))
+                .bg(gpui::black().opacity(shown * if p.dark { 0.35 } else { 0.12 }))
+                .occlude()
+                .child(panel)
+                .into_any_element(),
+        )
+    }
+
+    // ── @ mentions ──
+
+    /// The file index for `root`: ready, or started in the background (the popover shows
+    /// "Indexing…" until it lands). An index older than [`INDEX_FRESH`] is rebuilt behind the
+    /// one in use.
+    fn mention_index(&mut self, root: &Path, cx: &mut Context<Self>) -> Option<Arc<mention::Index>> {
+        let (ready, stale) = match self.indexes.get(root) {
+            Some(IndexState::Ready(index, at)) => (Some(index.clone()), at.elapsed() > INDEX_FRESH),
+            Some(IndexState::Loading(previous)) => return previous.clone(),
+            None => (None, true),
+        };
+        if stale {
+            self.indexes.insert(root.to_path_buf(), IndexState::Loading(ready.clone()));
+            let path = root.to_path_buf();
+            let walk = cx.background_spawn(async move { mention::walk(&path, mention::MAX_ENTRIES) });
+            let root = root.to_path_buf();
+            cx.spawn(async move |shell, cx| {
+                let index = Arc::new(walk.await);
+                let _ = shell.update(cx, |shell, cx| {
+                    shell.indexes.insert(root, IndexState::Ready(index, Instant::now()));
+                    shell.refresh_mentions(cx);
+                });
+            })
+            .detach();
+        }
+        ready
+    }
+
+    /// Opens, updates or closes the `@` popover for the token at the caret.
+    fn refresh_mentions(&mut self, cx: &mut Context<Self>) {
+        let (text, caret, composing) = {
+            let draft = self.draft.read(cx);
+            (draft.text().to_owned(), draft.caret(), draft.is_composing())
+        };
+        let token = (!composing && !self.session().conversation.busy && !self.palette_live())
+            .then(|| active_token(&text, caret))
+            .flatten()
+            .filter(|(kind, _, _)| *kind == Trigger::Mention);
+        let Some((_, start, query)) = token else {
+            self.close_mentions(cx);
+            return;
+        };
+        // The caret sits inside a finished chip, or Escape dismissed this token.
+        let typed = format!("@{query}");
+        if self.session().mentions.iter().any(|m| m.token() == typed) || self.mention_dismissed == Some(start) {
+            self.close_mentions(cx);
+            return;
+        }
+        let root = self.session().history.workspace.clone();
+        let index = self.mention_index(&root, cx);
+        let matches = index
+            .as_ref()
+            .map(|index| mention::rank(&index.entries, &query, MENTION_ROWS))
+            .unwrap_or_default();
+        let opened = self.mention_popup.is_none();
+        let keep_active = self
+            .mention_popup
+            .as_ref()
+            .filter(|popup| popup.start == start && popup.query == query)
+            .map(|popup| popup.active);
+        if opened {
+            self.mention_reveal = Reveal::new(motion::reduced());
+            self.mention_reveal.set(true, Instant::now());
+        }
+        self.mention_popup = Some(MentionPopup {
+            start,
+            active: keep_active.unwrap_or(0).min(matches.len().saturating_sub(1)),
+            query,
+            matches,
+            index,
+        });
+        if keep_active.is_none() {
+            self.mention_scroll.set_offset(gpui::point(px(0.), px(0.)));
+        }
+        self.draft.update(cx, |input, _| input.set_popup(true));
+        cx.notify();
+    }
+
+    fn close_mentions(&mut self, cx: &mut Context<Self>) {
+        if self.mention_popup.take().is_some() {
+            self.draft.update(cx, |input, _| input.set_popup(false));
+            cx.notify();
+        }
+    }
+
+    fn mention_key(&mut self, key: PopupKey, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(popup) = &mut self.mention_popup else { return };
+        let rows = popup.matches.len();
+        match key {
+            PopupKey::Up if rows > 0 => popup.active = (popup.active + rows - 1) % rows,
+            PopupKey::Down if rows > 0 => popup.active = (popup.active + 1) % rows,
+            PopupKey::Accept | PopupKey::Complete => {
+                let active = popup.active;
+                self.accept_mention(active, key == PopupKey::Complete, window, cx);
+                return;
+            }
+            PopupKey::Dismiss => {
+                self.mention_dismissed = Some(popup.start);
+                self.close_mentions(cx);
+                return;
+            }
+            _ => {}
+        }
+        let active = popup.active;
+        self.mention_scroll.scroll_to_item(active);
+        cx.notify();
+    }
+
+    /// Puts row `row` into the draft. Tab on a folder opens it (the query becomes `folder/`);
+    /// Enter, a click, or Tab on a file inserts the chip.
+    fn accept_mention(&mut self, row: usize, open_folder: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(popup) = &self.mention_popup else { return };
+        let (Some(found), Some(index)) = (popup.matches.get(row), popup.index.clone()) else {
+            return;
+        };
+        let entry = index.entries[found.index].clone();
+        let start = popup.start;
+        let caret = self.draft.read(cx).caret();
+        if caret < start || !self.draft.read(cx).text()[start..].starts_with('@') {
+            self.close_mentions(cx);
+            return;
+        }
+        if open_folder && entry.is_dir {
+            let query = format!("@{}/", entry.rel);
+            self.draft.update(cx, |input, cx| input.replace_range(start..caret, &query, window, cx));
+            return;
+        }
+        let mention = Mention::new(&index.root, &entry);
+        let token = mention.token();
+        let session = &mut self.sessions[self.active];
+        if !session.mentions.contains(&mention) {
+            session.mentions.push(mention);
+        }
+        let chips = session.mentions.iter().map(Mention::token).collect();
+        self.mention_popup = None;
+        self.draft.update(cx, |input, cx| {
+            input.set_popup(false);
+            input.set_chips(chips, cx);
+            input.replace_range(start..caret, &format!("{token} "), window, cx);
+        });
+        cx.notify();
+    }
+
+    fn mention_popover(&self, now: Instant, cx: &Context<Self>) -> Option<AnyElement> {
+        let popup = self.mention_popup.as_ref()?;
+        let p = self.palette;
+        let (shown, _) = self.mention_reveal.value(now);
+        let mut list = div()
+            .id("mention-rows")
+            .flex()
+            .flex_col()
+            .max_h(px(320.))
+            .overflow_y_scroll()
+            .track_scroll(&self.mention_scroll);
+        let note = |glyph: &'static str, text: String| {
+            div()
+                .h(px(40.))
+                .px(px(10.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .text_color(p.subtle)
+                .child(icon(glyph, 14., p.subtle))
+                .child(text)
+        };
+        match &popup.index {
+            None => list = list.child(note("loader-circle", "Indexing this folder…".into())),
+            Some(_) if popup.matches.is_empty() => {
+                list = list.child(note("search", format!("No files match “{}”", popup.query)))
+            }
+            Some(index) => {
+                for (row, found) in popup.matches.iter().enumerate() {
+                    let entry = &index.entries[found.index];
+                    let active = row == popup.active;
+                    let name = entry.name().to_owned();
+                    let parent = entry.parent().trim_end_matches('/').to_owned();
+                    let name_start = entry.rel.chars().count() - name.chars().count();
+                    let name_hits: Vec<(usize, usize)> = found
+                        .hits
+                        .iter()
+                        .filter(|&&h| h >= name_start)
+                        .map(|&h| (h - name_start, h - name_start + 1))
+                        .collect();
+                    let highlights = palette::byte_ranges(&name, &name_hits).into_iter().map(|range| {
+                        (
+                            range,
+                            HighlightStyle {
+                                font_weight: Some(FontWeight::SEMIBOLD),
+                                color: Some(p.fg),
+                                ..Default::default()
+                            },
+                        )
+                    });
+                    let glyph = if entry.is_dir { "folder" } else { file_glyph(&name) };
+                    list = list.child(
+                        div()
+                            .id(("mention-row", row))
+                            .h(px(32.))
+                            .px(px(8.))
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(8.))
+                            .rounded(px(8.))
+                            .when(active, |r| r.bg(p.hover))
+                            .cursor_pointer()
+                            .child(icon(glyph, 15., if active { p.fg } else { p.muted }))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .max_w(px(260.))
+                                    .truncate()
+                                    .text_color(if active { p.fg } else { p.muted })
+                                    .child(StyledText::new(if entry.is_dir { format!("{name}/") } else { name }).with_highlights(highlights)),
+                            )
+                            .child(div().flex_1().min_w_0().truncate().text_size(px(text::FOOTNOTE)).text_color(p.subtle).child(parent))
+                            .on_mouse_move(cx.listener(move |shell, _, _, cx| {
+                                if let Some(popup) = &mut shell.mention_popup
+                                    && popup.active != row
+                                {
+                                    popup.active = row;
+                                    cx.notify();
+                                }
+                            }))
+                            .on_click(cx.listener(move |shell, _, window, cx| shell.accept_mention(row, false, window, cx))),
+                    );
+                }
+            }
+        }
+        let truncated = popup.index.as_ref().is_some_and(|index| index.truncated);
+        let footer = div()
+            .h(px(28.))
+            .px(px(10.))
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .border_t_1()
+            .border_color(p.hairline)
+            .text_size(px(text::FOOTNOTE))
+            .text_color(p.subtle)
+            .child(key_hint(p, "Enter", "Insert"))
+            .child(key_hint(p, "Tab", "Open folder"))
+            .child(key_hint(p, "Esc", "Close"))
+            .child(div().flex_1())
+            .when(truncated, |f| f.child(format!("First {} entries", group_thousands(mention::MAX_ENTRIES as u64))));
+        Some(
+            deferred(
+                anchored()
+                    .anchor(gpui::Anchor::BottomLeft)
+                    .snap_to_window_with_margin(px(8.))
+                    .child(
+                        div()
+                            .occlude()
+                            // Clears the composer's 12 px padding: the popover sits 8 px above it.
+                            .mb(px(20. + 6. * (1. - shown)))
+                            .opacity(shown)
+                            .w(px(520.))
+                            .flex()
+                            .flex_col()
+                            .rounded(px(radius::MENU))
+                            .bg(p.raised)
+                            .border_1()
+                            .border_color(p.border)
+                            .shadow_lg()
+                            .overflow_hidden()
+                            .text_size(px(text::UI))
+                            .on_mouse_down_out(cx.listener(|shell, _, _, cx| {
+                                if let Some(popup) = &shell.mention_popup {
+                                    shell.mention_dismissed = Some(popup.start);
+                                }
+                                shell.close_mentions(cx);
+                            }))
+                            .child(
+                                div()
+                                    .px(px(10.))
+                                    .pt(px(8.))
+                                    .pb(px(2.))
+                                    .text_size(px(text::FOOTNOTE))
+                                    .text_color(p.subtle)
+                                    .child(if popup.query.is_empty() { "Files and folders".to_owned() } else { format!("Files matching “{}”", popup.query) }),
+                            )
+                            .child(div().p(px(6.)).child(list))
+                            .child(footer),
+                    ),
+            )
+            .with_priority(2)
+            .into_any_element(),
+        )
     }
 
     // ── drawing ──
@@ -1128,6 +1878,24 @@ impl Shell {
                         )
                         .when(menu_open == Some(Menu::Plus), |b| b.bg(p.hover)),
                     )
+                    .when(!busy, |row| {
+                        row.child(icon_button(
+                            "mention",
+                            p,
+                            "at-sign",
+                            "Mention a file or folder",
+                            Some("@"),
+                            cx.listener(|shell, _, window, cx| {
+                                shell.draft.update(cx, |input, cx| {
+                                    let caret = input.caret();
+                                    let spaced = caret > 0 && !input.text()[..caret].ends_with(char::is_whitespace);
+                                    input.insert(if spaced { " @" } else { "@" }, window, cx);
+                                });
+                                let handle = shell.draft.read(cx).focus_handle().clone();
+                                window.focus(&handle, cx);
+                            }),
+                        ))
+                    })
                     .when_some(connection_note, |row, (glyph, note, color)| {
                         row.child(
                             div()
@@ -1170,6 +1938,9 @@ impl Shell {
                 )
                 .with_priority(1),
             );
+        }
+        if let Some(popover) = self.mention_popover(Instant::now(), cx) {
+            composer = composer.child(popover);
         }
 
         div()
@@ -1990,7 +2761,12 @@ impl Render for Shell {
         let now = std::time::Instant::now();
         let (sidebar_width, sidebar_moving) = self.sidebar.width(now);
         let (details_width, details_moving) = self.details.width(now);
-        if sidebar_moving || details_moving {
+        if self.commands.is_some() && self.commands_reveal.gone(now) {
+            self.commands = None;
+        }
+        let overlay_moving = (self.commands.is_some() && self.commands_reveal.value(now).1)
+            || (self.mention_popup.is_some() && self.mention_reveal.value(now).1);
+        if sidebar_moving || details_moving || overlay_moving {
             window.request_animation_frame();
         }
         if let Some(turn) = self.session().conversation.turns.last()
@@ -2105,11 +2881,22 @@ impl Render for Shell {
                 cx.notify();
             }))
             .on_action(cx.listener(|shell, _: &ToggleRightPane, _, cx| shell.toggle_details(cx)))
-            .on_action(cx.listener(|shell, _: &StopRun, _, cx| {
-                if shell.menu.take().is_some() {
+            .on_action(cx.listener(|shell, _: &StopRun, window, cx| {
+                if shell.palette_live() {
+                    shell.close_palette(window, cx);
+                } else if shell.mention_popup.is_some() {
+                    shell.close_mentions(cx);
+                } else if shell.menu.take().is_some() {
                     cx.notify();
                 } else {
                     shell.stop(cx)
+                }
+            }))
+            .on_action(cx.listener(|shell, _: &OpenPalette, window, cx| {
+                if shell.palette_live() {
+                    shell.close_palette(window, cx);
+                } else {
+                    shell.open_palette(window, cx);
                 }
             }))
             .on_action(cx.listener(|shell, _: &ToggleTheme, _, cx| shell.toggle_theme(cx)))
@@ -2121,6 +2908,7 @@ impl Render for Shell {
             .child(pane_slot(sidebar_width, SIDEBAR_WIDTH, self.sidebar(cx)))
             .child(main)
             .child(pane_slot(details_width, RIGHT_WIDTH, self.right_pane(cx)))
+            .children(self.palette_overlay(now, cx))
     }
 }
 
@@ -2247,6 +3035,39 @@ fn nav_row(id: impl Into<ElementId>, p: Palette, glyph: &'static str, label: Str
         .cursor_pointer()
         .child(icon(glyph, 17., p.muted))
         .child(div().flex_1().min_w_0().truncate().child(label))
+}
+
+/// `Enter Run`: a key name on a hairline keycap, then what it does.
+fn key_hint(p: Palette, keys: &'static str, label: &'static str) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(5.))
+        .child(
+            div()
+                .px(px(5.))
+                .h(px(18.))
+                .flex()
+                .items_center()
+                .rounded(px(4.))
+                .border_1()
+                .border_color(p.hairline)
+                .text_color(p.muted)
+                .child(keys),
+        )
+        .child(label)
+}
+
+/// A file's icon by extension (Hugeicons in the app's set).
+fn file_glyph(name: &str) -> &'static str {
+    let ext = name.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase()).unwrap_or_default();
+    match ext.as_str() {
+        "md" | "txt" | "rst" | "adoc" => "file-text",
+        "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "c" | "h" | "cpp" | "hpp" | "cs" | "java" | "kt" | "swift"
+        | "rb" | "php" | "sh" | "ps1" | "toml" | "json" | "yaml" | "yml" | "html" | "css" | "scss" | "sql" | "lua"
+        | "zig" => "code",
+        _ => "file",
+    }
 }
 
 fn chip(p: Palette, glyph: &'static str, label: String) -> Div {

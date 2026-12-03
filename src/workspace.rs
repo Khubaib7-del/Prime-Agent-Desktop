@@ -167,7 +167,7 @@ impl Changes {
     }
 }
 
-fn git(root: &Path) -> Command {
+pub(crate) fn git(root: &Path) -> Command {
     let mut command = Command::new(git_executable());
     command
         .current_dir(root)

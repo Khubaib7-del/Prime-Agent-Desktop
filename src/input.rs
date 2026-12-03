@@ -10,7 +10,11 @@
 //!   height is right on the first frame, then scrolling inside the field;
 //! - Up / Down move between visual lines, and at the first / last line ask the host to recall
 //!   history ([`PromptEvent::RecallPrevious`] / [`PromptEvent::RecallNext`]);
-//! - Enter submits, Shift+Enter inserts a line break, pasted line breaks are kept.
+//! - Enter submits, Shift+Enter inserts a line break, pasted line breaks are kept;
+//! - `@` mention chips: tokens the host registers ([`PromptInput::set_chips`]) draw on a rounded
+//!   fill and Backspace / Delete remove a whole chip; while the host's mention popover is open
+//!   ([`PromptInput::set_popup`]) Up, Down, Enter, Tab and Escape go to it
+//!   ([`PromptEvent::Popup`]) instead of the text.
 
 use std::ops::Range;
 
@@ -54,6 +58,8 @@ actions!(
         Copy,
         Submit,
         Newline,
+        Complete,
+        Dismiss,
     ]
 );
 
@@ -91,6 +97,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("enter", Submit, ctx),
         KeyBinding::new("ctrl-enter", Submit, ctx),
         KeyBinding::new("shift-enter", Newline, ctx),
+        KeyBinding::new("tab", Complete, ctx),
+        KeyBinding::new("escape", Dismiss, ctx),
     ]);
 }
 
@@ -105,6 +113,23 @@ pub enum PromptEvent {
     RecallPrevious,
     /// Down on the last visual line.
     RecallNext,
+    /// The caret moved without the text changing.
+    Moved,
+    /// A key meant for the open mention popover.
+    Popup(PopupKey),
+}
+
+/// Keys the mention popover takes while it is open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PopupKey {
+    Up,
+    Down,
+    /// Enter.
+    Accept,
+    /// Tab.
+    Complete,
+    /// Escape.
+    Dismiss,
 }
 
 impl EventEmitter<PromptEvent> for PromptInput {}
@@ -126,6 +151,10 @@ pub struct PromptInput {
     goal_x: Option<Pixels>,
     selecting: bool,
     disabled: bool,
+    /// Mention tokens drawn as chips.
+    chips: Vec<String>,
+    /// The host's mention popover is open.
+    popup: bool,
 }
 
 impl PromptInput {
@@ -144,7 +173,50 @@ impl PromptInput {
             goal_x: None,
             selecting: false,
             disabled: false,
+            chips: Vec::new(),
+            popup: false,
         }
+    }
+
+    /// Byte offset of the caret.
+    pub fn caret(&self) -> usize {
+        self.buf.cursor()
+    }
+
+    /// An IME composition is in progress.
+    pub fn is_composing(&self) -> bool {
+        self.composing()
+    }
+
+    /// Replaces `range` (bytes) with `text` and puts the caret after it.
+    pub fn replace_range(&mut self, range: Range<usize>, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let range = range.start.min(self.buf.text.len())..range.end.min(self.buf.text.len());
+        self.edit(Some(range), text, window, cx);
+    }
+
+    /// Inserts `text` at the caret (over the selection).
+    pub fn insert(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.edit(None, text, window, cx);
+    }
+
+    /// The mention tokens to draw as chips.
+    pub fn set_chips(&mut self, chips: Vec<String>, cx: &mut Context<Self>) {
+        if chips != self.chips {
+            self.chips = chips;
+            cx.notify();
+        }
+    }
+
+    /// Routes popover keys to the host while `open`.
+    pub fn set_popup(&mut self, open: bool) {
+        self.popup = open;
+    }
+
+    fn chip_ranges(&self) -> Vec<Range<usize>> {
+        if self.chips.is_empty() {
+            return Vec::new();
+        }
+        crate::mention::ranges(&self.buf.text, &self.chips)
     }
 
     /// Current text.
@@ -191,6 +263,7 @@ impl PromptInput {
 
     fn moved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window.notify_text_selection_changed(&self.focus);
+        cx.emit(PromptEvent::Moved);
         cx.notify();
     }
 
@@ -203,13 +276,48 @@ impl PromptInput {
     }
 
     fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.disabled && self.buf.backspace() {
+        if self.disabled {
+            return;
+        }
+        // Backspace right after a chip removes the whole chip.
+        let cursor = self.buf.cursor();
+        if self.buf.selected.is_empty()
+            && let Some(chip) = self.chip_ranges().into_iter().find(|r| r.end == cursor)
+        {
+            self.edit(Some(chip), "", window, cx);
+        } else if self.buf.backspace() {
             self.changed(window, cx);
         }
     }
     fn delete(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.disabled && self.buf.delete() {
+        if self.disabled {
+            return;
+        }
+        let cursor = self.buf.cursor();
+        if self.buf.selected.is_empty()
+            && let Some(chip) = self.chip_ranges().into_iter().find(|r| r.start == cursor)
+        {
+            self.edit(Some(chip), "", window, cx);
+        } else if self.buf.delete() {
             self.changed(window, cx);
+        }
+    }
+    fn popup_key(&mut self, key: PopupKey, cx: &mut Context<Self>) -> bool {
+        if self.popup && !self.composing() {
+            cx.emit(PromptEvent::Popup(key));
+            true
+        } else {
+            false
+        }
+    }
+    fn complete(&mut self, _: &Complete, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.popup_key(PopupKey::Complete, cx) {
+            cx.propagate();
+        }
+    }
+    fn dismiss(&mut self, _: &Dismiss, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.popup_key(PopupKey::Dismiss, cx) {
+            cx.propagate();
         }
     }
     fn left(&mut self, _: &Left, window: &mut Window, cx: &mut Context<Self>) {
@@ -304,10 +412,14 @@ impl PromptInput {
         self.moved(window, cx);
     }
     fn up(&mut self, _: &Up, window: &mut Window, cx: &mut Context<Self>) {
-        self.vertical(false, false, window, cx);
+        if !self.popup_key(PopupKey::Up, cx) {
+            self.vertical(false, false, window, cx);
+        }
     }
     fn down(&mut self, _: &Down, window: &mut Window, cx: &mut Context<Self>) {
-        self.vertical(true, false, window, cx);
+        if !self.popup_key(PopupKey::Down, cx) {
+            self.vertical(true, false, window, cx);
+        }
     }
     fn select_up(&mut self, _: &SelectUp, window: &mut Window, cx: &mut Context<Self>) {
         self.vertical(false, true, window, cx);
@@ -334,7 +446,7 @@ impl PromptInput {
         }
     }
     fn submit(&mut self, _: &Submit, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.composing() {
+        if !self.composing() && !self.popup_key(PopupKey::Accept, cx) {
             cx.emit(PromptEvent::Submit);
         }
     }
@@ -489,6 +601,7 @@ struct PromptElement {
 struct Prepaint {
     placeholder: Option<gpui::ShapedLine>,
     selections: Vec<PaintQuad>,
+    chips: Vec<PaintQuad>,
     cursor: Option<PaintQuad>,
     origin: Point<Pixels>,
 }
@@ -588,6 +701,31 @@ impl Element for PromptElement {
         let input = self.input.read(cx);
         let line = px(line_px);
         let origin = point(bounds.left(), bounds.top() - line * input.scroll_line as f32);
+        // Mention chips: a rounded fill behind each token, one per visual row it spans.
+        let mut chips = Vec::new();
+        for range in input.chip_ranges() {
+            if let (Some(a), Some(b)) = (input.position_for(range.start), input.position_for(range.end)) {
+                let rows_a = (a.y / line).floor() as i32;
+                let rows_b = (b.y / line).floor() as i32;
+                for row in rows_a..=rows_b {
+                    let top = line * row as f32;
+                    let x0 = if row == rows_a { a.x } else { px(0.) };
+                    let x1 = if row == rows_b { b.x } else { bounds.size.width };
+                    if x1 > x0 {
+                        chips.push(
+                            fill(
+                                Bounds::from_corners(
+                                    point(origin.x + x0 - px(3.), origin.y + top + px(1.)),
+                                    point(origin.x + x1 + px(3.), origin.y + top + line - px(1.)),
+                                ),
+                                input.palette.card,
+                            )
+                            .corner_radii(px(6.)),
+                        );
+                    }
+                }
+            }
+        }
         let mut selections = Vec::new();
         let mut cursor = None;
         if input.buf.selected.is_empty() {
@@ -622,6 +760,7 @@ impl Element for PromptElement {
         Prepaint {
             placeholder,
             selections,
+            chips,
             cursor,
             origin,
         }
@@ -641,7 +780,7 @@ impl Element for PromptElement {
         window.handle_input(&focus, ElementInputHandler::new(bounds, self.input.clone()), cx);
         let line = px(self.input.read(cx).line_px);
         window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
-            for quad in prepaint.selections.drain(..) {
+            for quad in prepaint.chips.drain(..).chain(prepaint.selections.drain(..)) {
                 window.paint_quad(quad);
             }
             if let Some(placeholder) = prepaint.placeholder.take() {
@@ -798,6 +937,8 @@ impl Render for PromptInput {
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::submit))
             .on_action(cx.listener(Self::newline))
+            .on_action(cx.listener(Self::complete))
+            .on_action(cx.listener(Self::dismiss))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
