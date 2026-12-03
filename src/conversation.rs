@@ -1,12 +1,25 @@
-use crate::agent::Event;
+//! A session's transcript, built only from ACP events (`crate::agent::Event`). Nothing here
+//! invents activity: a step exists because a frame said so, and the live state ends with the
+//! prompt response.
+
+use crate::{
+    agent::{Event, ToolPatch},
+    clock,
+    config::Subagent,
+};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 #[derive(Default)]
 pub struct Conversation {
     pub turns: Vec<Turn>,
     pub busy: bool,
     pub stopping: bool,
-    pub activity: &'static str,
+    pub connecting: bool,
+    /// The session's subagent roster, merged by id from `session_info_update`.
+    pub subagents: Vec<Subagent>,
+    /// The last outstanding-subagent count the agent reported.
+    pub outstanding: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -16,12 +29,19 @@ pub struct Turn {
     pub attachments: Vec<String>,
     pub steps: Vec<Step>,
     pub outcome: Option<String>,
+    /// Wall time from submit to the prompt response, once it arrived.
+    #[serde(default)]
+    pub worked_ms: Option<u64>,
+    /// When the turn was submitted on this run's clock (not stored).
+    #[serde(skip)]
+    pub started_at: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
 pub enum Step {
     Text(String),
     Tool(Tool),
+    Thought(Thought),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -31,6 +51,35 @@ pub struct Tool {
     pub status: String,
     pub output: String,
     pub expanded: bool,
+    /// ACP tool kind (`read`, `edit`, `execute`, `search`, `fetch`, …).
+    #[serde(default)]
+    pub kind: String,
+    /// The command, path or query the call's `rawInput` names.
+    #[serde(default)]
+    pub target: Option<String>,
+    #[serde(default)]
+    pub locations: Vec<String>,
+    #[serde(skip)]
+    pub started_at: Option<u64>,
+    #[serde(skip)]
+    pub ended_at: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+pub struct Thought {
+    pub text: String,
+    #[serde(default)]
+    pub expanded: bool,
+    #[serde(default)]
+    pub seconds: Option<u64>,
+    #[serde(skip)]
+    pub started_at: Option<u64>,
+}
+
+impl Tool {
+    pub fn live(&self) -> bool {
+        matches!(self.status.as_str(), "pending" | "in_progress")
+    }
 }
 
 impl Conversation {
@@ -40,71 +89,84 @@ impl Conversation {
             attachments,
             steps: Vec::new(),
             outcome: None,
+            worked_ms: None,
+            started_at: Some(clock::now_ms()),
         });
         self.busy = true;
         self.stopping = false;
-        self.activity = if connecting {
-            "Connecting to Prime Agent…"
-        } else {
-            "Working…"
-        };
+        self.connecting = connecting;
+    }
+
+    /// The step the live row describes, from the last event that arrived.
+    pub fn activity(&self) -> &'static str {
+        if !self.busy {
+            return "";
+        }
+        if self.stopping {
+            return "Stopping…";
+        }
+        if self.connecting {
+            return "Connecting to Prime Agent…";
+        }
+        match self.turns.last().and_then(|turn| turn.steps.last()) {
+            Some(Step::Thought(_)) => "Thinking…",
+            Some(Step::Tool(tool)) if tool.live() => "Running…",
+            Some(Step::Text(_)) => "Writing…",
+            _ => "Working…",
+        }
     }
 
     pub fn apply(&mut self, event: Event) {
+        match event {
+            Event::Subagents(rows) => {
+                for row in rows {
+                    match self.subagents.iter_mut().find(|known| known.id == row.id) {
+                        Some(known) => merge(known, row),
+                        None => self.subagents.push(row),
+                    }
+                }
+                return;
+            }
+            Event::Outstanding(n) => {
+                self.outstanding = Some(n);
+                return;
+            }
+            _ => {}
+        }
         let Some(turn) = self.turns.last_mut() else {
             return;
         };
+        let now = clock::now_ms();
+        if !matches!(event, Event::Ready(..) | Event::Config(_) | Event::ConfigError(_)) {
+            self.connecting = false;
+        }
         match event {
-            Event::Ready(_) if self.busy => self.activity = "Working…",
-            Event::Thinking if self.busy => self.activity = "Thinking…",
+            Event::Ready(..) if self.busy => self.connecting = false,
+            Event::Thought(text) if self.busy => {
+                if let Some(Step::Thought(previous)) = turn.steps.last_mut() {
+                    previous.text.push_str(&text);
+                } else {
+                    turn.steps.push(Step::Thought(Thought {
+                        text,
+                        started_at: Some(now),
+                        ..Thought::default()
+                    }));
+                }
+            }
             Event::Text(text) if self.busy => {
-                self.activity = "Writing…";
+                close_thought(&mut turn.steps, now);
                 if let Some(Step::Text(previous)) = turn.steps.last_mut() {
                     previous.push_str(&text);
                 } else {
                     turn.steps.push(Step::Text(text));
                 }
             }
-            Event::Tool {
-                id,
-                title,
-                status,
-                output,
-            } if self.busy => {
-                let index = turn
-                    .steps
-                    .iter()
-                    .position(|step| matches!(step, Step::Tool(tool) if tool.id == id));
-                let index = index.unwrap_or_else(|| {
-                    turn.steps.push(Step::Tool(Tool {
-                        id,
-                        title: "Tool call".into(),
-                        status: "pending".into(),
-                        output: String::new(),
-                        expanded: false,
-                    }));
-                    turn.steps.len() - 1
-                });
-                if let Step::Tool(tool) = &mut turn.steps[index] {
-                    if let Some(title) = title {
-                        tool.title = title;
-                    }
-                    if let Some(status) = status {
-                        tool.status = status;
-                    }
-                    if !output.is_empty() {
-                        if !tool.output.is_empty() {
-                            tool.output.push('\n');
-                        }
-                        tool.output.push_str(&output);
-                    }
-                    self.activity = match tool.status.as_str() {
-                        "in_progress" => "Running tool…",
-                        _ => "Working…",
-                    };
-                }
+            Event::Tool(patch) if self.busy => {
+                close_thought(&mut turn.steps, now);
+                apply_tool(&mut turn.steps, patch, now);
             }
             Event::Finished(reason) if self.busy => {
+                close_thought(&mut turn.steps, now);
                 settle_tools(
                     &mut turn.steps,
                     if reason == "cancelled" {
@@ -112,41 +174,227 @@ impl Conversation {
                     } else {
                         "incomplete"
                     },
+                    now,
                 );
                 turn.outcome = match reason.as_str() {
                     "end_turn" => None,
                     "cancelled" => Some("Stopped".into()),
                     "max_tokens" => Some("Output limit reached".into()),
+                    "max_turn_requests" => Some("Turn request limit reached".into()),
                     "refusal" => Some("Prime Agent declined this request".into()),
                     _ => Some(format!("Turn ended ({reason})")),
                 };
+                turn.worked_ms = turn.started_at.map(|start| now.saturating_sub(start));
                 self.busy = false;
                 self.stopping = false;
             }
             Event::PromptError(message) | Event::Disconnected(message) if self.busy => {
-                settle_tools(&mut turn.steps, "interrupted");
+                close_thought(&mut turn.steps, now);
+                settle_tools(&mut turn.steps, "interrupted", now);
                 turn.outcome = Some(message);
+                turn.worked_ms = turn.started_at.map(|start| now.saturating_sub(start));
                 self.busy = false;
                 self.stopping = false;
+                self.connecting = false;
             }
             _ => {}
         }
     }
 }
 
-fn settle_tools(steps: &mut [Step], status: &str) {
-    for step in steps {
-        if let Step::Tool(tool) = step
-            && matches!(tool.status.as_str(), "pending" | "in_progress")
-        {
-            tool.status = status.into();
+fn merge(known: &mut Subagent, row: Subagent) {
+    known.status = row.status;
+    if row.name.is_some() {
+        known.name = row.name;
+    }
+    if row.model.is_some() {
+        known.model = row.model;
+    }
+    if row.tokens.is_some() {
+        known.tokens = row.tokens;
+    }
+    known.error = row.error;
+}
+
+fn close_thought(steps: &mut [Step], now: u64) {
+    if let Some(Step::Thought(thought)) = steps.last_mut()
+        && thought.seconds.is_none()
+    {
+        thought.seconds = thought
+            .started_at
+            .map(|start| now.saturating_sub(start).div_ceil(1000));
+    }
+}
+
+/// The command, path or query a tool's `rawInput` names, if it names one.
+pub fn input_target(raw: &Value) -> Option<String> {
+    ["command", "cmd", "path", "file_path", "filePath", "file", "pattern", "query", "url", "code"]
+        .iter()
+        .find_map(|key| raw[*key].as_str())
+        .map(|value| value.lines().next().unwrap_or_default().trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+fn apply_tool(steps: &mut Vec<Step>, patch: ToolPatch, now: u64) {
+    let index = steps
+        .iter()
+        .position(|step| matches!(step, Step::Tool(tool) if tool.id == patch.id));
+    let index = index.unwrap_or_else(|| {
+        steps.push(Step::Tool(Tool {
+            id: patch.id.clone(),
+            title: "Tool call".into(),
+            status: "pending".into(),
+            output: String::new(),
+            expanded: false,
+            kind: String::new(),
+            target: None,
+            locations: Vec::new(),
+            started_at: Some(now),
+            ended_at: None,
+        }));
+        steps.len() - 1
+    });
+    let Step::Tool(tool) = &mut steps[index] else {
+        return;
+    };
+    if let Some(title) = patch.title {
+        tool.title = title;
+    }
+    if let Some(kind) = patch.kind {
+        tool.kind = kind;
+    }
+    if let Some(raw) = &patch.raw_input
+        && let Some(target) = input_target(raw)
+    {
+        tool.target = Some(target);
+    }
+    if !patch.locations.is_empty() {
+        tool.locations = patch.locations;
+    }
+    if let Some(status) = patch.status {
+        tool.status = status;
+        if !tool.live() && tool.ended_at.is_none() {
+            tool.ended_at = Some(now);
         }
     }
+    if !patch.output.is_empty() {
+        if !tool.output.is_empty() {
+            tool.output.push('\n');
+        }
+        tool.output.push_str(&patch.output);
+    }
+}
+
+fn settle_tools(steps: &mut [Step], status: &str, now: u64) {
+    for step in steps {
+        if let Step::Tool(tool) = step
+            && tool.live()
+        {
+            tool.status = status.into();
+            tool.ended_at.get_or_insert(now);
+        }
+    }
+}
+
+/// A trail group: a run of consecutive non-answer steps between answer text.
+pub struct Group {
+    pub range: std::ops::Range<usize>,
+}
+
+/// Splits steps into answer text and activity groups, in order.
+pub fn groups(steps: &[Step]) -> Vec<Result<usize, Group>> {
+    let mut out = Vec::new();
+    let mut start = None;
+    for (index, step) in steps.iter().enumerate() {
+        match step {
+            Step::Text(_) => {
+                if let Some(begin) = start.take() {
+                    out.push(Err(Group { range: begin..index }));
+                }
+                out.push(Ok(index));
+            }
+            _ => {
+                start.get_or_insert(index);
+            }
+        }
+    }
+    if let Some(begin) = start {
+        out.push(Err(Group {
+            range: begin..steps.len(),
+        }));
+    }
+    out
+}
+
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// One summary line for a run of activity: "Thought 2 times, read 3 files, ran 1 command".
+pub fn summary(steps: &[Step]) -> String {
+    let (mut thought, mut read, mut ran, mut edited, mut searched, mut fetched, mut other) =
+        (0, 0, 0, 0, 0, 0, 0);
+    for step in steps {
+        match step {
+            Step::Thought(_) => thought += 1,
+            Step::Tool(tool) => match tool.kind.as_str() {
+                "read" => read += 1,
+                "execute" => ran += 1,
+                "edit" | "delete" | "move" => edited += 1,
+                "search" => searched += 1,
+                "fetch" => fetched += 1,
+                _ => other += 1,
+            },
+            Step::Text(_) => {}
+        }
+    }
+    let mut parts = Vec::new();
+    if thought > 0 {
+        parts.push(format!(
+            "thought {}",
+            if thought == 1 { "once".into() } else { format!("{thought} times") }
+        ));
+    }
+    if read > 0 {
+        parts.push(format!("read {}", plural(read, "file", "files")));
+    }
+    if edited > 0 {
+        parts.push(format!("edited {}", plural(edited, "file", "files")));
+    }
+    if searched > 0 {
+        parts.push(format!("searched {}", plural(searched, "time", "times")));
+    }
+    if ran > 0 {
+        parts.push(format!("ran {}", plural(ran, "command", "commands")));
+    }
+    if fetched > 0 {
+        parts.push(format!("fetched {}", plural(fetched, "page", "pages")));
+    }
+    if other > 0 {
+        parts.push(format!("used {}", plural(other, "tool", "tools")));
+    }
+    let mut line = parts.join(", ");
+    if let Some(first) = line.get_mut(0..1) {
+        first.make_ascii_uppercase();
+    }
+    line
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::updates;
+    use serde_json::json;
+
+    fn tool(id: &str, title: Option<&str>, status: Option<&str>, output: &str) -> Event {
+        Event::Tool(ToolPatch {
+            id: id.into(),
+            title: title.map(Into::into),
+            status: status.map(Into::into),
+            output: output.into(),
+            ..ToolPatch::default()
+        })
+    }
 
     #[test]
     fn partial_output_and_tool_result_survive_stop() {
@@ -154,24 +402,9 @@ mod tests {
         conversation.submit("Inspect".into(), vec![], false);
         conversation.apply(Event::Text("Part".into()));
         conversation.apply(Event::Text("ial".into()));
-        conversation.apply(Event::Tool {
-            id: "a".into(),
-            title: Some("Read".into()),
-            status: Some("in_progress".into()),
-            output: String::new(),
-        });
-        conversation.apply(Event::Tool {
-            id: "a".into(),
-            title: None,
-            status: Some("completed".into()),
-            output: "Hello".into(),
-        });
-        conversation.apply(Event::Tool {
-            id: "b".into(),
-            title: Some("Check".into()),
-            status: Some("in_progress".into()),
-            output: "Started".into(),
-        });
+        conversation.apply(tool("a", Some("Read"), Some("in_progress"), ""));
+        conversation.apply(tool("a", None, Some("completed"), "Hello"));
+        conversation.apply(tool("b", Some("Check"), Some("in_progress"), "Started"));
         conversation.apply(Event::Finished("cancelled".into()));
         let turn = &conversation.turns[0];
         assert!(matches!(&turn.steps[0], Step::Text(value) if value=="Partial"));
@@ -184,5 +417,89 @@ mod tests {
         assert_eq!(turn.steps.len(), 3);
         assert_eq!(turn.outcome.as_deref(), Some("Stopped"));
         assert!(!conversation.busy);
+    }
+
+    /// A captured Prime Agent turn (frame shapes from crates/pa-daemon/src/acp/wire_events.rs):
+    /// thinking, a read, a synthetic bash call streaming output, then the answer.
+    fn captured_turn() -> Vec<serde_json::Value> {
+        vec![
+            json!({"sessionUpdate":"agent_thought_chunk","messageId":"m1","content":{"type":"text","text":"Look at the "}}),
+            json!({"sessionUpdate":"agent_thought_chunk","messageId":"m1","content":{"type":"text","text":"cache first."}}),
+            json!({"sessionUpdate":"tool_call","toolCallId":"t1","title":"read","kind":"read","status":"in_progress","rawInput":{"path":"src/cache.rs"}}),
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"completed","content":[{"type":"content","content":{"type":"text","text":"fn get()"}}]}),
+            json!({"sessionUpdate":"tool_call","toolCallId":"bash:r1","title":"cargo test cache","kind":"execute","status":"in_progress","rawInput":{"command":"cargo test cache"}}),
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"bash:r1","status":"in_progress","content":[{"type":"content","content":{"type":"text","text":"running 3 tests"}}]}),
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"bash:r1","status":"completed"}),
+            json!({"sessionUpdate":"agent_message_chunk","messageId":"m2","content":{"type":"text","text":"## Fixed\nCache entries "}}),
+            json!({"sessionUpdate":"agent_message_chunk","messageId":"m2","content":{"type":"text","text":"now invalidate."}}),
+            json!({"sessionUpdate":"session_info_update","_meta":{"ai.primeintellect.prime-agent":{"subagents":[{"id":"child-1","sessionName":"worker-a","status":"running"}]}}}),
+            json!({"sessionUpdate":"session_info_update","_meta":{"ai.primeintellect.prime-agent":{"subagents":[{"id":"child-1","status":"completed","tokenCount":1200}]}}}),
+            json!({"sessionUpdate":"session_info_update","_meta":{"ai.primeintellect.prime-agent":{"phase":"terminalQuiescence","quiescence":{"outstandingSubagents":0,"remainingAutonomousContinuations":0,"outstandingBackgroundJobs":0}}}}),
+        ]
+    }
+
+    #[test]
+    fn captured_acp_turn_maps_to_the_trail() {
+        let mut conversation = Conversation::default();
+        conversation.submit("Fix stale reads".into(), vec![], true);
+        assert_eq!(conversation.activity(), "Connecting to Prime Agent…");
+        conversation.apply(Event::Ready("s1".into(), Vec::new()));
+        assert_eq!(conversation.activity(), "Working…");
+        for frame in captured_turn() {
+            for event in updates(&frame) {
+                conversation.apply(event);
+            }
+        }
+        let turn = &conversation.turns[0];
+        assert_eq!(turn.steps.len(), 4);
+        assert!(
+            matches!(&turn.steps[0], Step::Thought(t) if t.text == "Look at the cache first." && t.seconds.is_some())
+        );
+        assert!(
+            matches!(&turn.steps[1], Step::Tool(t) if t.kind == "read" && t.target.as_deref() == Some("src/cache.rs") && t.status == "completed")
+        );
+        assert!(
+            matches!(&turn.steps[2], Step::Tool(t) if t.kind == "execute" && t.output == "running 3 tests" && t.ended_at.is_some())
+        );
+        assert!(matches!(&turn.steps[3], Step::Text(t) if t == "## Fixed\nCache entries now invalidate."));
+        let grouped = groups(&turn.steps);
+        assert_eq!(grouped.len(), 2);
+        let Err(group) = &grouped[0] else { panic!("activity first") };
+        assert_eq!(
+            summary(&turn.steps[group.range.clone()]),
+            "Thought once, read 1 file, ran 1 command"
+        );
+        assert_eq!(conversation.subagents.len(), 1);
+        assert_eq!(conversation.subagents[0].status, "completed");
+        assert_eq!(conversation.subagents[0].name.as_deref(), Some("worker-a"));
+        assert_eq!(conversation.subagents[0].tokens, Some(1200));
+        assert_eq!(conversation.outstanding, Some(0));
+        assert!(conversation.busy, "only the prompt response ends the turn");
+        conversation.apply(Event::Finished("end_turn".into()));
+        assert!(!conversation.busy);
+        assert!(conversation.turns[0].worked_ms.is_some());
+        assert_eq!(conversation.activity(), "");
+    }
+
+    #[test]
+    fn no_activity_without_events() {
+        let mut conversation = Conversation::default();
+        conversation.submit("Hi".into(), vec![], false);
+        assert!(conversation.turns[0].steps.is_empty());
+        // Events after the turn ended are not drawn into it.
+        conversation.apply(Event::Finished("end_turn".into()));
+        conversation.apply(Event::Text("late".into()));
+        conversation.apply(tool("x", Some("late"), Some("in_progress"), ""));
+        assert!(conversation.turns[0].steps.is_empty());
+    }
+
+    #[test]
+    fn old_history_still_loads() {
+        let turn: Turn = serde_json::from_value(json!({
+            "prompt":"p","steps":[{"Text":"a"},{"Tool":{"id":"1","title":"Read","status":"completed","output":"","expanded":false}}],
+            "outcome":null
+        }))
+        .unwrap();
+        assert_eq!(turn.steps.len(), 2);
     }
 }

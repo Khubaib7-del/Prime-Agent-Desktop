@@ -1,0 +1,118 @@
+# Oxyn feedback from Prime Agent Desktop (M1)
+
+Notes for the Oxyn maintainers, written while porting Prime Agent Desktop to `oxyn-gpui` at
+`dc100259e577069321fb8020f01097ec1d6dc3a7` (free set plus the Pro overlay) on GPUI Zed rev
+`6ceb6fee8738274589b59139df27efc191ec2231`. Each item says what we hit, what the app does about it
+today, and what we would like upstream. The app never copies Pro source; it only calls Pro APIs
+behind `cfg(oxyn_pro)` with free fallbacks.
+
+## 1. Multiline text entry (the big one)
+
+**Gap.** `ImeInput` is single-line. It shapes one `ShapedLine`; with `set_multiline(true)`
+Shift+Enter inserts `\n`, but the layout draws a line break as a space (`buf.text.replace('\n', " ")`)
+and the field has a fixed 32 px height. `Composer` / `ChatComposerEl` inherit that, so no Oxyn
+composer can show a multi-line prompt, grow with it, or move the caret between lines. Up / Down are
+not bound at all, so hosts cannot implement "↑ recalls the previous message" without guessing
+where the caret is.
+
+**What the app does now.** `src/input.rs` (`PromptInput`) keeps Oxyn's editing model
+(`oxyn_core::kit::edit::TextBuffer`) and `ImeInput`'s input-handler plumbing, and adds a wrapped
+layout and auto-grow. It is meant to be deleted once Oxyn has the equivalent.
+
+**Proposed design for Oxyn** (`ImeInput` gains a multiline mode, or a sibling `TextAreaInput`):
+
+- **Layout.** Shape with `WindowTextSystem::shape_text(text, font_size, runs, Some(wrap_width), None)`,
+  which returns one `WrappedLine` per hard line with its soft-wrap boundaries. Keep the per-hard-line
+  byte starts (`start += line.len() + 1`) so byte offsets map to `(line, local offset)`.
+- **Height.** Request the element with `window.request_measured_layout`, measuring with the wrap
+  width GPUI offers (`known.width` or `AvailableSpace::Definite`), and return
+  `line_height * visual_lines.clamp(min_lines, max_lines)`. Measuring in layout (instead of
+  remembering last frame's line count) gets the height right on the first frame and when the
+  window resizes. Expose `rows(min, max)` (we use 2 and 8).
+- **Scrolling.** Past `max_lines`, keep a first-visible visual line, clip paint with
+  `with_content_mask`, and keep the caret row inside the window after every edit or move.
+- **Geometry.** `WrappedLine::position_for_index` for caret and selection rects (one quad per visual
+  row the selection crosses), `WrappedLine::closest_index_for_position` for mouse hits and for Up /
+  Down with a remembered goal x. `bounds_for_range` and `character_index_for_point` must subtract the
+  scroll offset so the IME candidate window lands on the caret.
+- **Keys.** `up` / `down` / `shift-up` / `shift-down` move by visual line; `home` / `end` go to the
+  hard line's ends; Enter submits, Shift+Enter inserts a break, Ctrl+Enter submits; paste keeps line
+  breaks (normalise `\r\n`).
+- **Events.** Emit `RecallPrevious` when Up is pressed on the first visual line and `RecallNext` for
+  Down on the last one, so hosts implement history without reading caret geometry.
+- **Tests.** `TextBuffer` stays the tested core; add a pure "visual rows for offsets" helper over
+  wrap boundaries so line movement is tested without a window.
+
+## 2. Icons are Unicode glyphs
+
+`ButtonEl::icon`, `IconButtonEl` (Pro), `Tab::icon` and many rows map names to characters (`"search"
+=> "⌕"`, `"folder" => "▭"`, `"file" => "▯"`). On Windows these come from fallback fonts with uneven
+size, weight and baseline, and many have no outline equivalent. There is no SVG icon set in the
+repo (`assets/` only has brand marks). **App workaround:** ships Lucide SVGs (ISC) as GPUI assets
+and draws every icon with `svg()`; Oxyn parts that take only a glyph name (tab icons, `IconButtonEl`)
+are avoided. **Ask:** an `IconSet` asset source (Lucide-style, 1.5 px stroke) plus an icon slot that
+takes an `Svg`/`AnyElement` on buttons, tabs, rows and menus.
+
+## 3. Pro menus can't be fed real options
+
+- **`ContextEffortMenuEl` (Pro):** model name, context windows and effort levels are private fields
+  filled from demo defaults (`"Atlas 6 Swift"`, `context_options()`, `effort_scale_api()`); only
+  `value`, `open`, `theme` and `on_act` are public. There is no way to pass the agent's own list.
+  Prime Agent advertises ACP `model` and `thought_level` select options with opaque values
+  (`["provider","model-id"]`); showing anything else would be fake data, so the app draws its own
+  menu. **Ask:** `ContextEffortMenuEl::new(model, windows, levels)` or a generic
+  `options(Vec<OptionGroup { title, rows: Vec<(value, label, detail)>, current }>)`.
+- **`ModelPickerMenuEl` (free):** effort is the fixed `Effort::{Low, Medium, High}` enum and the
+  Thinking and Web search toggles always render. ACP effort levels are an arbitrary list
+  (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`…), and an always-on Web toggle we can't honour
+  would be a fake control. **Ask:** level list as data, and hide toggles the host doesn't provide.
+
+## 4. Display-only parts that need callbacks
+
+- **`ApprovalCardEl`:** no decision callback, so it can't answer `session/request_permission`. The
+  app draws its own card with the request's own options. **Ask:** `on_decision(Fn(option_id))` with
+  options taken from the request.
+- **`ToolCallRowEl`:** no `on_click`/expand for output, no icon slot (every kind draws `·`), so
+  hosts wrap it and add their own expander. **Ask:** `on_toggle`, `expanded(body)`, `icon(Svg)`.
+- **`SubagentTreeEl`:** no `.theme()` setter (always `Theme::DARK`, wrong in light mode) and no row
+  press callback.
+
+## 5. `WorkspaceSidebarEl` doesn't fit a coding-agent sidebar
+
+It models SaaS workspaces (name + plan), favourites, flat projects and a storage meter whose default
+is `0.38` (a fake value unless the host overrides it). A desktop agent needs a project → sessions
+tree with nested, indented rows, an active row, a busy indicator per session and section rows with
+icons and shortcuts. **App workaround:** own sidebar. **Ask:** a `ProjectTreeEl` (folders with
+nested items, collapse state owned by the host, per-row trailing slot).
+
+## 6. Fonts and sizes are hard-coded
+
+`TimerText` and `ToolCallRowEl` set `font_family("JetBrains Mono")`; `MarkdownEl` and the code block
+use the generic `"monospace"`. Neither is guaranteed on Windows (JetBrains Mono isn't installed by
+default, and GPUI doesn't resolve generic families everywhere). `MarkdownEl` fixes body text at
+14 px. **Ask:** a mono family token with platform fallbacks (Cascadia Mono, Consolas, SF Mono) and a
+body size that follows the host's text size.
+
+## 7. Smaller things
+
+- **`MarkdownEl` id:** every instance uses `.id("oxyn-md")`, so two answers in one parent collide;
+  hosts must wrap each in a unique id. Inline runs render as flex-wrapped `div`s per run, so a long
+  run wraps as a block instead of flowing; code blocks have no copy button (only the separate
+  `CodeBlockEl`).
+- **Tooltips:** `TooltipEl` (Pro) is `RenderOnce`, but GPUI's `.tooltip()` wants an `AnyView`, so
+  every host writes a wrapper view. **Ask:** `oxyn_gpui::tooltip(text, shortcut) -> impl Fn(&mut
+  Window, &mut App) -> AnyView`.
+- **Theming:** custom themes need const array writes over `Theme::colors`. **Ask:** a
+  `Theme::with(&[(ColorRole, Color)])` const builder (the app has one in `src/theme.rs`). Elements
+  silently default to `Theme::DARK` when a host forgets `.theme()`.
+- **Honest states in run models:** `AgentState::Cancelled { after }` requires a duration and `Done`
+  draws "Returned · {result}". Prime Agent's subagent roster has a status but no duration, so a
+  cancelled child can't be shown without inventing "Interrupted after 0s". **Ask:**
+  `Option<Duration>` there.
+- **`ShimmerText` / `TimerText`:** both need host-side models (`Shimmer` with `update` + `paint`,
+  `TimerView` usually from `timer_view(state, meter, pack)`). A small `ShimmerText::live(text, now)`
+  and `TimerText::elapsed(duration)` would cover the common case.
+- **`TabsEl::on_select`** takes `Fn(usize, …)` while GPUI listeners pass `&T`; it can't take
+  `cx.listener(..)` directly. Worth documenting.
+- **Pro coverage on Windows:** Oxyn's CI builds the GPUI example on Linux only; this app's Windows
+  CI is the first Windows build of `oxyn-gpui` we know of. No Windows-specific breakage so far.

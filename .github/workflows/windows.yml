@@ -1,0 +1,43 @@
+name: windows
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Oxyn + Pro overlay into vendor/oxyn
+        uses: ./.github/actions/oxyn
+        with:
+          rev: dc100259e577069321fb8020f01097ec1d6dc3a7
+          token: ${{ secrets.OXYN_PRO_TOKEN }}
+          require: ${{ github.event_name == 'push' && '1' || '' }}
+      # Oxyn's toolchain (its rust-toolchain.toml pins 1.99); this repo's rust-toolchain.toml matches.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99"
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --locked 2>&1 | Tee-Object build.log
+        shell: pwsh
+      - name: Screenshot (idle shell, no Prime Agent binary)
+        run: pwsh -File scripts/ci-screenshot.ps1
+        shell: pwsh
+      - name: Upload screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenshot
+          path: screenshot.png
+          if-no-files-found: warn
+      - name: Test
+        run: cargo test --locked
+      - name: Upload exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: prime-agent-desktop
+          path: target/debug/prime-agent-desktop.exe
