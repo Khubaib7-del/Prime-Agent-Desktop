@@ -12,8 +12,9 @@ use std::{
 
 use gpui::{
     AnyElement, AnyView, App, ClickEvent, Context, Div, ElementId, Entity, ExternalPaths,
-    FocusHandle, Focusable, FontWeight, Hsla, IntoElement, MouseButton, PathPromptOptions, Render,
-    ScrollHandle, SharedString, Stateful, Window, anchored, deferred, div, point, prelude::*, px,
+    FocusHandle, Focusable, FollowMode, FontWeight, IntoElement, ListAlignment, ListState,
+    PathPromptOptions, Render, Stateful, WeakEntity, Window, anchored, deferred, div, list,
+    prelude::*, px,
 };
 use oxyn_core::{
     AgentState, ClockMs,
@@ -21,7 +22,7 @@ use oxyn_core::{
     run::{AgentNode, CancelledBy, RunGraph, Target, ToolCall, ToolCallState, ToolErrorKind, ToolKind, TreeVariant},
     text::{Shimmer, ShimmerVariant, TimerView},
 };
-use oxyn_gpui::{MarkdownEl, ShimmerText, SubagentTreeEl, TabsEl, TimerText, ToolCallRowEl};
+use oxyn_gpui::{ShimmerText, SubagentTreeEl, TabsEl, TimerText, ToolCallRowEl};
 
 use crate::{
     agent::{Agent, Event, Permission},
@@ -30,8 +31,11 @@ use crate::{
     config::{Pickers, split_provider},
     conversation::{Conversation, Step, Tool, groups, summary},
     input::{PromptEvent, PromptInput},
+    flight::{self, Flight, Pose},
+    markdown, motion,
     session::History,
-    theme::{Palette, radius, text},
+    splash, stream,
+    theme::{self, Palette, radius, text},
     workspace::{Attachment, Changes, MAX_ATTACHMENTS},
 };
 
@@ -53,6 +57,12 @@ const PANE_CLOSE: Duration = Duration::from_millis(240);
 const SIDEBAR_WIDTH: f32 = 260.;
 const RIGHT_WIDTH: f32 = 380.;
 const COLUMN: f32 = 768.;
+/// The butterfly's flight is the same every launch (any seed flies; this one opens well).
+const FLIGHT_SEED: u64 = 0x5052_494D_4501;
+/// Rows an open activity group shows before the rest fold behind "Show N earlier steps".
+const TRAIL_TAIL: usize = 40;
+/// Most ACP events applied in one update (one redraw); the rest wait for the next.
+const EVENT_BATCH: usize = 512;
 
 const PLACEHOLDER_NEW: &str = "Ask Prime Agent to work on this folder";
 const PLACEHOLDER_FOLLOW: &str = "Press ↑ to recall previous messages";
@@ -70,6 +80,7 @@ enum Menu {
 }
 
 pub struct Shell {
+    weak: WeakEntity<Shell>,
     focus: FocusHandle,
     palette: Palette,
     sidebar: Pane,
@@ -88,7 +99,15 @@ pub struct Shell {
     /// Activity groups the user opened or closed, by (session key, turn, first step).
     toggled_groups: BTreeSet<(String, usize, usize)>,
     collapsed_projects: BTreeSet<PathBuf>,
+    /// Long activity groups the user unfolded completely.
+    full_groups: BTreeSet<(String, usize, usize)>,
     shimmer: Shimmer,
+    /// Last time the ticker redrew for a second-resolution timer (reduced motion only).
+    last_tick_s: u64,
+    /// The empty state's butterfly, and the clock reading it was last advanced to (`None` while
+    /// the empty state is off screen, so it resumes without a jump).
+    flight: Flight,
+    flight_ms: Option<u64>,
 }
 
 struct Session {
@@ -97,7 +116,9 @@ struct Session {
     connection: Connection,
     conversation: Conversation,
     pickers: Pickers,
-    scroll: ScrollHandle,
+    /// The transcript: one list item per turn, virtualised, following the tail unless the user
+    /// scrolls up.
+    list: ListState,
     draft: String,
     sent: Vec<String>,
     recall: Option<usize>,
@@ -118,6 +139,8 @@ impl Session {
     fn new(mut history: History) -> Self {
         let turns = std::mem::take(&mut history.turns);
         let sent = turns.iter().map(|turn| turn.prompt.clone()).collect();
+        let list = ListState::new(turns.len(), ListAlignment::Top, px(800.));
+        list.set_follow_mode(FollowMode::Tail);
         Self {
             history,
             agent: None,
@@ -127,7 +150,7 @@ impl Session {
                 ..Conversation::default()
             },
             pickers: Pickers::default(),
-            scroll: ScrollHandle::new(),
+            list,
             draft: String::new(),
             sent,
             recall: None,
@@ -166,6 +189,7 @@ impl Shell {
         let active = history.len();
         history.push(History::new(std::env::current_dir().unwrap_or_default()));
         let mut shell = Self {
+            weak: cx.weak_entity(),
             focus: cx.focus_handle(),
             palette,
             sidebar: Pane::new(SIDEBAR_WIDTH, true),
@@ -183,14 +207,48 @@ impl Shell {
             storage_error,
             toggled_groups: BTreeSet::new(),
             collapsed_projects: BTreeSet::new(),
+            full_groups: BTreeSet::new(),
             shimmer: Shimmer::new(ShimmerVariant::default()),
+            last_tick_s: 0,
+            flight: Flight::new(FLIGHT_SEED),
+            flight_ms: None,
         };
         shell.connect(active, cx);
+        Self::start_ticker(cx);
         shell
     }
 
     fn session(&self) -> &Session {
         &self.sessions[self.active]
+    }
+
+    /// Redraws every 125 ms while a run is live (the working pulse, run timers), once a second
+    /// under reduced motion. Smooth per-frame animation (the empty state's butterfly, pane slides,
+    /// the shimmer) asks for frames itself, only while it is on screen.
+    fn start_ticker(cx: &mut Context<Self>) {
+        cx.spawn(async move |shell, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(splash::TICK_MS))
+                    .await;
+                let alive = shell.update(cx, |shell, cx| {
+                    let busy = shell.sessions.iter().any(|s| s.conversation.busy);
+                    if motion::reduced() {
+                        let second = clock::now_ms() / 1000;
+                        if busy && second != shell.last_tick_s {
+                            shell.last_tick_s = second;
+                            cx.notify();
+                        }
+                    } else if busy {
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     // ── agent connection ──
@@ -210,11 +268,21 @@ impl Shell {
                 session.agent = Some(agent);
                 session.connection = Connection::Connecting;
                 cx.spawn(async move |shell, cx| {
-                    while let Ok(event) = events.recv().await {
-                        if shell
-                            .update(cx, |shell, cx| shell.agent_event(index, event, cx))
-                            .is_err()
+                    // Everything that queued while the UI was busy is applied in one update:
+                    // chunks coalesce, the answer is re-parsed once, and the window redraws once.
+                    while let Ok(first) = events.recv().await {
+                        let mut batch = vec![first];
+                        while batch.len() < EVENT_BATCH
+                            && let Ok(next) = events.try_recv()
                         {
+                            batch.push(next);
+                        }
+                        let applied = shell.update(cx, |shell, cx| {
+                            for event in stream::coalesce(batch) {
+                                shell.agent_event(index, event, cx);
+                            }
+                        });
+                        if applied.is_err() {
                             break;
                         }
                     }
@@ -230,14 +298,10 @@ impl Shell {
     }
 
     fn agent_event(&mut self, index: usize, event: Event, cx: &mut Context<Self>) {
-        let follow = index == self.active && !self.away_from_latest();
         let session = &mut self.sessions[index];
         let event = match event {
             Event::Permission(permission) if !session.conversation.stopping => {
                 session.permissions.push(permission);
-                if follow {
-                    session.scroll.scroll_to_bottom();
-                }
                 cx.notify();
                 return;
             }
@@ -262,9 +326,6 @@ impl Shell {
         if let Event::Disconnected(message) = &event {
             session.agent = None;
             session.connection = Connection::Failed(message.clone());
-        }
-        if follow {
-            session.scroll.scroll_to_bottom();
         }
         let was_busy = session.conversation.busy;
         session.conversation.apply(event);
@@ -300,7 +361,7 @@ impl Shell {
         } else {
             PLACEHOLDER_FOLLOW
         };
-        next.scroll.scroll_to_bottom();
+        next.list.set_follow_mode(FollowMode::Tail);
         self.draft.update(cx, |input, cx| {
             input.set_text(&draft, cx);
             input.set_placeholder(placeholder, cx);
@@ -407,7 +468,11 @@ impl Shell {
             .iter()
             .map(|attachment| attachment.name.clone())
             .collect();
+        let turns = session.conversation.turns.len();
         session.conversation.submit(prompt.clone(), names, connecting);
+        session.list.splice(turns..turns, 1);
+        // Sending jumps back to the latest turn and follows it again.
+        session.list.set_follow_mode(FollowMode::Tail);
         session.sent.push(prompt);
         session.recall = None;
         if session
@@ -430,7 +495,6 @@ impl Shell {
                 cx,
             );
         }
-        self.session().scroll.scroll_to_bottom();
         cx.notify();
     }
 
@@ -496,8 +560,7 @@ impl Shell {
     }
 
     fn away_from_latest(&self) -> bool {
-        let scroll = &self.session().scroll;
-        scroll.max_offset().y + scroll.offset().y > px(48.)
+        !self.session().list.is_following_tail()
     }
 
     // ── files ──
@@ -729,7 +792,13 @@ impl Shell {
                         .when(!active, |row| row.hover(|row| row.bg(p.hover)))
                         .cursor_pointer()
                         .child(div().flex_1().min_w_0().truncate().child(session.title()))
-                        .when(busy, |row| row.child(icon("loader-circle", 13., p.muted)))
+                        .when(busy, |row| {
+                            row.child(splash::pulse(
+                                splash::pulse_frame(clock::now_ms(), motion::reduced()),
+                                11.,
+                                p.muted,
+                            ))
+                        })
                         .on_click(cx.listener(move |shell, _, window, cx| {
                             shell.select(index, window, cx)
                         })),
@@ -750,7 +819,7 @@ impl Shell {
                     .items_center()
                     .gap(px(8.))
                     .px(px(6.))
-                    .child(prime_mark(20., p.fg))
+                    .child(prime_mark(15., p.fg))
                     .child(
                         div()
                             .flex_1()
@@ -771,7 +840,7 @@ impl Shell {
                     )),
             )
             .child(
-                nav_row("new-session", p, "square-pen", "New session".into(), false)
+                nav_row("new-session", p, "add-circle", "New session".into(), false)
                     .child(shortcut(p, "Ctrl+N"))
                     .on_click(cx.listener(|shell, _, window, cx| {
                         let workspace = shell.session().history.workspace.clone();
@@ -859,7 +928,7 @@ impl Shell {
                         cx.notify();
                     }),
                 ))
-                .child(prime_mark(18., p.fg))
+                .child(prime_mark(13., p.fg))
             })
             .child(
                 div()
@@ -1217,15 +1286,21 @@ impl Shell {
                     .flex_col()
                     .gap(px(14.))
                     .child(
+                        // The Prime Agent butterfly in flight over the welcome line, its wings
+                        // lined up with the text (the box leaves room for the bob and tilt).
                         div()
                             .flex()
                             .flex_col()
-                            .items_center()
-                            .gap(px(14.))
+                            .gap(px(6.))
                             .mb(px(10.))
-                            .child(prime_mark(40., p.fg))
+                            .child(div().ml(px(4. - flight::LIFT_LIMIT)).child(splash::butterfly(
+                                72.,
+                                if motion::reduced() { Pose::REST } else { self.flight.pose() },
+                                p.fg,
+                            )))
                             .child(
                                 div()
+                                    .px(px(4.))
                                     .text_size(px(24.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .child(format!("What should we build in {folder}?")),
@@ -1270,184 +1345,228 @@ impl Shell {
             )
     }
 
-    fn transcript(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    /// Wraps a handler so it reaches this shell through a weak handle. Unlike `cx.listener` it
+    /// needs no `Context`, so rows the transcript list renders outside `Shell::render` use it.
+    fn on<E: ?Sized + 'static>(
+        &self,
+        f: impl Fn(&mut Shell, &E, &mut Window, &mut Context<Shell>) + 'static,
+    ) -> impl Fn(&E, &mut Window, &mut App) + 'static {
+        let weak = self.weak.clone();
+        move |event, window, cx| {
+            let _ = weak.update(cx, |shell, cx| f(shell, event, window, cx));
+        }
+    }
+
+    /// Height of turn `turn` changed outside the stream (a toggle): let the list measure it again.
+    fn remeasure(&self, turn: usize) {
+        self.session().list.remeasure_items(turn..turn + 1);
+    }
+
+    /// One turn of the active session: the transcript list's item `turn_index`. Only items in
+    /// (or near) the viewport are rendered, so long sessions cost what is on screen.
+    fn turn_el(&self, turn_index: usize) -> AnyElement {
         let p = self.palette;
         let session = self.session();
+        let Some(turn) = session.conversation.turns.get(turn_index) else {
+            return div().into_any_element();
+        };
         let key = session.history.key.clone();
         let now = clock::now_ms();
         let turns_len = session.conversation.turns.len();
-        let mut column = div().w_full().max_w(px(COLUMN)).flex().flex_col().gap(px(18.)).px(px(24.)).py(px(20.));
-        for (turn_index, turn) in session.conversation.turns.iter().enumerate() {
-            let live = session.conversation.busy && turn_index + 1 == turns_len;
-            // User message.
-            column = column.child(
+        let live = session.conversation.busy && turn_index + 1 == turns_len;
+        let mut body = div()
+            .w_full()
+            .max_w(px(COLUMN))
+            .flex()
+            .flex_col()
+            .gap(px(18.))
+            .px(px(24.))
+            .pt(px(if turn_index == 0 { 20. } else { 10. }))
+            .pb(px(if turn_index + 1 == turns_len { 24. } else { 10. }));
+        // User message.
+        body = body.child(
+            div()
+                .flex()
+                .flex_col()
+                .items_end()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .max_w(relative_px(0.8))
+                        .px(px(14.))
+                        .py(px(10.))
+                        .rounded(px(radius::CARD))
+                        .bg(p.raised)
+                        .text_size(px(text::BODY))
+                        .line_height(px(23.))
+                        .children(turn.prompt.lines().map(|line| div().child(if line.is_empty() { " ".to_owned() } else { line.to_owned() }))),
+                )
+                .when(!turn.attachments.is_empty(), |c| {
+                    c.child(
+                        div().flex().flex_wrap().justify_end().gap(px(6.)).children(
+                            turn.attachments.iter().map(|name| chip(p, "paperclip", name.clone())),
+                        ),
+                    )
+                }),
+        );
+        // Run header: only real elapsed time (no token figures without usage events).
+        let elapsed = if live {
+            turn.started_at.map(|start| now.saturating_sub(start))
+        } else {
+            turn.worked_ms
+        };
+        if let Some(ms) = elapsed {
+            body = body.child(
                 div()
                     .flex()
-                    .flex_col()
-                    .items_end()
-                    .gap(px(6.))
+                    .items_center()
+                    .gap(px(8.))
+                    .pb(px(6.))
+                    .border_b_1()
+                    .border_color(p.hairline)
+                    .text_size(px(text::SMALL))
+                    .text_color(p.muted)
+                    .child(if live { "Working" } else { "Worked" })
                     .child(
-                        div()
-                            .max_w(relative_px(0.8))
-                            .px(px(14.))
-                            .py(px(10.))
-                            .rounded(px(radius::CARD))
-                            .bg(p.raised)
-                            .text_size(px(text::BODY))
-                            .line_height(px(23.))
-                            .children(turn.prompt.lines().map(|line| div().child(if line.is_empty() { " ".to_owned() } else { line.to_owned() }))),
-                    )
-                    .when(!turn.attachments.is_empty(), |c| {
-                        c.child(
-                            div().flex().flex_wrap().justify_end().gap(px(6.)).children(
-                                turn.attachments.iter().map(|name| chip(p, "paperclip", name.clone())),
-                            ),
-                        )
-                    }),
+                        TimerText::new(TimerView {
+                            text: clock::format_elapsed(ms),
+                            reserve: "00m 00s".into(),
+                            paused: !session.permissions.is_empty() && live,
+                            settled: !live,
+                        })
+                        .theme(p.theme)
+                        .font_size(text::SMALL),
+                    ),
             );
-            // Run header: only real elapsed time (no token figures without usage events).
-            let elapsed = if live {
-                turn.started_at.map(|start| now.saturating_sub(start))
-            } else {
-                turn.worked_ms
-            };
-            if let Some(ms) = elapsed {
-                column = column.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .pb(px(6.))
-                        .border_b_1()
-                        .border_color(p.hairline)
-                        .text_size(px(text::SMALL))
-                        .text_color(p.muted)
-                        .child(if live { "Working" } else { "Worked" })
-                        .child(
-                            TimerText::new(TimerView {
-                                text: clock::format_elapsed(ms),
-                                reserve: "00m 00s".into(),
-                                paused: !session.permissions.is_empty() && live,
-                                settled: !live,
-                            })
-                            .theme(p.theme)
-                            .font_size(text::SMALL),
-                        ),
-                );
-            }
-            let mut answer = String::new();
-            for part in groups(&turn.steps) {
-                match part {
-                    Ok(index) => {
-                        if let Step::Text(text) = &turn.steps[index] {
-                            answer.push_str(text);
-                            answer.push('\n');
-                            column = column.child(
-                                div()
-                                    .id(ElementId::Name(format!("answer-{turn_index}-{index}").into()))
-                                    .text_size(px(text::BODY))
-                                    .line_height(px(24.))
-                                    .child(MarkdownEl::new(text.clone()).theme(p.theme)),
-                            );
-                        }
+        }
+        let mut answer = String::new();
+        for part in groups(&turn.steps) {
+            match part {
+                Ok(index) => {
+                    if let Step::Text(text) = &turn.steps[index] {
+                        answer.push_str(&text.text);
+                        answer.push('\n');
+                        body = body.child(markdown::answer(p, &format!("md-{key}-{turn_index}-{index}"), &text.doc));
                     }
-                    Err(group) => {
-                        let toggle_key = (key.clone(), turn_index, group.range.start);
-                        let toggled = self.toggled_groups.contains(&toggle_key);
-                        let steps = &turn.steps[group.range.clone()];
-                        // Live groups start open, settled multi-step groups start folded.
-                        let open = if live || steps.len() == 1 { !toggled } else { toggled };
-                        let mut trail = div().flex().flex_col().gap(px(2.));
-                        if steps.len() > 1 {
+                }
+                Err(group) => {
+                    let toggle_key = (key.clone(), turn_index, group.range.start);
+                    let toggled = self.toggled_groups.contains(&toggle_key);
+                    let steps = &turn.steps[group.range.clone()];
+                    // Live groups start open, settled multi-step groups start folded.
+                    let open = if live || steps.len() == 1 { !toggled } else { toggled };
+                    let mut trail = div().flex().flex_col().gap(px(2.));
+                    if steps.len() > 1 {
+                        let k = toggle_key.clone();
+                        trail = trail.child(
+                            div()
+                                .id(ElementId::Name(format!("group-{turn_index}-{}", group.range.start).into()))
+                                .h(px(28.))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .text_size(px(text::UI))
+                                .text_color(p.muted)
+                                .hover(|row| row.text_color(p.fg))
+                                .cursor_pointer()
+                                .child(summary(steps))
+                                .child(icon(if open { "chevron-down" } else { "chevron-right" }, 14., p.subtle))
+                                .on_click(self.on(move |shell, _: &ClickEvent, _, cx| {
+                                    if !shell.toggled_groups.remove(&k) {
+                                        shell.toggled_groups.insert(k.clone());
+                                    }
+                                    shell.remeasure(turn_index);
+                                    cx.notify();
+                                })),
+                        );
+                    }
+                    if open {
+                        // Long runs show their latest rows; the rest sit behind one row.
+                        let full = self.full_groups.contains(&toggle_key);
+                        let hidden = if full { 0 } else { steps.len().saturating_sub(TRAIL_TAIL) };
+                        if hidden > 0 {
                             let k = toggle_key.clone();
                             trail = trail.child(
                                 div()
-                                    .id(ElementId::Name(format!("group-{turn_index}-{}", group.range.start).into()))
-                                    .h(px(28.))
+                                    .id(ElementId::Name(format!("earlier-{turn_index}-{}", group.range.start).into()))
+                                    .h(px(26.))
+                                    .pl(px(6.))
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.))
-                                    .text_size(px(text::UI))
-                                    .text_color(p.muted)
+                                    .text_size(px(text::SMALL))
+                                    .text_color(p.subtle)
                                     .hover(|row| row.text_color(p.fg))
                                     .cursor_pointer()
-                                    .child(summary(steps))
-                                    .child(icon(if open { "chevron-down" } else { "chevron-right" }, 14., p.subtle))
-                                    .on_click(cx.listener(move |shell, _, _, cx| {
-                                        if !shell.toggled_groups.remove(&k) {
-                                            shell.toggled_groups.insert(k.clone());
-                                        }
+                                    .child(format!("Show {hidden} earlier {}", if hidden == 1 { "step" } else { "steps" }))
+                                    .on_click(self.on(move |shell, _: &ClickEvent, _, cx| {
+                                        shell.full_groups.insert(k.clone());
+                                        shell.remeasure(turn_index);
                                         cx.notify();
                                     })),
                             );
                         }
-                        if open {
-                            for (offset, step) in steps.iter().enumerate() {
-                                let index = group.range.start + offset;
-                                trail = trail.child(self.trail_row(turn_index, index, step, live, cx));
-                            }
+                        for (offset, step) in steps.iter().enumerate().skip(hidden) {
+                            let index = group.range.start + offset;
+                            trail = trail.child(self.trail_row(turn_index, index, step, live));
                         }
-                        column = column.child(trail);
                     }
+                    body = body.child(trail);
                 }
-            }
-            if live {
-                for permission in &session.permissions {
-                    column = column.child(self.permission_card(permission, cx));
-                }
-                let activity = session.conversation.activity();
-                let paint = self.shimmer.paint(clock::now(), text::UI, false);
-                column = column.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .h(px(28.))
-                        .child(prime_mark(16., p.fg))
-                        .child(
-                            ShimmerText::new(
-                                activity,
-                                paint,
-                                self.shimmer.base_level(clock::now(), false),
-                                self.shimmer.warn_level(clock::now()),
-                            )
-                            .theme(p.theme)
-                            .font_size(text::UI),
-                        ),
-                );
-                window.request_animation_frame();
-            } else if let Some(outcome) = &turn.outcome {
-                column = column.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .text_size(px(text::SMALL))
-                        .text_color(if outcome == "Stopped" { p.muted } else { p.danger })
-                        .child(icon(if outcome == "Stopped" { "ban" } else { "circle-alert" }, 14., p.subtle))
-                        .child(outcome.clone()),
-                );
-            }
-            if !live && !answer.is_empty() {
-                let copy = answer.trim_end().to_owned();
-                column = column.child(
-                    div().flex().gap(px(2.)).child(icon_button(
-                        ElementId::Name(format!("copy-{turn_index}").into()),
-                        p,
-                        "copy",
-                        "Copy answer",
-                        None,
-                        cx.listener(move |_, _, _, cx| {
-                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy.clone()))
-                        }),
-                    )),
-                );
             }
         }
-        column
+        if live {
+            for permission in &session.permissions {
+                body = body.child(self.permission_card(permission));
+            }
+            let activity = session.conversation.activity();
+            let paint = self.shimmer.paint(clock::now(), text::UI, motion::reduced());
+            body = body.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .h(px(28.))
+                    .child(splash::pulse(splash::pulse_frame(now, motion::reduced()), 14., p.fg))
+                    .child(
+                        ShimmerText::new(
+                            activity,
+                            paint,
+                            self.shimmer.base_level(clock::now(), motion::reduced()),
+                            self.shimmer.warn_level(clock::now()),
+                        )
+                        .theme(p.theme)
+                        .font_size(text::UI),
+                    ),
+            );
+        } else if let Some(outcome) = &turn.outcome {
+            body = body.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .text_size(px(text::SMALL))
+                    .text_color(if outcome == "Stopped" { p.muted } else { p.danger })
+                    .child(icon(if outcome == "Stopped" { "ban" } else { "circle-alert" }, 14., p.subtle))
+                    .child(outcome.clone()),
+            );
+        }
+        if !live && !answer.is_empty() {
+            let copy = answer.trim_end().to_owned();
+            body = body.child(
+                div().flex().gap(px(2.)).child(icon_button(
+                    ElementId::Name(format!("copy-{turn_index}").into()),
+                    p,
+                    "copy",
+                    "Copy answer",
+                    None,
+                    move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy.clone())),
+                )),
+            );
+        }
+        div().w_full().flex().justify_center().child(body).into_any_element()
     }
 
-    fn trail_row(&self, turn: usize, index: usize, step: &Step, live: bool, cx: &Context<Self>) -> AnyElement {
+    fn trail_row(&self, turn: usize, index: usize, step: &Step, live: bool) -> AnyElement {
         let p = self.palette;
         match step {
             Step::Thought(thought) => {
@@ -1474,7 +1593,7 @@ impl Shell {
                             .child(icon("brain", 15., p.subtle))
                             .child(label)
                             .child(icon(if thought.expanded { "chevron-down" } else { "chevron-right" }, 13., p.subtle))
-                            .on_click(cx.listener(move |shell, _, _, cx| {
+                            .on_click(self.on(move |shell, _: &ClickEvent, _, cx| {
                                 let session = &mut shell.sessions[shell.active];
                                 if let Some(Step::Thought(t)) = session
                                     .conversation
@@ -1484,6 +1603,7 @@ impl Shell {
                                 {
                                     t.expanded = !t.expanded;
                                 }
+                                shell.remeasure(turn);
                                 cx.notify();
                             })),
                     )
@@ -1525,7 +1645,7 @@ impl Shell {
                                     .overflow_hidden()
                                     .child(ToolCallRowEl::new(oxyn_call(tool), clock::now()).theme(p.theme)),
                             )
-                            .on_click(cx.listener(move |shell, _, _, cx| {
+                            .on_click(self.on(move |shell, _: &ClickEvent, _, cx| {
                                 let session = &mut shell.sessions[shell.active];
                                 if let Some(Step::Tool(t)) = session
                                     .conversation
@@ -1535,6 +1655,7 @@ impl Shell {
                                 {
                                     t.expanded = !t.expanded;
                                 }
+                                shell.remeasure(turn);
                                 cx.notify();
                             })),
                     )
@@ -1553,7 +1674,7 @@ impl Shell {
                                 .overflow_hidden()
                                 .rounded(px(radius::ROW))
                                 .bg(p.strip)
-                                .font_family("JetBrains Mono")
+                                .font_family(theme::MONO)
                                 .text_size(px(12.))
                                 .line_height(px(18.))
                                 .text_color(p.muted)
@@ -1566,7 +1687,7 @@ impl Shell {
         }
     }
 
-    fn permission_card(&self, permission: &Permission, cx: &Context<Self>) -> Div {
+    fn permission_card(&self, permission: &Permission) -> Div {
         let p = self.palette;
         let stopping = self.session().conversation.stopping;
         div()
@@ -1594,7 +1715,7 @@ impl Shell {
                         .p(px(10.))
                         .rounded(px(radius::ROW))
                         .bg(p.strip)
-                        .font_family("JetBrains Mono")
+                        .font_family(theme::MONO)
                         .text_size(px(12.))
                         .text_color(p.muted)
                         .children(permission.details.lines().take(14).map(|l| div().child(l.to_owned()))),
@@ -1617,7 +1738,7 @@ impl Shell {
                             .when(i != 0, |b| b.bg(p.card).hover(|b| b.bg(p.hover)))
                             .when(!stopping, |b| b.cursor_pointer())
                             .child(name.clone())
-                            .on_click(cx.listener(move |shell, _, _, cx| {
+                            .on_click(self.on(move |shell, _: &ClickEvent, _, cx| {
                                 shell.respond_to_permission(request.clone(), Some(option.clone()), cx)
                             }))
                     }),
@@ -1802,7 +1923,7 @@ impl Shell {
                                 .child(div().flex_1().min_w_0().truncate().child(change.path.display().to_string()))
                                 .child(
                                     div()
-                                        .font_family("JetBrains Mono")
+                                        .font_family(theme::MONO)
                                         .text_size(px(11.))
                                         .text_color(match status.as_str() {
                                             "??" | "A" => p.add,
@@ -1826,7 +1947,7 @@ impl Shell {
                         .rounded(px(radius::ROW))
                         .bg(p.strip)
                         .overflow_y_scroll()
-                        .font_family("JetBrains Mono")
+                        .font_family(theme::MONO)
                         .text_size(px(12.))
                         .line_height(px(18.))
                         .child(match &self.patch {
@@ -1880,8 +2001,24 @@ impl Render for Shell {
                 _ => AgentState::Streaming,
             };
             self.shimmer.update(self.session().conversation.activity(), &state, clock::now());
+            // The shimmer sweeps per frame; everything else on a live turn ticks on the timer.
+            if !motion::reduced() {
+                window.request_animation_frame();
+            }
         }
         let empty = self.session().conversation.turns.is_empty();
+        // The butterfly flies only while the empty state is drawn and motion is allowed: advance
+        // it by the real time since the last frame and ask for the next one.
+        if empty && !motion::reduced() {
+            let now = clock::now_ms();
+            if let Some(last) = self.flight_ms {
+                self.flight.advance_ms(now.saturating_sub(last));
+            }
+            self.flight_ms = Some(now);
+            window.request_animation_frame();
+        } else {
+            self.flight_ms = None;
+        }
         let away = !empty && self.away_from_latest();
         let main = div()
             .flex_1()
@@ -1895,22 +2032,18 @@ impl Render for Shell {
             .child(if empty {
                 div().flex_1().min_h_0().child(self.empty_state(window, cx))
             } else {
-                let transcript = self.transcript(window, cx);
+                let weak = self.weak.clone();
+                let transcript = list(self.session().list.clone(), move |index, _, cx| {
+                    weak.upgrade()
+                        .map(|shell| shell.read(cx).turn_el(index))
+                        .unwrap_or_else(|| div().into_any_element())
+                })
+                .size_full();
                 div()
                     .flex_1()
                     .min_h_0()
                     .relative()
-                    .child(
-                        div()
-                            .id(("transcript", self.active))
-                            .size_full()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.session().scroll)
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .child(transcript),
-                    )
+                    .child(transcript)
                     .when(away, |area| {
                         area.child(
                             div().absolute().bottom(px(12.)).w_full().flex().justify_center().child(
@@ -1928,7 +2061,9 @@ impl Render for Shell {
                                     .cursor_pointer()
                                     .child(icon("arrow-down", 16., p.fg))
                                     .on_click(cx.listener(|shell, _, _, cx| {
-                                        shell.session().scroll.scroll_to_bottom();
+                                        let list = &shell.session().list;
+                                        list.scroll_to_end();
+                                        list.set_follow_mode(FollowMode::Tail);
                                         cx.notify();
                                     })),
                             ),
@@ -2251,11 +2386,6 @@ fn pane_slot(width: f32, open_width: f32, content: Div) -> Div {
         .h_full()
         .overflow_hidden()
         .child(div().w(px(open_width)).h_full().child(content))
-}
-
-#[allow(dead_code)]
-fn _unused(_: Hsla, _: SharedString, _: MouseButton) {
-    let _ = point(px(0.), px(0.));
 }
 
 struct Pane {

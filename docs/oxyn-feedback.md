@@ -116,3 +116,17 @@ body size that follows the host's text size.
   `cx.listener(..)` directly. Worth documenting.
 - **Pro coverage on Windows:** Oxyn's CI builds the GPUI example on Linux only; this app's Windows
   CI is the first Windows build of `oxyn-gpui` we know of. No Windows-specific breakage so far.
+
+## Found while building the brand, icons and streaming pass (2026-12-04)
+
+- `MarkdownEl` re-parses the whole message on every render, and its block renderer is private, so apps can't draw cached or incrementally parsed blocks. Proposal: expose the block renderer and an incremental parser (re-parse only the open tail block).
+- No tail-following, virtualised thread component. Agent apps all need one (pinned to latest unless the user scrolls up).
+- No reduced-motion detection; `ShimmerText` needs a redraw every frame. Proposal: a shared motion setting read from the OS, and timer-driven shimmer.
+- `CommandPaletteEl` draws ⌕ and ⌘ as glyphs (⌘ is wrong on Windows), has no real text input, and has no icon slot per command.
+
+## Found while making the empty-state butterfly fly (2026-12-04)
+
+- **No transforms beyond `Svg::with_transformation`.** GPUI's transform is scale + rotate + translate about the element's centre, for `svg()` only (divs and images can't be transformed), with no skew or perspective. A faux-3D wing fold had to be a horizontal scale about an offset pivot (the host solves the translation that keeps the pivot fixed) plus a little vertical stretch. **Ask:** an `oxyn_gpui` transform helper that takes a pivot (`pivot`, `scale`, `rotate`), and, if GPUI ever grows it, skew for fold effects.
+- **Springs are tokens, not integrators.** `spring.snap/soft/follow/calm` give nominal t95 durations for tools without spring support; there is no stepper, so impulse-driven motion (a wingbeat kick, gravity, drag) is host code (`src/flight.rs`: fixed-step semi-implicit Euler, frame-rate independent). **Ask:** a small deterministic `Spring { stiffness, damping }` stepper with `impulse(v)` and a fixed-step accumulator in `oxyn-core`, unit-testable like `MotionClock`.
+- **`MotionClock` isn't wired to GPUI window state.** It knows focused / unfocused / hidden and per-kind rate caps, but the host must feed it the window state and drive frames itself; this app requests frames directly while the empty state is drawn. **Ask:** an `oxyn_gpui` adapter that reads GPUI's window activation/visibility into `MotionClock` and requests frames per `next_frame_in`, plus the OS reduced-motion read (asked above).
+- **Brand marks are single paths.** `brand_mark` draws a whole SVG; animating parts of a mark (wings, layers) meant splitting the app's SVG into per-layer files sharing one viewBox. **Ask:** let `brand_mark` take a layer / element id so one asset can be drawn in parts.

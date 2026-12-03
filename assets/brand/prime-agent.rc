@@ -1,0 +1,2 @@
+// Resource 1 is the icon GPUI's Windows platform loads for every window (and Explorer shows).
+1 ICON "prime-agent.ico"

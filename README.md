@@ -1,0 +1,151 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/prime-butterfly.svg">
+    <img src="assets/brand/prime-butterfly-black.svg" alt="Prime Agent butterfly" width="96">
+  </picture>
+</p>
+
+# Prime Agent Desktop
+
+A native Windows client for [Prime Agent](https://github.com/PrimeIntellect-ai/prime-agent),
+written in Rust with [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui) and built
+on [Oxyn UI](https://github.com/ismailqureshi72/Oxyn) components. It starts the `prime-agent`
+executable and talks to it over the [Agent Client Protocol](https://agentclientprotocol.com) (ACP)
+on stdio. Everything the window shows about a run comes from ACP events; the app never invents
+agent activity.
+
+This is a preview. It is not packaged or released yet.
+
+![Prime Agent Desktop on Windows, empty session](docs/screenshots/empty-state.png)
+
+## What works today
+
+- **Sessions and projects.** Open a folder (Ctrl+O) to start a session in it; the sidebar groups
+  sessions under their project folders. New session (Ctrl+N), collapsible sidebar (Ctrl+B).
+  Settled sessions are saved under `%LOCALAPPDATA%\Prime Agent Desktop\sessions` and resume
+  through ACP `session/load`.
+- **Composer.** Multi-line input that grows from 2 to 8 lines, Enter to send, Shift+Enter for a
+  new line, ↑ to recall earlier prompts. Attach files with the `+` menu, Ctrl+Shift+A or by
+  dropping them on the composer (UTF-8 text and supported images, as the agent's prompt
+  capabilities allow). The send button turns into Stop while a turn runs (Esc also stops).
+- **Model and effort.** The picker lists the `model` and `thought_level` options Prime Agent
+  advertises in `session/new` and changes them with `session/set_config_option`.
+- **Agent trail.** Thinking (expandable to the thought text), tool calls with an icon per ACP kind
+  and expandable output, consecutive steps folded into one summary line ("Thought once, read 2
+  files, ran 1 command"), a live working row, and the elapsed run time. No token or speed figures
+  are shown, because ACP does not send them.
+- **Streaming answers.** Markdown (headings, lists, quotes, tables, code blocks with copy, inline
+  code, links that open in the browser). Text is parsed incrementally as it streams, chunks that
+  arrive together are applied in one update, and the transcript is a virtualised list that stays
+  pinned to the latest output unless you scroll up.
+- **Approvals.** `session/request_permission` shows an inline card with the options the agent sent.
+- **Right pane** (Ctrl+Alt+B). *Review*: Git's staged, unstaged and untracked files in the session
+  folder with their diffs. *Subagents*: the subagent roster Prime Agent reports in
+  `session_info_update`.
+- **Theme.** Prime dark and light (Ctrl+Shift+L). Windows' "Show animations" setting turns the
+  butterfly's flight and the working animations off (or set `PRIME_DESKTOP_REDUCED_MOTION=1`).
+- **Brand.** The Prime Agent butterfly in the window, taskbar and exe icon; on the empty state it
+  flies (wings folding about the body in bursts of beats, bobbing on simple physics), and running
+  work shows the ◇◈◆ pulse from Prime Agent's terminal UI (see [docs/brand.md](docs/brand.md)).
+
+Not built yet: the command palette, `@` mentions, Terminal and Files tabs, result cards with
+Review / Undo, settings, provider setup and packaging. See the roadmap below.
+
+## Requirements
+
+- Windows 10 or 11 (x64).
+- The Prime Agent executable. The app looks for it in this order: the `PRIME_AGENT_PATH`
+  environment variable, `prime-agent.exe` next to `prime-agent-desktop.exe`, then `prime-agent`
+  on `PATH`. Model-backed answers need a provider configured in Prime Agent itself.
+
+Without Prime Agent the window still opens; the composer reports that the executable was not
+found.
+
+## Building from source
+
+You need Git, the Visual Studio C++ build tools (MSVC and the Windows SDK) and Rust. The
+toolchain is pinned in `rust-toolchain.toml` (Rust 1.99, the version Oxyn uses); `rustup` picks
+it up automatically.
+
+Oxyn is not vendored in this repository. Fetch it into the gitignored `vendor/oxyn` first:
+
+```powershell
+# Free Oxyn set only (anyone can build this):
+pwsh scripts/fetch-oxyn.ps1 -Free
+
+# Free set plus Oxyn Pro (collaborators with access to ismailqureshi72/oxyn-pro):
+pwsh scripts/fetch-oxyn.ps1
+
+cargo run --locked
+cargo test --locked
+```
+
+`scripts/fetch-oxyn.ps1` checks out Oxyn at the revision pinned in `.github/workflows/windows.yml`.
+With Pro overlaid, Oxyn's build script turns on `cfg(oxyn_pro)` and the app uses Pro parts
+(keycaps, tooltips); without it the app falls back to its own versions of those parts. **Never
+commit `vendor/`**: it holds Oxyn Pro's private sources when the overlay is applied.
+
+GPUI comes from Zed at the revision Oxyn pins (`6ceb6fee`), so the first build downloads and
+compiles a large dependency tree.
+
+## Continuous integration
+
+`.github/workflows/windows.yml` runs on every push and pull request on `windows-latest`: it
+checks out Oxyn at the pinned revision, overlays Pro with the `OXYN_PRO_TOKEN` secret (required on
+pushes), builds with `cargo build --locked`, launches the app without Prime Agent and uploads a
+screenshot of the window as the `screenshot` artifact, runs `cargo test --locked`, and uploads the
+debug exe.
+
+## Project layout
+
+```
+src/
+  main.rs          window, key bindings
+  shell.rs         the window: sidebar, header, transcript, composer, right pane
+  agent.rs         Prime Agent process and ACP client (JSON-RPC over stdio)
+  conversation.rs  the transcript model, built only from ACP events
+  stream.rs        chunk coalescing and incremental markdown parsing
+  markdown.rs      answer rendering from parsed blocks
+  splash.rs        the flying butterfly's layers and the working pulse (ported from the TUI)
+  flight.rs        the butterfly's wingbeat and flight physics (pure, fixed-step, tested)
+  input.rs         multi-line prompt input on Oxyn's text buffer
+  config.rs        ACP config options (model, effort) and the subagent roster
+  session.rs       saved sessions
+  workspace.rs     attachments and Git changes
+  theme.rs         Prime dark and light in Oxyn token terms
+  motion.rs        reduced-motion setting
+  assets.rs        embedded icons and brand marks
+assets/
+  icons/           Hugeicons stroke-rounded icons (MIT)
+  brand/           Prime Agent butterfly (SVG, ICO), working-pulse diamonds
+docs/              plan, reference analysis, Oxyn feedback, brand notes
+scripts/           Oxyn fetch, CI screenshot
+```
+
+## Roadmap
+
+- **M1, Oxyn foundation and shell** (in progress). GPUI at Oxyn's revision, Oxyn parts, the
+  MiniMax-grade layout, icons, streaming trail, brand. Remaining: Ctrl+K command palette, `@`
+  popover, Terminal and Files tabs, file and edit result cards with Review / Undo, a diff viewer in
+  Review, side-by-side comparison screenshots. Plan: [docs/plan/M1-oxyn-minimax-shell.md](docs/plan/M1-oxyn-minimax-shell.md).
+- **M2, settings and providers.** Full-window settings; a provider list (SubQ Savant first, then
+  any OpenAI-compatible endpoint) with keys in Windows Credential Manager, written to Prime Agent's
+  `models.json`; a connection test.
+- **M3, self-editing settings.** One typed settings file the UI watches, exposed to the agent
+  through an app MCP server passed in `session/new`, with approval for sensitive keys. API keys
+  are never readable by the agent.
+
+## Licence
+
+This repository does not include a licence file yet, so no licence is granted for its own code.
+Third-party material keeps its own licence:
+
+- **Prime Agent name and butterfly mark** belong to Prime Intellect. The SVGs in `assets/brand/`
+  come from [PrimeIntellect-ai/prime-agent](https://github.com/PrimeIntellect-ai/prime-agent)
+  (MIT) and are used only to identify Prime Agent; the `.ico` is rendered from them. This project
+  is not affiliated with or endorsed by Prime Intellect.
+- **Icons** from [Hugeicons](https://hugeicons.com) free, stroke-rounded set, MIT
+  (`assets/icons/LICENSE.hugeicons`).
+- **Oxyn UI** (free set MIT, © Muhammad Ismail Qureshi and Khubaib Nazeer), fetched at build
+  time and not redistributed here. Oxyn Pro is private and never committed.
+- **GPUI** from the Zed repository (Apache-2.0).
