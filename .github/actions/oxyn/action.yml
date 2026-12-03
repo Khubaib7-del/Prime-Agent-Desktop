@@ -1,0 +1,47 @@
+name: Oxyn (with Pro overlay)
+description: >
+  Checks out Oxyn at the pinned rev into vendor/oxyn, then overlays the private Pro sources
+  (ismailqureshi72/oxyn-pro) on it when a token is given. Pro never enters this repo: vendor/ is
+  gitignored. Oxyn's build.rs turns on cfg(oxyn_pro) when the .oxyn-pro marker is present.
+inputs:
+  rev:
+    description: Oxyn commit to build against.
+    required: true
+  token:
+    description: Read token for ismailqureshi72/oxyn-pro (secrets.OXYN_PRO_TOKEN); empty builds the free set.
+    required: false
+    default: ""
+  require:
+    description: '"1" fails the job when Pro is not overlaid.'
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@v4
+      with:
+        repository: ismailqureshi72/Oxyn
+        ref: ${{ inputs.rev }}
+        path: vendor/oxyn
+        persist-credentials: false
+    - if: inputs.token != ''
+      uses: actions/checkout@v4
+      with:
+        repository: ismailqureshi72/oxyn-pro
+        token: ${{ inputs.token }}
+        path: vendor/_pro_src
+        persist-credentials: false
+    - shell: bash
+      env:
+        REQUIRE: ${{ inputs.require }}
+      run: |
+        if [ ! -f vendor/_pro_src/.oxyn-pro ]; then
+          if [ "$REQUIRE" = "1" ]; then echo "::error::Oxyn Pro not overlaid (is OXYN_PRO_TOKEN set?)"; exit 1; fi
+          echo "Oxyn Pro: not applied, building the free set" | tee -a "$GITHUB_STEP_SUMMARY"; exit 0
+        fi
+        n=$(cd vendor/_pro_src && git ls-files | wc -l)
+        rsync -a --exclude .git vendor/_pro_src/ vendor/oxyn/ 2>/dev/null || cp -r vendor/_pro_src/. vendor/oxyn/
+        rm -rf vendor/_pro_src vendor/oxyn/.git
+        test -f vendor/oxyn/.oxyn-pro
+        echo "Oxyn Pro: applied ($n files)" | tee -a "$GITHUB_STEP_SUMMARY"
+        echo "OXYN_PRO_MODE=1" >> "$GITHUB_ENV"
