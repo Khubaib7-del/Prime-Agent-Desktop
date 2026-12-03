@@ -92,6 +92,7 @@ pub struct Palette {
     pub hairline: Hsla,
     pub border: Hsla,
     pub selection: Hsla,
+    pub link: Hsla,
     pub accent: Hsla,
     pub on_accent: Hsla,
     pub success: Hsla,
@@ -123,6 +124,7 @@ impl Palette {
             hairline: r(ColorRole::BorderSubtle),
             border: r(ColorRole::BorderDefault),
             selection: r(ColorRole::Selection),
+            link: r(ColorRole::Link),
             accent: r(ColorRole::AccentSolid),
             on_accent: r(ColorRole::FgOnAccent),
             success: r(ColorRole::StatusSuccessFg),
@@ -145,6 +147,10 @@ impl Palette {
         Self::new(&PRIME_LIGHT)
     }
 }
+
+/// Monospace family present on every Windows install (JetBrains Mono, which Oxyn parts ask
+/// for, is not).
+pub const MONO: &str = "Consolas";
 
 /// Radii (px), estimated from the reference frames.
 pub mod radius {

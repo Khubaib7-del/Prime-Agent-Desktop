@@ -8,8 +8,12 @@ mod clock;
 mod config;
 mod conversation;
 mod input;
+mod markdown;
+mod motion;
 mod session;
 mod shell;
+mod splash;
+mod stream;
 mod theme;
 mod workspace;
 

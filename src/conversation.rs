@@ -6,6 +6,7 @@ use crate::{
     agent::{Event, ToolPatch},
     clock,
     config::Subagent,
+    stream::StreamDoc,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -39,9 +40,41 @@ pub struct Turn {
 
 #[derive(Serialize, Deserialize)]
 pub enum Step {
-    Text(String),
+    Text(Answer),
     Tool(Tool),
     Thought(Thought),
+}
+
+/// Answer text with its markdown parsed incrementally as chunks arrive. Stored as a plain string
+/// (history files keep `{"Text":"..."}`).
+#[derive(Default)]
+pub struct Answer {
+    pub text: String,
+    pub doc: StreamDoc,
+}
+
+impl Answer {
+    pub fn new(text: String) -> Self {
+        let doc = StreamDoc::new(&text);
+        Self { text, doc }
+    }
+
+    pub fn push_str(&mut self, chunk: &str) {
+        self.text.push_str(chunk);
+        self.doc.update(&self.text);
+    }
+}
+
+impl Serialize for Answer {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.text)
+    }
+}
+
+impl<'de> Deserialize<'de> for Answer {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(Answer::new)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -158,7 +191,7 @@ impl Conversation {
                 if let Some(Step::Text(previous)) = turn.steps.last_mut() {
                     previous.push_str(&text);
                 } else {
-                    turn.steps.push(Step::Text(text));
+                    turn.steps.push(Step::Text(Answer::new(text)));
                 }
             }
             Event::Tool(patch) if self.busy => {
@@ -407,7 +440,7 @@ mod tests {
         conversation.apply(tool("b", Some("Check"), Some("in_progress"), "Started"));
         conversation.apply(Event::Finished("cancelled".into()));
         let turn = &conversation.turns[0];
-        assert!(matches!(&turn.steps[0], Step::Text(value) if value=="Partial"));
+        assert!(matches!(&turn.steps[0], Step::Text(value) if value.text=="Partial"));
         assert!(
             matches!(&turn.steps[1], Step::Tool(tool) if tool.title=="Read" && tool.output=="Hello")
         );
@@ -461,7 +494,13 @@ mod tests {
         assert!(
             matches!(&turn.steps[2], Step::Tool(t) if t.kind == "execute" && t.output == "running 3 tests" && t.ended_at.is_some())
         );
-        assert!(matches!(&turn.steps[3], Step::Text(t) if t == "## Fixed\nCache entries now invalidate."));
+        assert!(matches!(&turn.steps[3], Step::Text(t) if t.text == "## Fixed\nCache entries now invalidate."));
+        let Step::Text(answer) = &turn.steps[3] else { unreachable!() };
+        assert_eq!(
+            answer.doc.blocks().cloned().collect::<Vec<_>>(),
+            oxyn_core::chat::markdown::parse(&answer.text),
+            "the streamed answer's blocks match a full parse"
+        );
         let grouped = groups(&turn.steps);
         assert_eq!(grouped.len(), 2);
         let Err(group) = &grouped[0] else { panic!("activity first") };
@@ -501,5 +540,8 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(turn.steps.len(), 2);
+        assert!(matches!(&turn.steps[0], Step::Text(a) if a.text == "a" && a.doc.blocks().count() == 1));
+        let saved = serde_json::to_value(&turn).unwrap();
+        assert_eq!(saved["steps"][0], json!({"Text":"a"}), "answers are stored as plain strings");
     }
 }
