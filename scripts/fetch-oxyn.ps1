@@ -1,6 +1,6 @@
 # Fetches Oxyn at the pinned rev into vendor\oxyn and overlays Oxyn Pro on it (needs access to
 # ismailqureshi72/oxyn-pro through your git credentials). vendor\ is gitignored: Pro never gets committed.
-param([string]$Rev = "dc100259", [switch]$Free)
+param([string]$Rev = "dc100259e577069321fb8020f01097ec1d6dc3a7", [switch]$Free)
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $vendor = Join-Path $root "vendor"
