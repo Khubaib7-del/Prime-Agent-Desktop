@@ -116,3 +116,10 @@ body size that follows the host's text size.
   `cx.listener(..)` directly. Worth documenting.
 - **Pro coverage on Windows:** Oxyn's CI builds the GPUI example on Linux only; this app's Windows
   CI is the first Windows build of `oxyn-gpui` we know of. No Windows-specific breakage so far.
+
+## Found while building the brand, icons and streaming pass (2026-12-04)
+
+- `MarkdownEl` re-parses the whole message on every render, and its block renderer is private, so apps can't draw cached or incrementally parsed blocks. Proposal: expose the block renderer and an incremental parser (re-parse only the open tail block).
+- No tail-following, virtualised thread component. Agent apps all need one (pinned to latest unless the user scrolls up).
+- No reduced-motion detection; `ShimmerText` needs a redraw every frame. Proposal: a shared motion setting read from the OS, and timer-driven shimmer.
+- `CommandPaletteEl` draws ⌕ and ⌘ as glyphs (⌘ is wrong on Windows), has no real text input, and has no icon slot per command.
