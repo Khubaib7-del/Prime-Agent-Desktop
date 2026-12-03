@@ -1,0 +1,45 @@
+# Launches the built app with no Prime Agent binary (the shell opens in its idle, empty state),
+# maximizes its window, captures the primary screen to screenshot.png and closes the app.
+# Used by the Windows CI job; runs locally too: pwsh scripts/ci-screenshot.ps1
+param(
+  [string]$Exe = "target/debug/prime-agent-desktop.exe",
+  [string]$Out = "screenshot.png",
+  [int]$Wait = 10
+)
+$ErrorActionPreference = "Stop"
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public static class Win32 {
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+}
+"@
+[Win32]::SetProcessDPIAware() | Out-Null
+$env:PRIME_AGENT_PATH = "prime-agent-missing.exe"
+$app = Start-Process -FilePath $Exe -PassThru
+try {
+  Start-Sleep -Seconds $Wait
+  $app.Refresh()
+  if ($app.HasExited) { throw "The app exited early with code $($app.ExitCode)." }
+  $handle = $app.MainWindowHandle
+  if ($handle -ne [IntPtr]::Zero) {
+    [Win32]::ShowWindow($handle, 3) | Out-Null   # SW_MAXIMIZE
+    [Win32]::SetForegroundWindow($handle) | Out-Null
+    Start-Sleep -Seconds 3
+  } else {
+    Write-Warning "No main window handle; capturing the screen as it is."
+  }
+  $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+  $bitmap = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
+  $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+  $graphics.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+  $bitmap.Save($Out, [System.Drawing.Imaging.ImageFormat]::Png)
+  $graphics.Dispose(); $bitmap.Dispose()
+  Write-Host "Saved $Out ($($bounds.Width)x$($bounds.Height))"
+} finally {
+  if (-not $app.HasExited) { Stop-Process -Id $app.Id -Force }
+}

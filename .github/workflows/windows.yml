@@ -21,6 +21,16 @@ jobs:
       - name: Build
         run: cargo build --locked 2>&1 | Tee-Object build.log
         shell: pwsh
+      - name: Screenshot (idle shell, no Prime Agent binary)
+        run: pwsh -File scripts/ci-screenshot.ps1
+        shell: pwsh
+      - name: Upload screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenshot
+          path: screenshot.png
+          if-no-files-found: warn
       - name: Test
         run: cargo test --locked
       - name: Upload exe
