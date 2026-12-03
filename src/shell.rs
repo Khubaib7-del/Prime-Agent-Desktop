@@ -31,6 +31,7 @@ use crate::{
     config::{Pickers, split_provider},
     conversation::{Conversation, Step, Tool, groups, summary},
     input::{PromptEvent, PromptInput},
+    flight::{self, Flight, Pose},
     markdown, motion,
     session::History,
     splash, stream,
@@ -56,6 +57,8 @@ const PANE_CLOSE: Duration = Duration::from_millis(240);
 const SIDEBAR_WIDTH: f32 = 260.;
 const RIGHT_WIDTH: f32 = 380.;
 const COLUMN: f32 = 768.;
+/// The butterfly's flight is the same every launch (any seed flies; this one opens well).
+const FLIGHT_SEED: u64 = 0x5052_494D_4501;
 /// Rows an open activity group shows before the rest fold behind "Show N earlier steps".
 const TRAIL_TAIL: usize = 40;
 /// Most ACP events applied in one update (one redraw); the rest wait for the next.
@@ -101,6 +104,10 @@ pub struct Shell {
     shimmer: Shimmer,
     /// Last time the ticker redrew for a second-resolution timer (reduced motion only).
     last_tick_s: u64,
+    /// The empty state's butterfly, and the clock reading it was last advanced to (`None` while
+    /// the empty state is off screen, so it resumes without a jump).
+    flight: Flight,
+    flight_ms: Option<u64>,
 }
 
 struct Session {
@@ -203,6 +210,8 @@ impl Shell {
             full_groups: BTreeSet::new(),
             shimmer: Shimmer::new(ShimmerVariant::default()),
             last_tick_s: 0,
+            flight: Flight::new(FLIGHT_SEED),
+            flight_ms: None,
         };
         shell.connect(active, cx);
         Self::start_ticker(cx);
@@ -213,25 +222,24 @@ impl Shell {
         &self.sessions[self.active]
     }
 
-    /// Redraws at the TUI's 120 ms field tick while something animates at that rate (the empty
-    /// state's lab field, the working pulse) and once a second for run timers under reduced
-    /// motion. Smooth per-frame animation (pane slides, the shimmer) asks for frames itself.
+    /// Redraws every 125 ms while a run is live (the working pulse, run timers), once a second
+    /// under reduced motion. Smooth per-frame animation (the empty state's butterfly, pane slides,
+    /// the shimmer) asks for frames itself, only while it is on screen.
     fn start_ticker(cx: &mut Context<Self>) {
         cx.spawn(async move |shell, cx| {
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(splash::FRAME_MS))
+                    .timer(Duration::from_millis(splash::TICK_MS))
                     .await;
                 let alive = shell.update(cx, |shell, cx| {
                     let busy = shell.sessions.iter().any(|s| s.conversation.busy);
-                    let empty = shell.session().conversation.turns.is_empty();
                     if motion::reduced() {
                         let second = clock::now_ms() / 1000;
                         if busy && second != shell.last_tick_s {
                             shell.last_tick_s = second;
                             cx.notify();
                         }
-                    } else if busy || empty {
+                    } else if busy {
                         cx.notify();
                     }
                 });
@@ -1278,20 +1286,18 @@ impl Shell {
                     .flex_col()
                     .gap(px(14.))
                     .child(
-                        // Prime Agent's first-run mark: the butterfly over its lab field, left
-                        // aligned like the TUI's onboarding block, then the welcome line.
+                        // The Prime Agent butterfly in flight over the welcome line, its wings
+                        // lined up with the text (the box leaves room for the bob and tilt).
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(16.))
+                            .gap(px(6.))
                             .mb(px(10.))
-                            .child(
-                                div().w_full().overflow_hidden().child(splash::lab_field(
-                                    p,
-                                    ((COLUMN - 48.) / splash::CELL_W) as usize,
-                                    splash::field_frame(clock::now_ms(), motion::reduced()),
-                                )),
-                            )
+                            .child(div().ml(px(4. - flight::LIFT_LIMIT)).child(splash::butterfly(
+                                72.,
+                                if motion::reduced() { Pose::REST } else { self.flight.pose() },
+                                p.fg,
+                            )))
                             .child(
                                 div()
                                     .px(px(4.))
@@ -2001,6 +2007,18 @@ impl Render for Shell {
             }
         }
         let empty = self.session().conversation.turns.is_empty();
+        // The butterfly flies only while the empty state is drawn and motion is allowed: advance
+        // it by the real time since the last frame and ask for the next one.
+        if empty && !motion::reduced() {
+            let now = clock::now_ms();
+            if let Some(last) = self.flight_ms {
+                self.flight.advance_ms(now.saturating_sub(last));
+            }
+            self.flight_ms = Some(now);
+            window.request_animation_frame();
+        } else {
+            self.flight_ms = None;
+        }
         let away = !empty && self.away_from_latest();
         let main = div()
             .flex_1()

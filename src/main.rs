@@ -7,6 +7,7 @@ mod assets;
 mod clock;
 mod config;
 mod conversation;
+mod flight;
 mod input;
 mod markdown;
 mod motion;

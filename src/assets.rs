@@ -82,6 +82,8 @@ icons!(
 
 const BRAND: &[(&str, &[u8])] = &[
     ("brand/prime-mark.svg", include_bytes!("../assets/brand/prime-mark.svg")),
+    ("brand/prime-mark-fore.svg", include_bytes!("../assets/brand/prime-mark-fore.svg")),
+    ("brand/prime-mark-hind.svg", include_bytes!("../assets/brand/prime-mark-hind.svg")),
     ("brand/diamond.svg", include_bytes!("../assets/brand/diamond.svg")),
     ("brand/diamond-outline.svg", include_bytes!("../assets/brand/diamond-outline.svg")),
     ("brand/diamond-dot.svg", include_bytes!("../assets/brand/diamond-dot.svg")),

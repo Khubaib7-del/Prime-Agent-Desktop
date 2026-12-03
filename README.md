@@ -43,10 +43,10 @@ This is a preview. It is not packaged or released yet.
   folder with their diffs. *Subagents*: the subagent roster Prime Agent reports in
   `session_info_update`.
 - **Theme.** Prime dark and light (Ctrl+Shift+L). Windows' "Show animations" setting turns the
-  splash and working animations off (or set `PRIME_DESKTOP_REDUCED_MOTION=1`).
-- **Brand.** The Prime Agent butterfly in the window, taskbar and exe icon, and the first-run
-  "lab field" animation and ◇◈◆ working pulse ported from Prime Agent's terminal UI
-  (see [docs/brand.md](docs/brand.md)).
+  butterfly's flight and the working animations off (or set `PRIME_DESKTOP_REDUCED_MOTION=1`).
+- **Brand.** The Prime Agent butterfly in the window, taskbar and exe icon; on the empty state it
+  flies (wings folding about the body in bursts of beats, bobbing on simple physics), and running
+  work shows the ◇◈◆ pulse from Prime Agent's terminal UI (see [docs/brand.md](docs/brand.md)).
 
 Not built yet: the command palette, `@` mentions, Terminal and Files tabs, result cards with
 Review / Undo, settings, provider setup and packaging. See the roadmap below.
@@ -106,7 +106,8 @@ src/
   conversation.rs  the transcript model, built only from ACP events
   stream.rs        chunk coalescing and incremental markdown parsing
   markdown.rs      answer rendering from parsed blocks
-  splash.rs        the butterfly's lab field and the working pulse (ported from the TUI)
+  splash.rs        the flying butterfly's layers and the working pulse (ported from the TUI)
+  flight.rs        the butterfly's wingbeat and flight physics (pure, fixed-step, tested)
   input.rs         multi-line prompt input on Oxyn's text buffer
   config.rs        ACP config options (model, effort) and the subagent roster
   session.rs       saved sessions
