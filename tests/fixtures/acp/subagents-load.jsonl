@@ -1,0 +1,3 @@
+// session/load replay: pa-daemon re-emits each live child once with promptTurnId 0 (acp/daemon.rs, after get_rlm_children).
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-9f2c","update":{"sessionUpdate":"session_info_update","_meta":{"ai.primeintellect.prime-agent":{"subagents":[{"id":"child-3c1","sessionName":"docs-pass","status":"done","model":"z-ai/glm-5.3-flash"}],"promptTurnId":0,"eventSequence":1,"phase":"event"}}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-9f2c","update":{"sessionUpdate":"session_info_update","_meta":{"ai.primeintellect.prime-agent":{"subagents":[{"id":"child-3c2","sessionName":"watch-ci","status":"running","model":"subq/savant"}],"promptTurnId":0,"eventSequence":2,"phase":"event"}}}}}

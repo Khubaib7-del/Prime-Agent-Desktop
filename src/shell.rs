@@ -5,7 +5,7 @@
 
 use std::{
     cell::Cell,
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
@@ -15,7 +15,7 @@ use std::{
 use gpui::{
     AnyElement, AnyView, App, Bounds, ClickEvent, Context, Div, ElementId, Entity, ExternalPaths,
     FocusHandle, Focusable, FollowMode, FontWeight, HighlightStyle, IntoElement, ListAlignment,
-    ListState, PathPromptOptions, Pixels, Render, ScrollHandle, SharedString, Stateful, StyledText,
+    ListOffset, ListState, PathPromptOptions, Pixels, Render, ScrollHandle, SharedString, Stateful, StyledText,
     UniformListScrollHandle, WeakEntity, Window, anchored, canvas, deferred, div, list, prelude::*, px,
     uniform_list,
 };
@@ -23,13 +23,13 @@ use oxyn_core::{
     AgentState, ClockMs,
     composer::parts::{Trigger, active_token},
     primitives::command::PaletteKey,
-    run::{AgentNode, CancelledBy, RunGraph, Target, ToolCall, ToolCallState, ToolErrorKind, ToolKind, TreeVariant},
+    run::{CancelledBy, Target, ToolCall, ToolCallState, ToolErrorKind, ToolKind},
     text::{Shimmer, ShimmerVariant, TimerView},
 };
-use oxyn_gpui::{ImeEvent, ImeInput, ShimmerText, SubagentTreeEl, TimerText, ToolCallRowEl};
+use oxyn_gpui::{ImeEvent, ImeInput, ShimmerText, TimerText, ToolCallRowEl};
 
 use crate::{
-    agent::{Agent, Event, Permission},
+    agent::{self, Agent, Event, Permission},
     assets::{icon, prime_mark},
     caption, clock,
     config::{Pickers, split_provider},
@@ -46,6 +46,7 @@ use crate::{
     session::History,
     settings::{self, SettingsEvent, SettingsView},
     splash, stream,
+    subagents::{EntryKind, Phase, Subagent},
     theme::{self, Palette, radius, text},
     workspace::{Attachment, Changes, MAX_ATTACHMENTS},
 };
@@ -98,6 +99,10 @@ const FLIGHT_SEED: u64 = 0x5052_494D_4501;
 const TRAIL_TAIL: usize = 40;
 /// Most ACP events applied in one update (one redraw); the rest wait for the next.
 const EVENT_BATCH: usize = 512;
+/// `PRIME_DESKTOP_REPLAY`: one recorded frame per step.
+const REPLAY_STEP_MS: u64 = 400;
+/// One breath of the running subagent dot.
+const LIVE_DOT_MS: u64 = 1600;
 
 /// A workspace's file index is rebuilt (in the background) when the popover opens after this.
 const INDEX_FRESH: Duration = Duration::from_secs(20);
@@ -174,6 +179,13 @@ pub struct Shell {
     collapsed_projects: BTreeSet<PathBuf>,
     /// Long activity groups the user unfolded completely.
     full_groups: BTreeSet<(String, usize, usize)>,
+    /// Subagent rows whose trail is open, by (session key, subagent id). With
+    /// `subagents_expand_all` (`PRIME_DESKTOP_OPEN=pane:subagents+expand`) membership means
+    /// folded instead.
+    expanded_subagents: HashSet<(String, String)>,
+    subagents_expand_all: bool,
+    /// The tool call "Show in transcript" last jumped to: (session key, turn, tool call id).
+    focused_tool: Option<(String, usize, String)>,
     shimmer: Shimmer,
     /// Last time the ticker redrew for a second-resolution timer (reduced motion only).
     last_tick_s: u64,
@@ -220,6 +232,9 @@ struct Session {
     mentions: Vec<Mention>,
     status: Option<String>,
     permissions: Vec<Permission>,
+    /// Set for a `PRIME_DESKTOP_REPLAY` session: the fixture's file name. Never connected,
+    /// never saved, nothing can be sent from it.
+    replay: Option<String>,
 }
 
 enum IndexState {
@@ -269,6 +284,7 @@ impl Session {
             mentions: Vec::new(),
             status: None,
             permissions: Vec::new(),
+            replay: None,
         }
     }
 
@@ -331,6 +347,9 @@ impl Shell {
             toggled_groups: BTreeSet::new(),
             collapsed_projects: BTreeSet::new(),
             full_groups: BTreeSet::new(),
+            expanded_subagents: HashSet::new(),
+            subagents_expand_all: false,
+            focused_tool: None,
             shimmer: Shimmer::new(ShimmerVariant::default()),
             last_tick_s: 0,
             flight: Flight::new(FLIGHT_SEED),
@@ -350,7 +369,12 @@ impl Shell {
         if let Some(problem) = providers::sync_at_launch(secret::store()) {
             shell.storage_error = Some(format!("Providers · {problem}"));
         }
-        shell.connect(active, cx);
+        match std::env::var("PRIME_DESKTOP_REPLAY").ok().filter(|path| !path.trim().is_empty()) {
+            Some(path) => shell.start_replay(active, PathBuf::from(path), cx),
+            None => {
+                shell.connect(active, cx);
+            }
+        }
         Self::start_ticker(cx);
         Self::open_on_start(window, cx);
         shell
@@ -371,7 +395,58 @@ impl Shell {
         if flags.contains(&"menu") {
             self.menu = Some(Menu::Tabs);
         }
+        self.subagents_expand_all = flags.contains(&"expand");
         cx.notify();
+    }
+
+    /// `PRIME_DESKTOP_REPLAY=<fixture.jsonl>`: feeds a recorded ACP stream (one JSON-RPC frame
+    /// per line, as in tests/fixtures/acp/) through the same event path a live connection uses,
+    /// one frame every `REPLAY_STEP_MS`, into the launch session. For CI screenshots and
+    /// development only: the session is labelled as a replay where it shows, Prime Agent is not
+    /// started, nothing can be sent and the session is never saved. A `// prompt: …` line in
+    /// the fixture sets the replayed turn's prompt.
+    fn start_replay(&mut self, index: usize, path: PathBuf, cx: &mut Context<Self>) {
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) => {
+                self.storage_error = Some(format!("Replay · {}: {error}", path.display()));
+                return;
+            }
+        };
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        let prompt = text
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("// prompt:"))
+            .map(|prompt| prompt.trim().to_owned())
+            .unwrap_or_else(|| "Recorded run".into());
+        let updates = crate::subagents::fixture_updates(&text);
+        let session = &mut self.sessions[index];
+        session.status = Some(format!(
+            "Replay of {name}: recorded ACP frames, not a live Prime Agent run."
+        ));
+        session.replay = Some(name);
+        let turns = session.conversation.turns.len();
+        session.conversation.submit(format!("Replay · {prompt}"), Vec::new(), false);
+        session.list.splice(turns..turns, 1);
+        cx.spawn(async move |shell, cx| {
+            for update in updates {
+                cx.background_executor()
+                    .timer(Duration::from_millis(REPLAY_STEP_MS))
+                    .await;
+                let applied = shell.update(cx, |shell, cx| {
+                    for event in agent::updates(&update) {
+                        shell.agent_event(index, event, cx);
+                    }
+                });
+                if applied.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     /// `PRIME_DESKTOP_OPEN=palette` opens the command palette at launch, and
@@ -407,7 +482,11 @@ impl Shell {
                     .timer(Duration::from_millis(splash::TICK_MS))
                     .await;
                 let alive = shell.update(cx, |shell, cx| {
-                    let busy = shell.sessions.iter().any(|s| s.conversation.busy);
+                    // A running subagent's dot and clock move too, even between prompts.
+                    let busy = shell
+                        .sessions
+                        .iter()
+                        .any(|s| s.conversation.busy || s.conversation.roster.running() > 0);
                     if motion::reduced() {
                         let second = clock::now_ms() / 1000;
                         if busy && second != shell.last_tick_s {
@@ -633,7 +712,10 @@ impl Shell {
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let index = self.active;
-        if self.sessions[index].conversation.busy || self.picker_open {
+        if self.sessions[index].conversation.busy
+            || self.picker_open
+            || self.sessions[index].replay.is_some()
+        {
             return;
         }
         let prompt = self.draft.read(cx).text().to_owned();
@@ -986,7 +1068,7 @@ impl Shell {
     /// first turn ends).
     fn save_session(&mut self, index: usize) {
         let session = &self.sessions[index];
-        if session.history.resume.is_some() {
+        if session.history.resume.is_some() && session.replay.is_none() {
             self.storage_error = session
                 .history
                 .save(&session.conversation.turns)
@@ -2730,6 +2812,10 @@ impl Shell {
             }
             Step::Tool(tool) => {
                 let expanded = tool.expanded;
+                // The call a subagent's "Show in transcript" jumped to.
+                let focused = self.focused_tool.as_ref().is_some_and(|(key, t, id)| {
+                    *t == turn && *id == tool.id && *key == self.session().history.key
+                });
                 div()
                     .flex()
                     .flex_col()
@@ -2740,6 +2826,9 @@ impl Shell {
                             .items_center()
                             .gap(px(2.))
                             .rounded(px(8.))
+                            .border_1()
+                            .border_color(if focused { p.border } else { gpui::transparent_black() })
+                            .when(focused, |row| row.bg(p.raised))
                             .hover(|row| row.bg(p.hover))
                             .cursor_pointer()
                             .child(div().pl(px(6.)).child(icon(tool_icon(&tool.kind), 15., p.subtle)))
@@ -2857,7 +2946,7 @@ impl Shell {
         let body = match pane.active {
             Some(TabKind::Review) => self.review_tab(cx).into_any_element(),
             Some(TabKind::Files) => self.files_view(cx),
-            Some(TabKind::Subagents) => self.subagents_view(),
+            Some(TabKind::Subagents) => self.subagents_view(cx),
             // Coming-soon kinds never open (`PaneTabs::open` refuses them).
             Some(_) => div().into_any_element(),
             None => pane_note(p, "add-circle", "No tabs open. Open one with +.").into_any_element(),
@@ -2889,8 +2978,8 @@ impl Shell {
         let p = self.palette;
         let session = self.session();
         let pane = &session.history.pane;
-        let running = session.conversation.subagents.iter().filter(|s| s.running()).count();
-        let roster = session.conversation.subagents.len();
+        let running = session.conversation.roster.running();
+        let roster = session.conversation.roster.agents.len();
         let tabs = pane.tabs.iter().copied().enumerate().map(|(index, kind)| {
             let selected = pane.active == Some(kind);
             let fg = if selected { p.fg } else { p.muted };
@@ -2924,9 +3013,7 @@ impl Shell {
                             .child(roster.to_string()),
                     )
                 })
-                .when(kind == TabKind::Subagents && running > 0, |tab| {
-                    tab.child(div().size(px(6.)).rounded_full().bg(p.add))
-                })
+                .when(kind == TabKind::Subagents && running > 0, |tab| tab.child(live_dot(p, 6.)))
                 .child(
                     div()
                         .id(("pane-tab-close", index))
@@ -3322,59 +3409,315 @@ impl Shell {
             .child(div().flex_1().min_h_0().child(self.review(cx)))
     }
 
-    fn subagents_view(&self) -> AnyElement {
+    /// The Subagents tab: Prime Agent's RLM children for this session, one row each (status,
+    /// name, client-observed elapsed time, the spawn task when the cell names it, the newest
+    /// trail line), expandable to the trail of frames that mentioned it. Only what ACP sent is
+    /// shown (src/subagents.rs says what that is).
+    fn subagents_view(&self, cx: &Context<Self>) -> AnyElement {
         let p = self.palette;
         let session = self.session();
-        let roster = &session.conversation.subagents;
+        let roster = &session.conversation.roster;
+        let replay = session.replay.clone();
         if roster.is_empty() {
-            return pane_note(p, "network", "No subagents in this session yet.").into_any_element();
+            let note = if replay.is_some() {
+                "Replay: no subagent frames yet."
+            } else {
+                "No subagents yet. They appear here when Prime Agent spawns them."
+            };
+            return pane_note(p, "network", note).into_any_element();
         }
-        let nodes = roster
-            .iter()
-            .enumerate()
-            .map(|(i, agent)| {
-                let state = match agent.status.as_str() {
-                    s if agent.running() && s == "pending" => AgentState::Submitted,
-                    _ if agent.running() => AgentState::Streaming,
-                    "completed" | "done" | "succeeded" => AgentState::Done {
-                        elapsed: Duration::ZERO,
-                        waited: Duration::ZERO,
-                    },
-                    other => AgentState::Error {
-                        kind: oxyn_core::state::ErrorKind::Other(
-                            agent.error.clone().unwrap_or_else(|| other.to_owned()),
-                        ),
-                    },
-                };
-                let mut node = AgentNode::new(
-                    &agent.id,
-                    None,
-                    agent.name.as_deref().unwrap_or(&agent.id),
-                    (i % 8) as u8,
-                    state,
-                );
-                node.summary = agent.model.clone().filter(|_| agent.running());
-                node.result = agent.tokens.map(|t| format!("{} tokens", group_thousands(t)));
-                node
-            })
-            .collect();
-        div()
-            .id("subagents")
-            .size_full()
-            .overflow_y_scroll()
-            .p(px(10.))
-            .child(SubagentTreeEl::new(RunGraph { nodes }, clock::now(), TreeVariant::Indented))
-            .when_some(session.conversation.outstanding, |c, n| {
-                c.child(
+        let now = clock::now_ms();
+        let key = session.history.key.clone();
+        let running = roster.running();
+        let count = roster.agents.len();
+        let mut summary = format!("{count} {}", if count == 1 { "subagent" } else { "subagents" });
+        if running > 0 {
+            summary.push_str(&format!(" · {running} running"));
+        }
+        let header = div()
+            .h(px(30.))
+            .flex_none()
+            .px(px(14.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .text_size(px(text::FOOTNOTE))
+            .text_color(p.subtle)
+            .child(div().flex_1().child(summary))
+            .when(replay.is_some(), |row| {
+                row.child(
                     div()
-                        .mt(px(8.))
+                        .id("replay-label")
                         .px(px(6.))
-                        .text_size(px(text::FOOTNOTE))
-                        .text_color(p.subtle)
-                        .child(format!("{n} still running when the last turn settled")),
+                        .h(px(18.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(radius::CHIP))
+                        .border_1()
+                        .border_color(p.border)
+                        .text_color(p.muted)
+                        .child("Replay")
+                        .tooltip(tooltip(p, "Recorded ACP frames, not a live run", None)),
                 )
-            })
+            });
+        let rows = roster
+            .agents
+            .iter()
+            .map(|agent| self.subagent_row(agent, &key, now, cx));
+        let mut list = div()
+            .id("subagents")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px(px(6.))
+            .pb(px(10.))
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .children(rows);
+        if let Some(n) = roster.outstanding.filter(|n| *n > 0) {
+            list = list.child(footnote(p, format!("{n} still running when the last turn settled")));
+        }
+        list = list.child(footnote(
+            p,
+            "A subagent's own tool calls stay inside Prime Agent; it doesn't send them over ACP.".into(),
+        ));
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(list)
             .into_any_element()
+    }
+
+    fn subagent_row(&self, agent: &Subagent, key: &str, now: u64, cx: &Context<Self>) -> Div {
+        let p = self.palette;
+        let row_key = (key.to_owned(), agent.id.clone());
+        let expanded = self.expanded_subagents.contains(&row_key) != self.subagents_expand_all;
+        let elapsed = agent.elapsed_ms(now).filter(|ms| *ms >= 1000);
+        let toggle_key = row_key.clone();
+        let head = div()
+            .id(ElementId::Name(format!("subagent-{}", agent.id).into()))
+            .px(px(8.))
+            .py(px(7.))
+            .flex()
+            .gap(px(8.))
+            .rounded(px(radius::ROW))
+            .when(expanded, |row| row.bg(p.raised))
+            .when(!expanded, |row| row.hover(|row| row.bg(p.hover)))
+            .cursor_pointer()
+            .child(
+                div()
+                    .w(px(14.))
+                    .h(px(20.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(phase_mark(p, agent.phase)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .h(px(20.))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(text::UI))
+                                    .text_color(p.fg)
+                                    .child(agent.title().to_owned()),
+                            )
+                            .when_some(elapsed, |row, ms| {
+                                row.child(
+                                    TimerText::new(TimerView {
+                                        text: clock::format_elapsed(ms),
+                                        reserve: "00m 00s".into(),
+                                        paused: false,
+                                        settled: !agent.phase.live(),
+                                    })
+                                    .theme(p.theme)
+                                    .font_size(text::FOOTNOTE),
+                                )
+                            })
+                            .child(icon(
+                                if expanded { "chevron-down" } else { "chevron-right" },
+                                13.,
+                                p.subtle,
+                            )),
+                    )
+                    .when_some(agent.task.clone(), |col, task| {
+                        col.child(
+                            div()
+                                .truncate()
+                                .text_size(px(text::SMALL))
+                                .text_color(p.muted)
+                                .child(task.lines().next().unwrap_or_default().to_owned()),
+                        )
+                    })
+                    .when_some(agent.last_activity().map(str::to_owned), |col, line| {
+                        col.child(
+                            div()
+                                .truncate()
+                                .text_size(px(text::FOOTNOTE))
+                                .text_color(if agent.phase == Phase::Failed { p.danger } else { p.subtle })
+                                .child(line),
+                        )
+                    }),
+            )
+            .on_click(cx.listener(move |shell, _: &ClickEvent, _, cx| {
+                if !shell.expanded_subagents.remove(&toggle_key) {
+                    shell.expanded_subagents.insert(toggle_key.clone());
+                }
+                cx.notify();
+            }));
+        let mut row = div().flex().flex_col().child(head);
+        if expanded {
+            row = row.child(self.subagent_details(agent, cx));
+        }
+        row
+    }
+
+    /// An open subagent row: its task in full, what it ran on, the cell that spawned it (a
+    /// click shows that cell in the transcript) and its trail.
+    fn subagent_details(&self, agent: &Subagent, cx: &Context<Self>) -> Div {
+        let p = self.palette;
+        let mut facts: Vec<String> = Vec::new();
+        if let Some(model) = &agent.model {
+            facts.push(model.clone());
+        }
+        if let Some(tokens) = agent.tokens {
+            facts.push(format!("{} tokens", group_thousands(tokens)));
+        }
+        facts.push(agent.id.clone());
+        let first = agent.trail.first().map_or(0, |entry| entry.at_ms);
+        let mut body = div()
+            .ml(px(15.))
+            .pl(px(15.))
+            .pr(px(8.))
+            .pt(px(4.))
+            .pb(px(8.))
+            .border_l_1()
+            .border_color(p.hairline)
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .text_size(px(text::SMALL));
+        if let Some(task) = &agent.task {
+            body = body.child(
+                div()
+                    .text_color(p.muted)
+                    .line_height(px(18.))
+                    .children(task.lines().map(|line| div().child(line.to_owned()))),
+            );
+        }
+        body = body.child(
+            div()
+                .truncate()
+                .font_family(theme::MONO)
+                .text_size(px(11.))
+                .text_color(p.subtle)
+                .child(facts.join(" · ")),
+        );
+        if let Some(spawn) = agent.spawned_in.clone() {
+            let label = format!("Spawned in {}", spawn.title);
+            body = body.child(
+                div()
+                    .id(ElementId::Name(format!("subagent-spawn-{}", agent.id).into()))
+                    .h(px(24.))
+                    .px(px(6.))
+                    .ml(px(-6.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .rounded(px(radius::CHIP))
+                    .text_color(p.muted)
+                    .hover(|row| row.bg(p.hover).text_color(p.fg))
+                    .cursor_pointer()
+                    .child(icon("code", 13., p.subtle))
+                    .child(div().flex_1().min_w_0().truncate().child(label))
+                    .child(icon("arrow-up-right", 13., p.subtle))
+                    .tooltip(tooltip(p, "Show in transcript", None))
+                    .on_click(cx.listener(move |shell, _: &ClickEvent, _, cx| {
+                        shell.focus_tool(spawn.turn, &spawn.tool_call_id, cx);
+                    })),
+            );
+        }
+        body = body.children(agent.trail.iter().map(|entry| {
+            let (mark, color) = match entry.kind {
+                EntryKind::Message => (icon("message-square", 12., p.subtle).into_any_element(), p.muted),
+                EntryKind::Status(Phase::Failed) => (phase_mark(p, Phase::Failed), p.danger),
+                EntryKind::Status(phase) => (phase_mark(p, phase), p.muted),
+            };
+            div()
+                .min_h(px(20.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(div().w(px(12.)).flex_none().flex().justify_center().child(mark))
+                .child(div().flex_1().min_w_0().text_color(color).child(entry.text.clone()))
+                .child(
+                    div()
+                        .flex_none()
+                        .font_family(theme::MONO)
+                        .text_size(px(11.))
+                        .text_color(p.subtle)
+                        .child(format!("+{}", clock::format_elapsed(entry.at_ms.saturating_sub(first)))),
+                )
+        }));
+        body
+    }
+
+    /// "Show in transcript": opens the group holding tool call `id` in turn `turn`, expands the
+    /// call, marks it and scrolls the transcript to its turn.
+    fn focus_tool(&mut self, turn: usize, id: &str, cx: &mut Context<Self>) {
+        let session = &self.sessions[self.active];
+        let Some(index) = session.conversation.find_tool(turn, id) else {
+            return;
+        };
+        let key = session.history.key.clone();
+        let steps = &session.conversation.turns[turn].steps;
+        let live = session.conversation.busy && turn + 1 == session.conversation.turns.len();
+        if let Some(group) = groups(steps)
+            .into_iter()
+            .filter_map(Result::err)
+            .find(|group| group.range.contains(&index))
+        {
+            let k = (key.clone(), turn, group.range.start);
+            let opens_by_default = live || group.range.len() == 1;
+            let open = opens_by_default != self.toggled_groups.contains(&k);
+            if !open {
+                if opens_by_default {
+                    self.toggled_groups.remove(&k);
+                } else {
+                    self.toggled_groups.insert(k.clone());
+                }
+            }
+            self.full_groups.insert(k);
+        }
+        let session = &mut self.sessions[self.active];
+        if let Some(Step::Tool(tool)) = session.conversation.turns[turn].steps.get_mut(index) {
+            tool.expanded = true;
+        }
+        session.list.set_follow_mode(FollowMode::Normal);
+        session.list.scroll_to(ListOffset {
+            item_ix: turn,
+            offset_in_item: px(0.),
+        });
+        self.focused_tool = Some((key, turn, id.to_owned()));
+        self.remeasure(turn);
+        cx.notify();
     }
 
     fn review(&self, cx: &Context<Self>) -> Div {
@@ -3826,6 +4169,50 @@ fn chip(p: Palette, glyph: &'static str, label: String) -> Div {
         .text_color(p.muted)
         .child(icon(glyph, 13., p.subtle))
         .child(div().max_w(px(240.)).truncate().child(label))
+}
+
+/// A subagent's status mark: a softly pulsing dot while it runs (steady under reduced motion),
+/// a check, an alert or a stop sign after.
+fn phase_mark(p: Palette, phase: Phase) -> AnyElement {
+    match phase {
+        Phase::Running => live_dot(p, 7.).into_any_element(),
+        Phase::Done => icon("check", 13., p.muted).into_any_element(),
+        Phase::Failed => icon("circle-alert", 13., p.danger).into_any_element(),
+        Phase::Cancelled => icon("ban", 13., p.subtle).into_any_element(),
+        Phase::Other => div()
+            .size(px(7.))
+            .rounded_full()
+            .border_1()
+            .border_color(p.subtle)
+            .into_any_element(),
+    }
+}
+
+/// The running dot: ink-coloured, its opacity easing between 35 % and 100 % over
+/// `LIVE_DOT_MS`. The shell's ticker redraws while anything runs.
+fn live_dot(p: Palette, size: f32) -> Div {
+    let level = if motion::reduced() {
+        1.
+    } else {
+        let phase = (clock::now_ms() % LIVE_DOT_MS) as f32 / LIVE_DOT_MS as f32;
+        0.675 + 0.325 * (phase * std::f32::consts::TAU).cos()
+    };
+    div()
+        .flex_none()
+        .size(px(size))
+        .rounded_full()
+        .bg(p.fg)
+        .opacity(level)
+}
+
+fn footnote(p: Palette, note: String) -> Div {
+    div()
+        .mt(px(8.))
+        .px(px(8.))
+        .text_size(px(text::FOOTNOTE))
+        .line_height(px(17.))
+        .text_color(p.subtle)
+        .child(note)
 }
 
 fn pane_note(p: Palette, glyph: &'static str, note: &str) -> Div {

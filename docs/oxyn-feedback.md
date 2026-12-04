@@ -178,3 +178,29 @@ App rule now: wherever a third-party brand appears (providers, services, MCP ser
 - **Only 28 brands have a multi-colour body (`COLOURED`).** The rest are one path tinted with `hex`, or with black / white ink when `display_hex()` rejects a near-black or near-white colour. That turns Anthropic into generic black / white instead of its official Ivory `#FAF9F5` / Slate `#141413`, and gives no way to carry an owner's own light and dark variants (OpenRouter's violet `#7624F4` on light, lime `#C8FF00` on dark). **Ask:** per-brand `on_dark` / `on_light` bodies, used by `brand_mark` according to the theme.
 - **`img()` rasterises SVG at its intrinsic size x 2** (`ImageAssetLoader` → `render_single_frame(bytes, 1.0)`), not at the drawn size. `brand-color/<id>.svg` has no width / height, so it rasterises from its 24-unit viewBox (48 px) whatever size `brand_mark` is asked for: blurry above 24 px, heavy downsampling at 12 px. The app's files declare 32 x 32 and the asset source rewrites the root size per call (`brands/<file>.svg@<px>`) so the raster is always 2x the drawn size. **Ask:** the same in `brand_mark` (or render at the window's scale factor).
 - **No guideline metadata.** A registry entry could say whether a container tile is allowed and the minimum clear space, so hosts follow each owner's rules without re-reading every brand kit.
+
+## Found while building the Subagents pane (2026-12-04)
+
+The pane is app-drawn (`src/shell.rs` `subagents_view`); Oxyn's run components didn't fit yet. It
+still uses `TimerText` for each child's elapsed time.
+
+- **`SubagentTreeEl` has no `.theme()`** and always draws `Theme::DARK`, so it breaks Prime light.
+  Every kit element made by the `el!` macro has the same gap: `AgentTrailEl`, `FlowStepperEl`, and
+  Pro's `ActivityFeedEl`, `AgentTreeEl`, `FleetEl`, `OrchestratorEl`. **Ask:** `.theme()` on every
+  run element, like `ToolCallRowEl`.
+- **`SubagentTreeEl` rows are fixed:** a braille spinner (no soft pulsing dot option), identity
+  colour squares (no monochrome variant), one 32 px line per node with no second line for a task
+  or last activity, and no row click, expand slot or per-row action ("Show in transcript"). The
+  `collapsed` set folds children of a node, not a node's own details. **Ask:** an `on_select(id)`
+  and an expandable detail slot per row, a `Mark::PulseDot` status mark that honours reduced
+  motion, and a monochrome variant.
+- **`AgentNode` wants things ACP may not have.** `RunGraph::view` formats elapsed only from
+  `started` / `ended` and `AgentState::Done { elapsed, waited }` needs durations; Prime Agent's
+  ACP rows carry neither (the app times what it saw itself and shows nothing for a replayed
+  child). `Option<Duration>` in `Done` / `Cancelled` would let hosts stay honest (also asked
+  above).
+- **No trail model for non-step events.** `AgentTrailEl` takes `Trail` steps with states; a
+  subagent's trail here is status changes and parent messages with time offsets. Pro's
+  `ActivityFeedEl` is a notification feed (an "Activity" heading, "Mark all read", day groups,
+  unread dots), not an event list for one agent. **Ask:** a plain event-list element with
+  `(mark, text, trailing)` rows and theme support.

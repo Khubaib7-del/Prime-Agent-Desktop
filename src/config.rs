@@ -1,5 +1,4 @@
-//! ACP session config options (`model`, `thought_level`) and prime-agent's subagent roster rows,
-//! parsed from the frames Prime Agent sends (crates/pa-daemon/src/acp/config_options.rs and
+//! ACP session config options (`model`, `thought_level`), parsed from the frames Prime Agent sends (crates/pa-daemon/src/acp/config_options.rs and
 //! meta.rs). Values are opaque: a model value is a serialized `[provider, model-id]` pair that is
 //! round-tripped to `session/set_config_option`, never parsed.
 
@@ -100,41 +99,6 @@ pub fn split_provider(name: &str) -> (&str, Option<&str>) {
     }
 }
 
-/// One subagent roster row (prime-agent `_meta.subagents[]`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Subagent {
-    pub id: String,
-    pub name: Option<String>,
-    pub status: String,
-    pub model: Option<String>,
-    pub tokens: Option<u64>,
-    pub error: Option<String>,
-}
-
-impl Subagent {
-    /// Parses one roster row.
-    pub fn parse(value: &Value) -> Option<Self> {
-        let id = value["id"].as_str().filter(|id| !id.is_empty())?.to_owned();
-        let text = |key: &str| value[key].as_str().map(str::to_owned);
-        Some(Self {
-            id,
-            name: text("sessionName"),
-            status: text("status").unwrap_or_default(),
-            model: text("model"),
-            tokens: value["tokenCount"].as_u64(),
-            error: text("error"),
-        })
-    }
-
-    /// Still working by its own status.
-    pub fn running(&self) -> bool {
-        matches!(
-            self.status.as_str(),
-            "running" | "pending" | "starting" | "queued" | "waiting"
-        )
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -164,13 +128,5 @@ mod tests {
 
     fn model_value_is_untouched(p: &Pickers) -> &str {
         &p.model().unwrap().options[0].0
-    }
-
-    #[test]
-    fn subagent_rows_need_an_id() {
-        assert!(Subagent::parse(&json!({"status":"running"})).is_none());
-        let row = Subagent::parse(&json!({"id":"child-1","sessionName":"worker-a","status":"running"})).unwrap();
-        assert!(row.running());
-        assert_eq!(row.name.as_deref(), Some("worker-a"));
     }
 }

@@ -15,10 +15,7 @@ use std::{
 use async_channel::Receiver;
 use serde_json::{Value, json};
 
-use crate::{
-    config::{ConfigOption, Subagent},
-    secret::Secret,
-};
+use crate::{config::ConfigOption, secret::Secret, subagents};
 
 /// What the ACP connection reports to the UI. Every variant maps to a real ACP frame; nothing
 /// here is synthesised by the app.
@@ -36,10 +33,9 @@ pub enum Event {
     Config(Vec<ConfigOption>),
     /// `session/set_config_option` failed.
     ConfigError(String),
-    /// `session_info_update` with a prime-agent `subagents` roster row.
-    Subagents(Vec<Subagent>),
-    /// `session_info_update` with prime-agent quiescence counts.
-    Outstanding(u64),
+    /// `session_info_update` with prime-agent subagent roster rows, a parent-to-child message
+    /// or the outstanding-subagent count (src/subagents.rs).
+    Subagents(Vec<subagents::Input>),
     Finished(String),
     PromptError(String),
     Disconnected(String),
@@ -521,9 +517,6 @@ fn permission_response(id: &Value, option: Option<&str>) -> Value {
     json!({"jsonrpc":"2.0","id":id,"result":{"outcome":outcome}})
 }
 
-/// The namespace of prime-agent's `_meta` payloads.
-const META: &str = "ai.primeintellect.prime-agent";
-
 #[cfg(test)]
 fn update(value: &Value) -> Option<Event> {
     updates(value).into_iter().next()
@@ -575,18 +568,12 @@ pub fn updates(value: &Value) -> Vec<Event> {
             &value["configOptions"],
         ))],
         "session_info_update" => {
-            let meta = &value["_meta"][META];
-            let mut events = Vec::new();
-            if let Some(rows) = meta["subagents"].as_array() {
-                let rows: Vec<Subagent> = rows.iter().filter_map(Subagent::parse).collect();
-                if !rows.is_empty() {
-                    events.push(Event::Subagents(rows));
-                }
+            let inputs = subagents::inputs(value);
+            if inputs.is_empty() {
+                Vec::new()
+            } else {
+                vec![Event::Subagents(inputs)]
             }
-            if let Some(n) = meta["quiescence"]["outstandingSubagents"].as_u64() {
-                events.push(Event::Outstanding(n));
-            }
-            events
         }
         _ => Vec::new(),
     }

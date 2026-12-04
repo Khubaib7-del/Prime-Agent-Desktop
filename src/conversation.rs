@@ -5,8 +5,8 @@
 use crate::{
     agent::{Event, ToolPatch},
     clock,
-    config::Subagent,
     stream::StreamDoc,
+    subagents::{self, LiveTool, Roster},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -17,10 +17,8 @@ pub struct Conversation {
     pub busy: bool,
     pub stopping: bool,
     pub connecting: bool,
-    /// The session's subagent roster, merged by id from `session_info_update`.
-    pub subagents: Vec<Subagent>,
-    /// The last outstanding-subagent count the agent reported.
-    pub outstanding: Option<u64>,
+    /// The session's subagents, reduced from `session_info_update` frames (src/subagents.rs).
+    pub roster: Roster,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -92,6 +90,10 @@ pub struct Tool {
     pub target: Option<String>,
     #[serde(default)]
     pub locations: Vec<String>,
+    /// A Python cell's whole `rawInput.code` (not stored): the Subagents pane reads the
+    /// `rlm.spawn(…)` calls in it.
+    #[serde(skip)]
+    pub code: Option<String>,
     #[serde(skip)]
     pub started_at: Option<u64>,
     #[serde(skip)]
@@ -149,21 +151,52 @@ impl Conversation {
         }
     }
 
+    /// Feeds subagent frames to the roster, with the parent's tool calls in flight right now
+    /// (only while a prompt runs) so a new child can be tied to the cell that spawned it.
+    fn apply_subagents(&mut self, inputs: Vec<subagents::Input>) {
+        let turn = self.turns.len().saturating_sub(1);
+        let live: Vec<LiveTool<'_>> = match self.turns.last().filter(|_| self.busy) {
+            Some(last) => last
+                .steps
+                .iter()
+                .filter_map(|step| match step {
+                    Step::Tool(tool) if tool.live() => Some(LiveTool {
+                        turn,
+                        id: &tool.id,
+                        title: &tool.title,
+                        code: tool.code.as_deref(),
+                    }),
+                    _ => None,
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        let cx = subagents::Context {
+            now_ms: clock::now_ms(),
+            prompting: self.busy,
+            live_tools: &live,
+        };
+        for input in inputs {
+            self.roster.apply(input, cx);
+        }
+    }
+
+    /// The transcript position (turn, step) of a tool call.
+    pub fn find_tool(&self, turn: usize, id: &str) -> Option<usize> {
+        self.turns
+            .get(turn)?
+            .steps
+            .iter()
+            .position(|step| matches!(step, Step::Tool(tool) if tool.id == id))
+    }
+
     pub fn apply(&mut self, event: Event) {
         match event {
-            Event::Subagents(rows) => {
-                for row in rows {
-                    match self.subagents.iter_mut().find(|known| known.id == row.id) {
-                        Some(known) => merge(known, row),
-                        None => self.subagents.push(row),
-                    }
-                }
+            Event::Subagents(inputs) => {
+                self.apply_subagents(inputs);
                 return;
             }
-            Event::Outstanding(n) => {
-                self.outstanding = Some(n);
-                return;
-            }
+            Event::Disconnected(_) => self.roster.stop_clocks(clock::now_ms()),
             _ => {}
         }
         let Some(turn) = self.turns.last_mut() else {
@@ -235,20 +268,6 @@ impl Conversation {
     }
 }
 
-fn merge(known: &mut Subagent, row: Subagent) {
-    known.status = row.status;
-    if row.name.is_some() {
-        known.name = row.name;
-    }
-    if row.model.is_some() {
-        known.model = row.model;
-    }
-    if row.tokens.is_some() {
-        known.tokens = row.tokens;
-    }
-    known.error = row.error;
-}
-
 fn close_thought(steps: &mut [Step], now: u64) {
     if let Some(Step::Thought(thought)) = steps.last_mut()
         && thought.seconds.is_none()
@@ -282,6 +301,7 @@ fn apply_tool(steps: &mut Vec<Step>, patch: ToolPatch, now: u64) {
             kind: String::new(),
             target: None,
             locations: Vec::new(),
+            code: None,
             started_at: Some(now),
             ended_at: None,
         }));
@@ -296,10 +316,13 @@ fn apply_tool(steps: &mut Vec<Step>, patch: ToolPatch, now: u64) {
     if let Some(kind) = patch.kind {
         tool.kind = kind;
     }
-    if let Some(raw) = &patch.raw_input
-        && let Some(target) = input_target(raw)
-    {
-        tool.target = Some(target);
+    if let Some(raw) = &patch.raw_input {
+        if let Some(target) = input_target(raw) {
+            tool.target = Some(target);
+        }
+        if let Some(code) = raw["code"].as_str() {
+            tool.code = Some(code.to_owned());
+        }
     }
     if !patch.locations.is_empty() {
         tool.locations = patch.locations;
@@ -508,11 +531,15 @@ mod tests {
             summary(&turn.steps[group.range.clone()]),
             "Thought once, read 1 file, ran 1 command"
         );
-        assert_eq!(conversation.subagents.len(), 1);
-        assert_eq!(conversation.subagents[0].status, "completed");
-        assert_eq!(conversation.subagents[0].name.as_deref(), Some("worker-a"));
-        assert_eq!(conversation.subagents[0].tokens, Some(1200));
-        assert_eq!(conversation.outstanding, Some(0));
+        let roster = &conversation.roster;
+        assert_eq!(roster.agents.len(), 1);
+        assert_eq!(roster.agents[0].status, "completed");
+        assert_eq!(roster.agents[0].phase, crate::subagents::Phase::Done);
+        assert_eq!(roster.agents[0].name.as_deref(), Some("worker-a"));
+        assert_eq!(roster.agents[0].tokens, Some(1200));
+        // Seen running during the prompt, so the client timed it.
+        assert!(roster.agents[0].started_ms.is_some() && roster.agents[0].ended_ms.is_some());
+        assert_eq!(roster.outstanding, Some(0));
         assert!(conversation.busy, "only the prompt response ends the turn");
         conversation.apply(Event::Finished("end_turn".into()));
         assert!(!conversation.busy);
