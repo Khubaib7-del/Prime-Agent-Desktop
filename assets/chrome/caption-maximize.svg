@@ -1,0 +1,4 @@
+<!-- Window control: maximise. 10 px grid, 1 px stroke, soft corners (Hugeicons-style). -->
+<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 10 10" fill="none">
+  <rect x="0.5" y="0.5" width="9" height="9" rx="1.5" stroke="currentColor" stroke-width="1" />
+</svg>

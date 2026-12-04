@@ -1,0 +1,4 @@
+<!-- Window control: minimise. 10 px grid, 1 px stroke, round caps (Hugeicons-style weight). -->
+<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 10 10" fill="none">
+  <path d="M0.5 5H9.5" stroke="currentColor" stroke-linecap="round" stroke-width="1" />
+</svg>
