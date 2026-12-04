@@ -8,6 +8,7 @@ mod caption;
 mod clock;
 mod config;
 mod conversation;
+mod crash;
 mod flight;
 mod glass;
 mod input;
@@ -28,6 +29,7 @@ mod theme;
 mod workspace;
 
 fn main() {
+    crash::install();
     gpui_platform::application()
         .with_assets(assets::Assets)
         .run(|cx: &mut App| {
@@ -57,7 +59,7 @@ fn main() {
                 preferred.min(&size(display_size.width * 0.92, display_size.height * 0.88))
             });
             let bounds = Bounds::centered(None, window_size, cx);
-            cx.open_window(
+            let opened = cx.open_window(
                 WindowOptions {
                     titlebar: Some(TitlebarOptions {
                         title: Some("Prime Agent Desktop".into()),
@@ -71,8 +73,20 @@ fn main() {
                     ..Default::default()
                 },
                 |window, cx| cx.new(|cx| shell::Shell::new(window, cx)),
-            )
-            .expect("open the Prime Agent Desktop window");
-            cx.activate(true);
+            );
+            match opened {
+                Ok(_) => {
+                    crash::append("window opened");
+                    cx.activate(true);
+                }
+                Err(error) => {
+                    let text = format!("The window could not be opened: {error:#}");
+                    crash::append(&text);
+                    crash::alert(&format!(
+                        "{text}\n\nThis usually means the graphics driver doesn't support DirectX 11. Updating it often fixes this."
+                    ));
+                    cx.quit();
+                }
+            }
         });
 }
