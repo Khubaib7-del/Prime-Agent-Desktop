@@ -38,7 +38,7 @@ Every feature section has the same five parts:
    shows about a run must come from a real ACP frame or from something the app itself measured
    (for example its own clock between two frames). No placeholder progress, no invented tool
    names, no estimated tokens. When Prime Agent does not send something, the UI shows nothing for
-   it and this spec lists it as an upstream ask (section 5). Test fixtures may replay recorded or
+   it and this spec lists it as an upstream ask (section 4). Test fixtures may replay recorded or
    hand-written frames, but a replay path must never be reachable in a release build except through
    the explicit `PRIME_DESKTOP_REPLAY` developer variable.
 2. **Pure Rust.** No Node, Python, Electron, C# or shell scripts in the shipped app. Windows APIs
@@ -51,7 +51,7 @@ Every feature section has the same five parts:
 4. **Windows CI gates every PR.** `.github/workflows/windows.yml` must stay green: `cargo build
    --locked`, `cargo test --locked`, the screenshot steps and the release build. New backend
    crates add their own `cargo test -p <crate>` and must pass on `windows-latest` with no network
-   and no API keys (use the fake engine in section 8).
+   and no API keys (use the fake engine in section 7).
 5. **Secrets.** API keys live only in Windows Credential Manager (`src/secret.rs:10`,
    service `Prime Agent Desktop`). Never in files, logs, command lines, crash reports, fixtures,
    the app MCP server or settings undo history.
@@ -965,3 +965,198 @@ tag). Branch pushes to `ci/release-*` do dry runs only.
 three smokes pass, SHA256SUMS matches the files, the installer installs silently
 (`/VERYSILENT /CURRENTUSER`) into a temp dir and uninstalls cleanly with no `prime-agent`
 process left.
+
+# 4. Proposed upstream Prime Agent changes
+
+Each item is a small, additive change to `crates/pa-daemon/src/acp/` that keeps today's clients
+working. Each is advertised in `initialize` `_meta["ai.primeintellect.prime-agent"].capabilities`
+so the desktop can light features up only when present. The desktop must work without any of them.
+
+| ID | Change | Unblocks |
+| --- | --- | --- |
+| U1 | Send `session/request_permission` for mutating tools, governed by a `permission_mode` config option | Approvals (3.2), blocking hooks (3.12) |
+| U2 | Fill the subagent row: `label`, `durationMs`, `parentId`, `depth`, `toolUseCount`, `progressNote`, `tokenCount`; periodic rows while running; child tool calls tagged with `subagentId` | Subagents and swarm (3.4) |
+| U3 | `_session/subagent_cancel` over the existing `cancel_rlm_child` | Stop a child (3.4) |
+| U4 | `_session/side_question` and `_session/side_question_abort` over `start_side_question` / `abort_side_question`, streamed answer | Side chat (3.5) |
+| U5 | `_session/rewind` and `_session/fork` over `restore_actions` / `navigate_tree` / `fork` | Conversation rewind with checkpoints (3.15) |
+| U6 | `_session/shells` list and tail over `list_persistent_shells` / `tail_persistent_shell` | Agent shells in Terminal (3.7) |
+| U7 | `_session/reload` over the daemon `reload` command | Skills and settings without a new session (3.10) |
+| U8 | `_harness/list`, `_harness/update`, `_harness/delete` | Memory editing (3.14), agents (3.13) |
+| U9 | Python-cell file edits as ACP `diff` tool content instead of `_meta.diffCount` only | Review per tool call (3.2, 3.8) |
+| U10 | Per-turn usage on the `session/prompt` result `_meta` (from `get_session_stats`) | Token and cost display (no estimates allowed today) |
+
+## U1: permissions
+
+```json
+// initialize result, _meta["ai.primeintellect.prime-agent"]
+{"capabilities":{"permissions":{"supported":true,"modes":["ask","auto_edits","auto"]}}}
+// configOptions gains
+{"id":"permission_mode","name":"Approvals","category":"permission_mode","type":"select",
+ "currentValue":"auto","options":[{"value":"ask","name":"Ask before every change"},
+ {"value":"auto_edits","name":"Ask before commands"},{"value":"auto","name":"Never ask"}]}
+// agent -> client while a tool waits
+{"jsonrpc":"2.0","id":"perm-41","method":"session/request_permission","params":{
+ "sessionId":"acp-1",
+ "toolCall":{"toolCallId":"t-9","title":"bash: cargo test","kind":"execute","status":"pending",
+             "rawInput":{"command":"cargo test"}},
+ "options":[{"optionId":"allow_once","name":"Allow","kind":"allow_once"},
+            {"optionId":"allow_always","name":"Always allow cargo test","kind":"allow_always"},
+            {"optionId":"reject_once","name":"Deny","kind":"reject_once"}]}}
+```
+
+Default stays `auto` so existing clients see no change. A `cancelled` outcome fails the tool with
+"denied by user". Python cells count as `execute`.
+
+## U2: subagent rows
+
+```json
+{"sessionUpdate":"session_info_update","_meta":{"ai.primeintellect.prime-agent":{"subagents":[{
+ "id":"c-2","sessionName":"tests","status":"running","model":"subq-savant-latest",
+ "label":"run the failing tests and report","parentId":null,"depth":1,
+ "durationMs":4200,"toolUseCount":3,"progressNote":"running pytest -x","tokenCount":18234}]}}}
+// a child's own tool call, on the parent session's stream
+{"sessionUpdate":"tool_call","toolCallId":"c-2/t-1","title":"bash: pytest -x","kind":"execute",
+ "status":"in_progress","_meta":{"ai.primeintellect.prime-agent":{"subagentId":"c-2"}}}
+```
+
+`label` and `durationMs` already exist on the daemon event (`wire_events.rs:699-712` test); the
+mapping at `wire_events.rs:292-325` only needs to copy them. Periodic rows: at most one per child
+per 2 s while running, only when a field changed.
+
+## U3, U4, U5, U6, U7, U8: extension requests
+
+```json
+{"method":"_session/subagent_cancel","params":{"sessionId":"acp-1","subagentId":"c-2"}}
+  -> {"outcome":"cancelled"} | {"outcome":"notRunning"}
+
+{"method":"_session/side_question","params":{"sessionId":"acp-1","questionId":"q-1",
+  "prompt":[{"type":"text","text":"what does this regex match?"}]}}
+  -> {"outcome":"started"}
+  // streamed while it runs, never mixed into the main transcript
+  {"sessionUpdate":"session_info_update","_meta":{"ai.primeintellect.prime-agent":{
+    "sideQuestion":{"questionId":"q-1","delta":"It matches ...","done":false}}}}
+{"method":"_session/side_question_abort","params":{"sessionId":"acp-1","questionId":"q-1"}}
+
+{"method":"_session/rewind","params":{"sessionId":"acp-1","toUserMessageId":"m-17"}}
+  -> {"outcome":"rewound","removedTurns":2}
+{"method":"_session/fork","params":{"sessionId":"acp-1","atUserMessageId":"m-17"}}
+  -> {"sessionId":"acp-9"}
+
+{"method":"_session/shells","params":{"sessionId":"acp-1"}}
+  -> {"shells":[{"id":"sh-1","command":"npm run dev","running":true}]}
+{"method":"_session/shell_tail","params":{"sessionId":"acp-1","shellId":"sh-1","fromByte":0}}
+  -> {"data":"...","nextByte":5120,"running":true}
+
+{"method":"_session/reload","params":{"sessionId":"acp-1","what":["skills","settings","context"]}}
+  -> {"outcome":"reloaded"}
+
+{"method":"_harness/list","params":{"kind":"memory","scope":"global"}}
+  -> {"entries":[{"id":"m1","kind":"memory","title":"Tactic","content":"Use tactic A","updatedAt":"..."}]}
+{"method":"_harness/update","params":{"id":"m1","title":"Tactic","content":"Use tactic B"}}
+{"method":"_harness/delete","params":{"id":"m1"}}
+```
+
+## U9: Python-cell diffs
+
+Replace (or accompany) `diffCount` with standard content items on the cell's `tool_call_update`:
+`{"type":"diff","path":"C:\\work\\repo\\src\\lib.rs","oldText":"...","newText":"..."}`, capped at
+256 KB per item with `_meta.truncated: true` beyond it.
+
+## U10: usage
+
+```json
+{"result":{"stopReason":"end_turn","_meta":{"ai.primeintellect.prime-agent":{"usage":{
+  "inputTokens":51234,"outputTokens":2210,"cacheReadTokens":40000,"costUsd":0.0062,
+  "model":["subq","subq-savant-latest"]}}}}}
+```
+
+# 5. Open decisions for Khubaib
+
+| ID | Decision | Options | Recommendation |
+| --- | --- | --- | --- |
+| D1 | Code signing | Buy an OV/EV certificate or Azure Trusted Signing; or ship unsigned with SHA256SUMS | Ship v1 unsigned, plan Trusted Signing before wider release (SmartScreen warnings otherwise). |
+| D2 | Plan limits for MCP servers, plugins, skills | Numbers per plan, and where plans come from (bundled `limits.json`, signed remote file, account API) | Keep `None` everywhere until decided; the code path and tests exist either way. |
+| D3 | Engine precedence | Bundled engine first (tested) vs the user's installed engine first (newer) | Bundled first, with a "Prefer my installed Prime Agent" setting. |
+| D4 | Browser tab | v1 external links only, or embedded WebView2 via `wry` | v1 external; revisit after the core features. |
+| D5 | Git for Review and checkpoints | Require Git for Windows (`git.exe`), bundle MinGit, or pure-Rust `gix` | `git.exe` when present plus `gix` fallback for checkpoints, so non-Git users still get Undo. |
+| D6 | Disabling a skill | Edit Prime Agent's `skills` list in `settings.json`, or move the folder to `skills-disabled/` | Settings list, so Prime Agent stays the source of truth. |
+| D7 | Writing Prime Agent's harness (memory, subagent entries) | Write files directly, or wait for U8 | Read-only until U8. |
+| D8 | Upstream work | Who proposes U1-U10 to PrimeIntellect-ai, in what order | U1, U2, U9 first (they fix visible gaps), then U4. |
+| D9 | Crash reports | Local only, or opt-in upload | Local only for v1 (keys are redacted, but logs contain paths). |
+| D10 | Default user-terminal shell | `pwsh.exe` when installed, else `cmd.exe`; or always `cmd.exe` | `pwsh.exe` when installed. |
+
+# 6. PR order
+
+Every PR: one feature, its tests, green Windows CI, no UI redesign (UI work happens in parallel;
+contracts in this document are the meeting point). Each PR description lists which contracts it
+adds or changes.
+
+| Order | PR | Contents | Depends on |
+| --- | --- | --- | --- |
+| P0-1 | `crates/pad-core` | Cargo workspace; move GPUI-free modules (section 1.1) with no behaviour change; `cargo test -p pad-core` in CI; app compiles against it. | none |
+| P0-2 | Engine discovery fix | Port `ci/release-v1` discovery and bundled-uv PATH into `pad-core::engine`; launcher parsing; `PRIME_AGENT_CODING_AGENT_DIR` on the child; stderr ring buffer. | P0-1 |
+| P0-3 | ACP client rewrite + fake engine | Typed `AcpEvent`/`SessionHandle`, request table, load replay, list, close-with-wait, full tool content, permission path kept; `crates/pad-fake-engine`; lifecycle and streaming tests (3.1, 3.2). | P0-1 |
+| P1-1 | Steering | `_session/steering` with prompt fallback (3.5). | P0-3 |
+| P1-2 | Session list merge | `session/list` + local store (3.1). | P0-3 |
+| P1-3 | Model catalog by category | Provider list endpoints, categories, enable/disable, models.json writes (3.3). | P0-1 |
+| P1-4 | Checkpoints | Shadow store, snapshots per turn (3.15). | P0-3 |
+| P1-5 | Review + Undo | Turn change sets, undo, hunk revert (3.8). | P1-4 |
+| P1-6 | Release workflow | Merge `release.yml`, packaging, third smoke (3.18). | P0-2 |
+| P2-1 | Files | Watcher, agent-touched badges, previews (3.6). | P0-3 |
+| P2-2 | Terminal | ConPTY user terminal (3.7). | P0-1 |
+| P2-3 | Settings store + app MCP server | Schema, undo log, loopback MCP with safe/sensitive/forbidden (3.16). | P0-3 |
+| P2-4 | MCP and plugins manager | Registry, health check, plan-limit mechanism (3.11). | P2-3 |
+| P2-5 | Skills | Discovery, validation, create/import (3.10). | P0-1 |
+| P2-6 | Agents editor | Context file resolution and editing (3.13). | P0-1 |
+| P3-1 | Hooks | Observing hooks; blocking hooks behind U1 (3.12). | P0-3 |
+| P3-2 | Memory | Read-only harness view (3.14). | P0-1 |
+| P3-3 | Browser v1 | Visited URLs, external open (3.9). | P0-3 |
+| P3-4 | Upstream adoption | U2 fields, U3 stop, U4 side chat, U9 diffs, U10 usage, each behind its capability. | upstream |
+
+# 7. Test harness: the fake engine and Windows CI
+
+`crates/pad-fake-engine` is a small test-only binary that speaks ACP over stdio from a script, so
+every acceptance test runs on `windows-latest` without Prime Agent, network or keys.
+
+```jsonl
+{"expect":{"method":"initialize"},"reply":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true,"embeddedContext":true},"sessionCapabilities":{"close":{},"list":{}}},"agentInfo":{"name":"prime-agent","title":"Prime Agent","version":"fake"},"_meta":{"steering":{"supported":true}}}}
+{"expect":{"method":"session/new"},"reply":{"sessionId":"acp-1","configOptions":[]}}
+{"expect":{"method":"session/prompt"},"hold":true}
+{"notify":{"method":"session/update","params":{"sessionId":"acp-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hello"}}}},"delayMs":20}
+{"release":{"stopReason":"end_turn"}}
+{"expect":{"method":"session/close"},"reply":{}}
+```
+
+Rules:
+
+1. The binary is built only for tests (`[[bin]]` with `required-features = ["fake"]`, or as an
+   integration-test helper) and tests point `PRIME_AGENT_PATH` at it.
+2. `packaging/package.ps1` fails if any file named `*fake*` is staged; CI checks the zip listing.
+3. Scripts live in `tests/fixtures/acp/`. Hand-written scripts must follow shapes in Prime Agent's
+   source and say so in a header comment; recapture from a real `prime-agent --mode acp` run when
+   Prime Agent is bumped (the bundled version is the reference).
+4. A nightly (or manual) job runs the same lifecycle tests against the real bundled engine with no
+   provider (handshake, new, list, close only) so drift is caught without spending tokens.
+
+CI additions to `.github/workflows/windows.yml`, before the existing `Test` step:
+
+```yaml
+      - name: Backend tests
+        run: cargo test --locked -p pad-core -p pad-fake-engine --all-features
+      - name: Backend tests (Windows integrations)
+        run: cargo test --locked -p pad-core --features windows-integration -- --test-threads=1
+```
+
+The Windows-integration feature covers Credential Manager, ConPTY, file watching and the
+loopback MCP server; they run single-threaded and clean up their temp targets.
+
+# 8. Definition of done for any backend PR
+
+- Contracts used by the UI are unchanged, or changed in the same PR as their UI callers with a
+  note in the PR description.
+- Nothing shown about a run is synthesised (rule 1); new events cite the ACP frame they come from.
+- No secret in files, logs, command lines, fixtures or MCP responses; a test proves it where the
+  feature touches keys.
+- `cargo build --locked`, `cargo test --locked` and the screenshot steps pass on `windows-latest`;
+  free-set Oxyn build passes when the Pro token is absent (pull requests), Pro build passes on push.
+- No Oxyn Pro source added anywhere in the repository.
