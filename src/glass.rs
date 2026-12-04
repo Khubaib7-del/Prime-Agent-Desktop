@@ -10,7 +10,7 @@
 //! ("glass surfaces") has nothing to bind to, and the window-level backdrops
 //! (`WindowBackgroundAppearance::Blurred`, Mica, Mica Alt) blur the desktop behind the window,
 //! not the app's own content under a popover. So the blur is approximated: the fill stays opaque
-//! enough (≈ 88 % dark, 84 % light) that text behind reads as a soft ghost rather than as
+//! enough (≈ 91 % dark, 86 % light) that text behind reads as a soft ghost rather than as
 //! detail, and the grain breaks up what shows through. Logged in docs/oxyn-feedback.md.
 //!
 //! **Placement.** [`place`] puts a popover above its target (the composer) when it fits, below
@@ -66,7 +66,7 @@ pub fn tint(p: Palette) -> Tint {
     if p.dark {
         Tint {
             // #2a2a2a, a step above the raised #252525 so the sheet reads over the composer.
-            fill: rgba(0x2a2a2a, 0.88),
+            fill: rgba(0x2a2a2a, 0.91),
             sheen: white.opacity(0.045),
             edge: black.opacity(0.55),
             rim: white.opacity(0.05),
@@ -76,7 +76,7 @@ pub fn tint(p: Palette) -> Tint {
         }
     } else {
         Tint {
-            fill: white.opacity(0.84),
+            fill: white.opacity(0.86),
             sheen: white.opacity(0.6),
             edge: black.opacity(0.09),
             rim: white.opacity(0.7),
