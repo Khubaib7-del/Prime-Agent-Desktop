@@ -123,8 +123,7 @@ on and the rest off; a switch the user flips is stored in providers.json as
 `providers.<id>.toggles` (only departures from the default). Switched-off models leave the
 default-model list and the composer's model menu (Prime Agent still knows them; the app just does
 not offer them). The fetched list is kept per provider in
-`%LOCALAPPDATA%\Prime Agent Desktop\models\<provider>.json` and dropped from view when the
-key is removed only if a new fetch replaces it. Parsing is unit-tested against fixtures in each
+`%LOCALAPPDATA%\Prime Agent Desktop\models\<provider>.json` until the next fetch replaces it. Parsing is unit-tested against fixtures in each
 provider's response shape (`tests/fixtures/models/`).
 
 ### Model choice
