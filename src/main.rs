@@ -17,6 +17,7 @@ mod markdown;
 mod mention;
 mod motion;
 mod palette;
+mod pane_tabs;
 mod provider_test;
 mod providers;
 mod secret;
@@ -43,6 +44,8 @@ fn main() {
                 KeyBinding::new("ctrl-shift-a", shell::AttachFiles, Some("PrimeDesktop")),
                 KeyBinding::new("ctrl-b", shell::ToggleSidebar, Some("PrimeDesktop")),
                 KeyBinding::new("ctrl-alt-b", shell::ToggleRightPane, Some("PrimeDesktop")),
+                KeyBinding::new("ctrl-p", shell::ShowFiles, Some("PrimeDesktop")),
+                KeyBinding::new("ctrl-shift-g", shell::ShowReview, Some("PrimeDesktop")),
                 KeyBinding::new("ctrl-shift-l", shell::ToggleTheme, Some("PrimeDesktop")),
                 KeyBinding::new("escape", shell::StopRun, Some("PrimeDesktop")),
                 KeyBinding::new("ctrl-k", shell::OpenPalette, Some("PrimeDesktop")),

@@ -6,7 +6,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::conversation::Turn;
+use crate::{conversation::Turn, pane_tabs::PaneTabs};
 
 #[derive(Serialize, Deserialize)]
 pub struct History {
@@ -14,6 +14,9 @@ pub struct History {
     pub workspace: PathBuf,
     pub resume: Option<String>,
     pub turns: Vec<Turn>,
+    /// The right pane's tabs for this session (files from before tabs get the default).
+    #[serde(default)]
+    pub pane: PaneTabs,
 }
 
 impl History {
@@ -27,6 +30,7 @@ impl History {
             workspace,
             resume: None,
             turns: Vec::new(),
+            pane: PaneTabs::default(),
         }
     }
 
@@ -62,6 +66,7 @@ impl History {
             workspace: &'a PathBuf,
             resume: &'a Option<String>,
             turns: &'a [Turn],
+            pane: &'a PaneTabs,
         }
         let dir = directory()?;
         fs::create_dir_all(&dir)?;
@@ -72,6 +77,7 @@ impl History {
             workspace: &self.workspace,
             resume: &self.resume,
             turns,
+            pane: &self.pane,
         })?;
         fs::write(&temporary, data)?;
         fs::rename(temporary, target)
