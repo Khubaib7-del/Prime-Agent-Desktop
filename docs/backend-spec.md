@@ -827,3 +827,141 @@ pub fn restore(ws: &Path, to: &CheckpointId, only: Option<&[String]>) -> io::Res
 **Acceptance tests.** `snapshot_ignores_gitignored`, `user_repo_untouched` (compare `.git`
 before/after), `restore_round_trip_binary_and_crlf`, `large_file_skipped_and_reported`,
 `retention_prunes_oldest`, `works_in_non_git_folder`, `paths_with_unicode_and_spaces`.
+
+## 3.16 Self-editing settings through the app MCP server
+
+Goal: the user can ask the agent "make the sidebar narrower" or "use SubQ by default" and the
+agent changes the app's settings itself, safely.
+
+**Current state.** Settings has one page, Providers (`src/settings.rs:47-49`). App preferences are
+scattered: theme, pane pins (`src/pane_tabs.rs:202-270`), providers.json. No settings schema, no
+undo, no MCP server.
+
+**Prime Agent today.** Accepts per-session HTTP MCP servers in `session/new`/`session/load`
+(section 3.11). That is the whole integration surface needed: the app runs its own MCP server and
+passes it to every session.
+
+**Backend work.**
+
+1. **Settings store** (`pad-core::settings`): one typed schema, one file
+   `%LOCALAPPDATA%\Prime Agent Desktop\settings.json`, atomic writes, change notifications to the
+   UI, and an append-only **undo log** (`settings-undo.jsonl`: `{seq, at, key, before, after,
+   actor: "user"|"agent", sessionId?}`). Migrate theme and pane pins into it.
+2. Every key has a **sensitivity class** in the schema:
+   - `safe`: applied immediately, recorded in the undo log, shown as a toast with **Undo**
+     (theme, density, sidebar width, reduced motion, default pane tab, default thinking level,
+     auto-refine on/off, notification preferences).
+   - `sensitive`: queued as a pending change and applied only after the user approves it in the
+     app (default model/provider, enabled MCP servers and plugins, hooks, terminal shell, engine
+     path, anything that runs code or sends data elsewhere).
+   - `forbidden`: never readable or writable through MCP: **API keys and every Credential Manager
+     entry**, MCP tokens, the app MCP server's own token, crash-report upload, limits.
+3. **App MCP server** (`pad-core::app_mcp`): MCP over Streamable HTTP on `127.0.0.1` with a random
+   port, a random 256-bit bearer token per app run, `Origin`/`Host` checks against DNS rebinding,
+   and no listener on other interfaces. It is added to each session's `mcpServers` as
+   `{"type":"http","name":"prime-desktop","url":"http://127.0.0.1:<port>/mcp","headers":[{"name":"Authorization","value":"Bearer <token>"}]}`.
+   The token is held in memory only.
+4. Tools (JSON Schema inputs, structured results):
+   - `settings_list` -> keys with type, current value, class (forbidden keys omitted).
+   - `settings_get {key}`.
+   - `settings_set {key, value, reason}` -> `{"status":"applied","undoId":17}` for safe keys,
+     `{"status":"pending_approval","requestId":"r-3"}` for sensitive keys,
+     `{"status":"refused","reason":"forbidden key"}` for forbidden ones.
+   - `settings_undo {undoId}` (agent may undo only its own changes).
+5. Every tool call is attributed to the calling session (token + session id header the app adds
+   per session), rate-limited (10 writes/minute), and appears in the transcript as the normal ACP
+   tool call Prime Agent already reports. The app adds nothing to the transcript itself.
+
+**Contracts.**
+
+```rust
+pub enum Sensitivity { Safe, Sensitive, Forbidden }
+pub struct SettingDef { pub key: &'static str, pub ty: SettingType, pub default: Value, pub class: Sensitivity }
+pub enum SetOutcome { Applied { undo_id: u64 }, PendingApproval { request_id: String }, Refused { reason: String } }
+pub struct PendingChange { pub request_id: String, pub key: String, pub before: Value, pub after: Value,
+                           pub reason: String, pub session_id: String }
+```
+
+**Acceptance tests.** `safe_key_applies_and_undoes`, `sensitive_key_waits_for_approval`,
+`forbidden_key_refused_and_not_listed`, `api_keys_unreachable` (call every tool with every
+Credential Manager target name; assert no secret byte in any response),
+`server_binds_loopback_only`, `wrong_token_401`, `bad_origin_403`, `rate_limit_enforced`,
+`undo_log_survives_restart`.
+
+## 3.17 First-run engine discovery and bundling Prime Agent
+
+**Current state.** `main` (`src/agent.rs:183-199`) tries `PRIME_AGENT_PATH`, a sibling
+`prime-agent.exe`, then the bare name: it misses the official install (F6). `ci/release-v1`
+(`src/agent.rs:195-283` there) adds: the bundled engine in `prime-agent\` beside the app, the
+installer prefix `%PRIME_AGENT_RUST_PREFIX%` or `%USERPROFILE%\.local` `\share\prime-agent\prime-agent.exe`,
+`prime-agent.exe` on absolute PATH entries, and the bundled `uv\` appended to the child's PATH when
+the user has no uv (F8), with unit tests (`executable_lookup_prefers_the_bundled_engine`, line 712).
+
+**Prime Agent today.** Installer: `irm https://app.primeintellect.ai/prime-agent/install.ps1 | iex`,
+SHA-256 verified tarball from the channel manifest, payload in `share\prime-agent\`, launchers in
+`bin\` (F6), uv into `%USERPROFILE%\.local\bin`. `--mode acp` starts the daemon if needed.
+
+**Backend work.**
+
+1. Land the `ci/release-v1` discovery as P0 (separately from the release workflow), in
+   `pad-core::engine::discovery`, and also read the `.cmd` launcher as a last resort: parse its
+   `"%~dp0..\share\prime-agent\prime-agent.exe"` line to find a relocated prefix.
+2. Report **which** engine was chosen and its version (`agentInfo.version` from `initialize`) in
+   Settings > Engine; allow an explicit path override stored as a `sensitive` setting.
+3. Set `PRIME_AGENT_CODING_AGENT_DIR` on the child to the folder `providers::agent_dir()` resolves
+   (F7), so the app and engine always use the same `models.json`.
+4. First run: if nothing is found, offer (a) use the bundled engine (release builds always have
+   it), or (b) "Install Prime Agent" which downloads Prime Intellect's `install.ps1` to a temp file,
+   shows its URL and SHA-256, and runs it with `pwsh -NoProfile -ExecutionPolicy Bypass -File` only
+   after the user clicks Install. Never pipe a download straight into `iex`.
+5. Version policy: bundled wins over a user install (tested version); a "Prefer my installed Prime
+   Agent" setting flips it (decision D3). Show a notice when the user's engine is older than the
+   bundled one.
+6. Daemon hygiene: the daemon outlives the ACP child. On uninstall the installer stops
+   `prime-agent` processes started from the app folder (already in the `.iss`, line 71); the app
+   never kills a daemon it did not start.
+
+**Contracts.**
+
+```rust
+pub enum EngineSource { Override, Sibling, Bundled, Installer { prefix: PathBuf }, Path, Launcher }
+pub struct EngineChoice { pub exe: PathBuf, pub source: EngineSource, pub version: Option<String>,
+                          pub uv_on_path: bool }
+pub fn discover(env: &EnvSnapshot, fs: &dyn FsProbe) -> Result<EngineChoice, DiscoveryError>;
+```
+
+**Acceptance tests.** Table-driven with a fake filesystem: each source alone, precedence of all
+of them together, `.cmd`-only install found through the prefix, relocated prefix found through the
+launcher, PATH entries that are relative are ignored, uv appended only when absent. On the Windows
+runner: install Prime Agent with the official script into a temp prefix
+(`PRIME_AGENT_RUST_PREFIX`), then `discover()` finds it and `initialize` answers (`scripts/acp-smoke.ps1`
+pattern; network allowed in this one job only).
+
+## 3.18 Release packaging
+
+**Current state.** `windows.yml` builds, screenshots, tests and uploads a release exe per push
+(`.github/workflows/windows.yml`). `ci/release-v1` adds `release.yml` (tag `vX.Y.Z` must equal
+`Cargo.toml` version; Oxyn Pro required; release build; Inno Setup; `packaging/package.ps1`
+downloads Prime Agent 0.10.7 win32-x64 and uv 0.13.12 at pinned SHA-256s into `prime-agent\` and
+`uv\`; zip, `PrimeAgentDesktop-Setup-x64.exe` (per-user, `PrivilegesRequired=lowest`) and
+`SHA256SUMS.txt`; two smokes: bundled engine answers `initialize`, app stays up 10 s; publish on
+tag). Branch pushes to `ci/release-*` do dry runs only.
+
+**Backend work.**
+
+1. Merge the release workflow after P0 discovery lands (they share `src/agent.rs`).
+2. Add the third smoke: start the app with `PRIME_DESKTOP_SMOKE=1`, which opens a temp workspace,
+   runs `initialize` + `session/new` against the bundled engine with no provider, writes a JSON
+   result and exits. No model call.
+3. Code signing (Authenticode) for the exe and installer once a certificate exists (decision D1);
+   until then, publish SHA256SUMS and say "unsigned" in the release notes.
+4. Licences: ship `NOTICE.txt` with Prime Agent's `LICENSE` and `THIRD-PARTY-NOTICES.txt` and uv's
+   licences (already checked by `package.ps1:59-60`). Oxyn Pro binaries are compiled in, its source
+   is never shipped or committed.
+5. Updates: v1 checks GitHub Releases `latest` on start (opt-out setting) and links to the
+   download; no silent self-update.
+
+**Acceptance tests.** The release workflow itself on `ci/release-*` pushes: package builds, all
+three smokes pass, SHA256SUMS matches the files, the installer installs silently
+(`/VERYSILENT /CURRENTUSER`) into a temp dir and uninstalls cleanly with no `prime-agent`
+process left.
