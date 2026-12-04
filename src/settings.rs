@@ -730,8 +730,8 @@ impl SettingsView {
             groups = groups.child(
                 div()
                     .px(px(10.))
-                    .pt(px(12.))
-                    .pb(px(4.))
+                    .pt(px(10.))
+                    .pb(px(2.))
                     .text_size(px(text::FOOTNOTE))
                     .text_color(p.subtle)
                     .child(group),
@@ -741,7 +741,8 @@ impl SettingsView {
                 groups = groups.child(
                     div()
                         .id(ElementId::Name(format!("page-{}", page.key()).into()))
-                        .h(px(32.))
+                        // MiniMax's dense page list: all fifteen pages fit a 720 px window.
+                        .h(px(30.))
                         .px(px(10.))
                         .flex()
                         .flex_none()
