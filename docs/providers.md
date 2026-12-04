@@ -103,10 +103,35 @@ stdin as a curl config so the key is never on a command line. Errors are redacte
 | Anthropic | `GET https://api.anthropic.com/v1/models?limit=100` with `x-api-key` and `anthropic-version: 2023-06-01` |
 | OpenRouter | `GET /api/v1/key` (key check; `/models` is public) → `GET /api/v1/models` |
 
+### Model lists
+
+Opening a provider in Settings › Providers fetches its whole model list (once; *Refresh list*
+fetches again, and adding a key fetches right away). Nothing is added to or invented in the list.
+
+| Provider | Request (`provider_test::list_models`) | Category from |
+| --- | --- | --- |
+| OpenRouter | `GET /api/v1/models` (public; the key goes along when set) | `architecture.input_modalities` / `output_modalities` (or the older `architecture.modality` string `text+image->text`), `supported_parameters` containing `reasoning` |
+| Anthropic | `GET /v1/models?limit=1000`, then `&after_id=<last_id>` while `has_more` (up to 20 pages), `x-api-key` + `anthropic-version` | names (the API gives `id`, `display_name`, `created_at` only) |
+| OpenAI, Prime Inference | `GET {base}/models`, Bearer | names (`id`, `owned_by` only); metadata is used if a server sends any |
+| SubQ | `GET /v1/models` (public) | names; Snap is filed under Other (it is the Decisions API, not Chat Completions) |
+| Custom endpoint | `GET {base}/models`, Bearer when a key is set | metadata if the server sends it (`type`, `capabilities`, modalities), else names |
+
+Categories: LLM / chat, Reasoning, Vision, Code, Embedding, Image generation, Audio and speech,
+Video, Moderation, Other. A group header says whether its categories came from the API or were
+guessed from model names. Chat-capable categories (chat, reasoning, vision, code) start switched
+on and the rest off; a switch the user flips is stored in providers.json as
+`providers.<id>.toggles` (only departures from the default). Switched-off models leave the
+default-model list and the composer's model menu (Prime Agent still knows them; the app just does
+not offer them). The fetched list is kept per provider in
+`%LOCALAPPDATA%\Prime Agent Desktop\models\<provider>.json` and dropped from view when the
+key is removed only if a new fetch replaces it. Parsing is unit-tested against fixtures in each
+provider's response shape (`tests/fixtures/models/`).
+
 ### Model choice
 
 - The composer's model menu is Prime Agent's own ACP `model` option: every model of every
-  provider it has a key for, grouped by provider, and switching sends
+  provider it has a key for, grouped by provider, minus the ones switched off in Settings (the
+  current one always shows), and switching sends
   `session/set_config_option` for that session only.
 - Settings › Providers › *Default model* stores `{provider, model}`; when a **new** session's
   `session/new` answer offers that pair, the app switches the session to it (resumed sessions keep
