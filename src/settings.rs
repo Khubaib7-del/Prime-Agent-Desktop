@@ -33,7 +33,7 @@ use crate::{
     brands, clock, crash,
     model_catalog::{self, Catalog, Category, Model, Source},
     motion,
-    prefs::ThemeChoice,
+    prefs::{Accent, ThemeChoice},
     provider_test::{self, Outcome},
     providers::{
         self, CUSTOM, DefaultModel, KeyState, PROVIDERS, ProviderSpec, ProvidersFile, SUBQ, Sync, TestStyle,
@@ -54,6 +54,8 @@ pub enum SettingsEvent {
     Close,
     /// Appearance: the theme the user picked.
     Theme(ThemeChoice),
+    /// Appearance: the accent colour the user picked.
+    Accent(Accent),
 }
 
 impl EventEmitter<SettingsEvent> for SettingsView {}
@@ -252,6 +254,7 @@ pub struct SettingsView {
     focus: FocusHandle,
     palette: Palette,
     theme: ThemeChoice,
+    accent: Accent,
     page: Page,
     /// The provider whose page is open (Providers).
     selected: Option<&'static str>,
@@ -285,6 +288,7 @@ impl SettingsView {
     pub fn new(
         palette: Palette,
         theme: ThemeChoice,
+        accent: Accent,
         page: Page,
         provider: Option<&'static str>,
         window: &mut Window,
@@ -339,6 +343,7 @@ impl SettingsView {
             focus,
             palette,
             theme,
+            accent,
             page,
             selected: None,
             store: secret::store(),
@@ -380,6 +385,11 @@ impl SettingsView {
 
     pub fn set_theme_choice(&mut self, theme: ThemeChoice, cx: &mut Context<Self>) {
         self.theme = theme;
+        cx.notify();
+    }
+
+    pub fn set_accent(&mut self, accent: Accent, cx: &mut Context<Self>) {
+        self.accent = accent;
         cx.notify();
     }
 
@@ -1020,12 +1030,163 @@ impl SettingsView {
             }))
     }
 
+    /// A theme Oxyn offers that Prime does not draw yet (`oxyn_core::kit::themefid::swatches`):
+    /// its mini window from Oxyn's colours, dimmed, not selectable.
+    fn swatch_tile(&self, swatch: &oxyn_core::kit::themefid::ThemeSwatch) -> Div {
+        let p = self.palette;
+        let hex = |h: &str| gpui::rgb(u32::from_str_radix(h, 16).unwrap_or(0));
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(8.))
+            .opacity(0.55)
+            .child(
+                div()
+                    .w(px(104.))
+                    .h(px(66.))
+                    .rounded(px(10.))
+                    .border_2()
+                    .border_color(p.border)
+                    .overflow_hidden()
+                    .flex()
+                    .bg(hex(swatch.side))
+                    .child(div().w(px(20.)).h_full().p(px(4.)).flex().flex_col().gap(px(3.)).children(
+                        (0..3).map(|_| div().h(px(4.)).w_full().rounded(px(2.)).bg(hex(swatch.line))),
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .h_full()
+                            .bg(hex(swatch.pane))
+                            .p(px(6.))
+                            .flex()
+                            .flex_col()
+                            .justify_end()
+                            .child(div().h(px(10.)).w_full().rounded(px(4.)).bg(hex(swatch.block))),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(text::SMALL))
+                    .text_color(p.muted)
+                    .child(swatch.label)
+                    .child(div().text_size(px(10.5)).text_color(p.subtle).child("Soon")),
+            )
+    }
+
     fn appearance_page(&self, cx: &Context<Self>) -> Div {
         let p = self.palette;
+        let soon = || badge(p, "Coming soon").into_any_element();
+        // Theme grid: Prime's own light, dark and system, then the rest of Oxyn's grid.
+        let prime_keys = ["system", "light", "dark"];
         let tiles = div()
             .flex()
+            .flex_wrap()
             .gap(px(14.))
-            .children(ThemeChoice::ALL.iter().map(|&choice| self.theme_tile(choice, cx)));
+            .children(ThemeChoice::ALL.iter().map(|&choice| self.theme_tile(choice, cx)))
+            .children(
+                oxyn_core::kit::themefid::swatches()
+                    .iter()
+                    .filter(|swatch| !prime_keys.contains(&swatch.key))
+                    .map(|swatch| self.swatch_tile(swatch))
+                    .collect::<Vec<_>>(),
+            );
+        // Accent: Prime's monochrome, then Oxyn's hues. Wired: the send button, primary buttons
+        // and the approval card's main answer take it at once.
+        let accents = div().flex().items_center().gap(px(8.)).children(Accent::ALL.iter().map(|&accent| {
+            let selected = self.accent == accent;
+            let fill = match accent.hex() {
+                Some(hex) => gpui::rgb(hex).into(),
+                None => self.palette.fg,
+            };
+            div()
+                .id(ElementId::Name(format!("accent-{}", accent.key()).into()))
+                .size(px(26.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .border_2()
+                .border_color(if selected { p.fg } else { gpui::transparent_black() })
+                .cursor_pointer()
+                .child(div().size(px(18.)).rounded_full().bg(fill))
+                .tooltip({
+                    let label = accent.label();
+                    move |_, cx| cx.new(|_| AccentTip { palette: p, label }).into()
+                })
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.accent = accent;
+                    cx.emit(SettingsEvent::Accent(accent));
+                    cx.notify();
+                }))
+        }));
+        // Density: Oxyn's Compact / Cozy / Roomy. Not wired: the app's rows are fixed sizes and
+        // Oxyn's tokens carry no density scale (docs/oxyn-feedback.md).
+        let densities = div()
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .p(px(2.))
+            .rounded(px(8.))
+            .bg(p.strip)
+            .opacity(0.55)
+            .children(oxyn_core::kit::themefid::densities().into_iter().map(|density| {
+                div()
+                    .h(px(24.))
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(6.))
+                    .text_size(px(text::SMALL))
+                    .text_color(p.muted)
+                    .when(density.key == "compact", |d| d.bg(p.card).text_color(p.fg))
+                    .child(density.label)
+            }));
+        // Backgrounds: Oxyn's picker list. Only the plain default exists today.
+        let backgrounds = div().flex().flex_wrap().gap(px(10.)).children(oxyn_core::kit::themefid::backdrops().into_iter().map(|backdrop| {
+            let current = backdrop.key == "default";
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(6.))
+                .when(!current, |d| d.opacity(0.55))
+                .child(
+                    div()
+                        .w(px(72.))
+                        .h(px(46.))
+                        .rounded(px(8.))
+                        .border_2()
+                        .border_color(if current { p.fg } else { p.border })
+                        .bg(p.surface)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(!current, |d| d.child(icon("image", 16., p.subtle))),
+                )
+                .child(
+                    div()
+                        .text_size(px(text::FOOTNOTE))
+                        .text_color(if current { p.fg } else { p.subtle })
+                        .child(if current { backdrop.label.to_owned() } else { format!("{} · Soon", backdrop.label) }),
+                )
+        }));
+        // Display comfort: Oxyn's switches. Reduce motion is real (it follows Windows' "Show
+        // animations" setting); the rest are not built yet.
+        let reduced = motion::reduced();
+        let mut comfort = card(p);
+        for (i, (key, label, what)) in oxyn_core::kit::themefid::comfort_opts().into_iter().enumerate() {
+            let control = if key == "motion" {
+                value_text(p, if reduced { "On · follows Windows" } else { "Off · follows Windows" }).into_any_element()
+            } else {
+                soon()
+            };
+            comfort = comfort.child(setting_row(p, i == 0, label, what.to_owned(), control));
+        }
         div()
             .flex()
             .flex_col()
@@ -1037,12 +1198,10 @@ impl SettingsView {
                         .px(px(16.))
                         .py(px(14.))
                         .flex()
-                        .items_center()
-                        .gap(px(16.))
+                        .flex_col()
+                        .gap(px(12.))
                         .child(
                             div()
-                                .flex_1()
-                                .min_w_0()
                                 .flex()
                                 .flex_col()
                                 .gap(px(3.))
@@ -1051,20 +1210,28 @@ impl SettingsView {
                                     div()
                                         .text_size(px(text::SMALL))
                                         .text_color(p.subtle)
-                                        .child("System follows Windows' app mode and changes with it. Ctrl+Shift+L switches light and dark."),
+                                        .child("System follows Windows' app mode and changes with it. Ctrl+Shift+L switches light and dark. The dimmed themes are Oxyn's and come later."),
                                 ),
                         )
                         .child(tiles),
                 ),
             )
-            .child(self.section("Look"))
+            .child(self.section("Accent and density"))
             .child(
                 card(p)
-                    .child(setting_row(p, true, "Theme palette", "Colour schemes beyond Prime's monochrome light and dark.".into(), badge(p, "Coming soon").into_any_element()))
-                    .child(setting_row(p, false, "Wallpaper", "An image behind the conversation.".into(), badge(p, "Coming soon").into_any_element()))
-                    .child(setting_row(p, false, "UI font", "The app uses Windows' UI font.".into(), badge(p, "Coming soon").into_any_element()))
-                    .child(setting_row(p, false, "Code font", format!("Code and diffs use {MONO}."), badge(p, "Coming soon").into_any_element()))
-                    .child(setting_row(p, false, "Conversation width", "How wide the conversation column runs.".into(), badge(p, "Coming soon").into_any_element())),
+                    .child(setting_row(p, true, "Accent", "The send button, primary buttons and the main answer on approval cards.".into(), accents.into_any_element()))
+                    .child(setting_row(p, false, "Density", "Row spacing. The app's rows have fixed sizes today.".into(), div().flex().items_center().gap(px(8.)).child(densities).child(soon()).into_any_element())),
+            )
+            .child(self.section("Background"))
+            .child(card(p).child(div().px(px(16.)).py(px(14.)).child(backgrounds)))
+            .child(self.section("Display comfort"))
+            .child(comfort)
+            .child(self.section("Type"))
+            .child(
+                card(p)
+                    .child(setting_row(p, true, "UI font", "The app uses Windows' UI font.".into(), soon()))
+                    .child(setting_row(p, false, "Code font", format!("Code and diffs use {MONO}."), soon()))
+                    .child(setting_row(p, false, "Conversation width", "How wide the conversation column runs.".into(), soon())),
             )
     }
 
@@ -1221,6 +1388,28 @@ fn badge(p: Palette, label: &'static str) -> Div {
         .text_size(px(text::FOOTNOTE))
         .text_color(p.muted)
         .child(label)
+}
+
+/// The accent swatch's tooltip (no shadow, like every popover here).
+struct AccentTip {
+    palette: Palette,
+    label: &'static str,
+}
+
+impl gpui::Render for AccentTip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette;
+        div()
+            .px(px(8.))
+            .py(px(4.))
+            .rounded(px(6.))
+            .bg(p.card)
+            .border_1()
+            .border_color(p.border)
+            .text_size(px(text::FOOTNOTE))
+            .text_color(p.fg)
+            .child(self.label)
+    }
 }
 
 fn value_text(p: Palette, value: &'static str) -> Div {
