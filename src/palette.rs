@@ -22,6 +22,7 @@ pub enum Run {
     ToggleSidebar,
     TogglePane,
     ShowReview,
+    ShowFiles,
     ShowSubagents,
     RevealFolder,
     ToggleTheme,
@@ -40,6 +41,7 @@ impl Run {
             Run::ToggleSidebar => "sidebar".into(),
             Run::TogglePane => "pane".into(),
             Run::ShowReview => "review".into(),
+            Run::ShowFiles => "files".into(),
             Run::ShowSubagents => "subagents".into(),
             Run::RevealFolder => "reveal".into(),
             Run::ToggleTheme => "theme".into(),
@@ -58,6 +60,7 @@ impl Run {
             "sidebar" => Run::ToggleSidebar,
             "pane" => Run::TogglePane,
             "review" => Run::ShowReview,
+            "files" => Run::ShowFiles,
             "subagents" => Run::ShowSubagents,
             "reveal" => Run::RevealFolder,
             "theme" => Run::ToggleTheme,
@@ -144,7 +147,12 @@ impl CommandPalette {
                 "View",
             )
             .shortcut("Ctrl+Alt+B"),
-            command(Run::ShowReview, "Review changes", "git-compare", "View").keywords(&["diff", "git"]),
+            command(Run::ShowReview, "Review changes", "git-compare", "View")
+                .shortcut("Ctrl+Shift+G")
+                .keywords(&["diff", "git"]),
+            command(Run::ShowFiles, "Browse files", "files", "View")
+                .shortcut("Ctrl+P")
+                .keywords(&["tree", "explorer", "open"]),
             command(Run::ShowSubagents, "Show subagents", "network", "View"),
             command(Run::RevealFolder, "Show folder in Explorer", "folder-open", "View").keywords(&["reveal", "finder"]),
             command(

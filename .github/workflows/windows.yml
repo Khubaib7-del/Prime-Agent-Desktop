@@ -36,6 +36,15 @@ jobs:
       - name: Screenshot (Settings > Providers)
         run: pwsh -File scripts/ci-screenshot.ps1 -Open settings:providers -Out screenshot-providers.png
         shell: pwsh
+      - name: Screenshot (right pane, Review tab)
+        run: pwsh -File scripts/ci-screenshot.ps1 -Open pane:review -Out screenshot-pane-review.png
+        shell: pwsh
+      - name: Screenshot (right pane, + menu open)
+        run: pwsh -File scripts/ci-screenshot.ps1 -Open pane:review+menu -Out screenshot-pane-menu.png
+        shell: pwsh
+      - name: Screenshot (right pane, Files tab, wide)
+        run: pwsh -File scripts/ci-screenshot.ps1 -Open pane:files+wide -Out screenshot-pane-files-wide.png
+        shell: pwsh
       - name: Upload screenshot
         if: always()
         uses: actions/upload-artifact@v4

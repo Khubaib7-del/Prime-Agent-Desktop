@@ -16,19 +16,17 @@ use gpui::{
     AnyElement, AnyView, App, Bounds, ClickEvent, Context, Div, ElementId, Entity, ExternalPaths,
     FocusHandle, Focusable, FollowMode, FontWeight, HighlightStyle, IntoElement, ListAlignment,
     ListState, PathPromptOptions, Pixels, Render, ScrollHandle, SharedString, Stateful, StyledText,
-    WeakEntity, Window, anchored, canvas, deferred, div, list, prelude::*, px,
+    UniformListScrollHandle, WeakEntity, Window, anchored, canvas, deferred, div, list, prelude::*, px,
+    uniform_list,
 };
 use oxyn_core::{
     AgentState, ClockMs,
     composer::parts::{Trigger, active_token},
-    primitives::{
-        command::PaletteKey,
-        layout::{Tab, Tabs},
-    },
+    primitives::command::PaletteKey,
     run::{AgentNode, CancelledBy, RunGraph, Target, ToolCall, ToolCallState, ToolErrorKind, ToolKind, TreeVariant},
     text::{Shimmer, ShimmerVariant, TimerView},
 };
-use oxyn_gpui::{ImeEvent, ImeInput, ShimmerText, SubagentTreeEl, TabsEl, TimerText, ToolCallRowEl};
+use oxyn_gpui::{ImeEvent, ImeInput, ShimmerText, SubagentTreeEl, TimerText, ToolCallRowEl};
 
 use crate::{
     agent::{Agent, Event, Permission},
@@ -42,6 +40,7 @@ use crate::{
     mention::{self, Mention},
     motion::{self, Reveal},
     palette::{self, CommandPalette},
+    pane_tabs::{self, PaneTabs, Pins, TabKind},
     providers,
     secret,
     session::History,
@@ -59,6 +58,8 @@ gpui::actions!(
         AttachFiles,
         ToggleSidebar,
         ToggleRightPane,
+        ShowFiles,
+        ShowReview,
         StopRun,
         ToggleTheme,
         OpenPalette,
@@ -73,7 +74,12 @@ gpui::actions!(
 const PANE_OPEN: Duration = Duration::from_millis(320);
 const PANE_CLOSE: Duration = Duration::from_millis(240);
 const SIDEBAR_WIDTH: f32 = 260.;
-const RIGHT_WIDTH: f32 = 380.;
+const RIGHT_WIDTH: f32 = pane_tabs::NORMAL_WIDTH;
+/// The right pane's top strip under the window's caption buttons, and its tab row.
+const PANE_CAPTION_H: f32 = caption::BUTTON_H;
+const PANE_TABS_H: f32 = 40.;
+/// Rows the Files tab lists (the index holds up to `mention::MAX_ENTRIES`).
+const FILE_ROW_H: f32 = 28.;
 const COLUMN: f32 = 768.;
 /// Popover row height (palette, `@`, model and `+` menus): MiniMax's compact 32 px.
 const ROW_H: f32 = 32.;
@@ -102,15 +108,41 @@ const PLACEHOLDER_NEW: &str = "Ask Prime Agent to work on this folder";
 const PLACEHOLDER_FOLLOW: &str = "Press ↑ to recall previous messages";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum RightTab {
-    Review,
-    Subagents,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum Menu {
     Model,
     Plus,
+    /// The right pane's `+` (open a tab, pin "Commonly used" ones).
+    Tabs,
+}
+
+/// A right-pane tab being dragged to a new place in the strip.
+#[derive(Clone)]
+struct TabDrag {
+    from: usize,
+    kind: TabKind,
+    palette: Palette,
+}
+
+impl Render for TabDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette;
+        div()
+            .h(px(28.))
+            .px(px(10.))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .rounded(px(8.))
+            .bg(p.raised)
+            .border_1()
+            .border_color(p.border)
+            .shadow_md()
+            .opacity(0.92)
+            .text_size(px(text::UI))
+            .text_color(p.fg)
+            .child(icon(self.kind.icon(), 14., p.fg))
+            .child(self.kind.label())
+    }
 }
 
 pub struct Shell {
@@ -119,12 +151,19 @@ pub struct Shell {
     palette: Palette,
     sidebar: Pane,
     details: Pane,
-    right_tab: RightTab,
+    /// Whether the pane width last laid out was the wide one (a change animates).
+    details_wide: bool,
+    /// The `+` menu's "Commonly used" kinds (app-wide) and whether the menu is editing them.
+    pins: Pins,
+    pins_editing: bool,
+    files_scroll: UniformListScrollHandle,
     draft: Entity<PromptInput>,
     sessions: Vec<Session>,
     active: usize,
     picker_open: bool,
     menu: Option<Menu>,
+    /// When a press outside last closed the right pane's `+` menu.
+    menu_closed_at: Option<Instant>,
     change_request: u64,
     changes: Option<Result<Arc<Changes>, String>>,
     selected_change: Option<usize>,
@@ -274,12 +313,16 @@ impl Shell {
             palette,
             sidebar: Pane::new(SIDEBAR_WIDTH, true),
             details: Pane::new(RIGHT_WIDTH, false),
-            right_tab: RightTab::Review,
+            details_wide: false,
+            pins: Pins::load(),
+            pins_editing: false,
+            files_scroll: UniformListScrollHandle::new(),
             draft,
             sessions: history.into_iter().map(Session::new).collect(),
             active,
             picker_open: false,
             menu: None,
+            menu_closed_at: None,
             change_request: 0,
             changes: None,
             selected_change: None,
@@ -313,6 +356,24 @@ impl Shell {
         shell
     }
 
+    /// `PRIME_DESKTOP_OPEN=pane:<tab>[+wide][+menu]` opens the right pane on `<tab>`
+    /// (`review`, `files`, `subagents`), wide and / or with its `+` menu open.
+    fn open_on_start_pane(&mut self, spec: &str, cx: &mut Context<Self>) {
+        let mut parts = spec.split('+');
+        let kind = parts.next().and_then(TabKind::from_value).unwrap_or(TabKind::Review);
+        let flags: Vec<&str> = parts.collect();
+        self.update_pane(cx, |pane| {
+            pane.open(kind);
+            pane.shown = true;
+            pane.wide = flags.contains(&"wide");
+            true
+        });
+        if flags.contains(&"menu") {
+            self.menu = Some(Menu::Tabs);
+        }
+        cx.notify();
+    }
+
     /// `PRIME_DESKTOP_OPEN=palette` opens the command palette at launch, and
     /// `PRIME_DESKTOP_OPEN=mention[:query]` types `@query` into the composer so the `@` popover
     /// opens over the launch folder. CI uses these for its screenshots.
@@ -323,6 +384,8 @@ impl Shell {
                 shell.open_palette(window, cx);
             } else if open.starts_with("settings") {
                 shell.open_settings(window, cx);
+            } else if let Some(spec) = open.strip_prefix("pane") {
+                shell.open_on_start_pane(spec.trim_start_matches(':'), cx);
             } else if let Some(query) = open.strip_prefix("mention") {
                 let text = format!("@{}", query.trim_start_matches(':'));
                 shell.draft.update(cx, |input, cx| input.insert(&text, window, cx));
@@ -459,14 +522,8 @@ impl Shell {
         session.conversation.apply(event);
         if was_busy && !session.conversation.busy {
             session.permissions.clear();
-            if session.history.resume.is_some() {
-                self.storage_error = session
-                    .history
-                    .save(&session.conversation.turns)
-                    .err()
-                    .map(|error| format!("History · {error}"));
-            }
-            if index == self.active && self.details.open && self.right_tab == RightTab::Review {
+            self.save_session(index);
+            if index == self.active && self.visible_tab() == Some(TabKind::Review) {
                 self.refresh_changes(cx);
             }
         }
@@ -503,7 +560,8 @@ impl Shell {
         if self.session().conversation.turns.is_empty() {
             self.connect(index, cx);
         }
-        self.refresh_changes(cx);
+        // The pane follows the session: its tabs, open or closed, normal or wide.
+        self.sync_pane(true, cx);
         cx.notify();
     }
 
@@ -821,7 +879,7 @@ impl Shell {
         self.changes = None;
         self.selected_change = None;
         self.patch = None;
-        if !self.details.open || self.right_tab != RightTab::Review {
+        if self.visible_tab() != Some(TabKind::Review) {
             return;
         }
         let request = self.change_request;
@@ -869,10 +927,102 @@ impl Shell {
     }
 
     fn toggle_details(&mut self, cx: &mut Context<Self>) {
-        self.details.toggle(std::time::Instant::now());
-        if self.details.open {
-            self.refresh_changes(cx);
+        self.update_pane(cx, |pane| {
+            pane.shown = !pane.shown;
+            true
+        });
+    }
+
+    // ── right pane tabs ──
+
+    /// The tab the pane is showing, while it is open.
+    fn visible_tab(&self) -> Option<TabKind> {
+        let pane = &self.session().history.pane;
+        (self.details.open && pane.shown).then_some(pane.active).flatten()
+    }
+
+    /// Changes the active session's pane state; `change` says whether anything changed. The
+    /// pane slides to match, the newly shown tab loads, and the session file is rewritten.
+    fn update_pane(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut PaneTabs) -> bool) {
+        let before = self.visible_tab();
+        if change(&mut self.sessions[self.active].history.pane) {
+            self.save_session(self.active);
         }
+        self.sync_pane(false, cx);
+        if self.visible_tab() != before {
+            self.load_tab(cx);
+        }
+        cx.notify();
+    }
+
+    /// Slides the pane open or closed to match the active session; `load` reloads its tab.
+    fn sync_pane(&mut self, load: bool, cx: &mut Context<Self>) {
+        let shown = self.session().history.pane.shown;
+        if self.details.open != shown {
+            self.details.toggle(Instant::now());
+        }
+        if load {
+            self.load_tab(cx);
+        }
+    }
+
+    /// Reads what the shown tab displays: the git changes, or the folder's file index.
+    fn load_tab(&mut self, cx: &mut Context<Self>) {
+        match self.visible_tab() {
+            Some(TabKind::Review) => self.refresh_changes(cx),
+            Some(TabKind::Files) => {
+                let root = self.session().history.workspace.clone();
+                self.mention_index(&root, cx);
+            }
+            _ => {}
+        }
+    }
+
+    fn open_tab(&mut self, kind: TabKind, cx: &mut Context<Self>) {
+        self.update_pane(cx, |pane| pane.open(kind));
+    }
+
+    /// Writes a session that has been stored before (a new session is first written when its
+    /// first turn ends).
+    fn save_session(&mut self, index: usize) {
+        let session = &self.sessions[index];
+        if session.history.resume.is_some() {
+            self.storage_error = session
+                .history
+                .save(&session.conversation.turns)
+                .err()
+                .map(|error| format!("History · {error}"));
+        }
+    }
+
+    fn toggle_pin(&mut self, kind: TabKind, cx: &mut Context<Self>) {
+        self.pins.toggle(kind);
+        if let Err(error) = self.pins.save() {
+            self.storage_error = Some(format!("Pane · {error}"));
+        }
+        cx.notify();
+    }
+
+    /// Mentions a file or folder from the Files tab in the composer, at the caret.
+    fn mention_from_files(&mut self, entry: mention::Entry, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session().conversation.busy {
+            return;
+        }
+        let mention = Mention::new(&root, &entry);
+        let token = mention.token();
+        let session = &mut self.sessions[self.active];
+        if !session.mentions.contains(&mention) {
+            session.mentions.push(mention);
+        }
+        let chips = session.mentions.iter().map(Mention::token).collect();
+        self.draft.update(cx, |input, cx| {
+            let caret = input.caret();
+            let spaced = caret > 0 && !input.text()[..caret].ends_with(char::is_whitespace);
+            input.set_chips(chips, cx);
+            input.insert(&format!("{}{token} ", if spaced { " " } else { "" }), window, cx);
+        });
+        let handle = self.draft.read(cx).focus_handle().clone();
+        window.focus(&handle, cx);
         cx.notify();
     }
 
@@ -1055,14 +1205,9 @@ impl Shell {
                 cx.notify();
             }
             palette::Run::TogglePane => self.toggle_details(cx),
-            palette::Run::ShowReview | palette::Run::ShowSubagents => {
-                self.right_tab = if run == palette::Run::ShowReview { RightTab::Review } else { RightTab::Subagents };
-                if self.details.open {
-                    self.refresh_changes(cx);
-                } else {
-                    self.toggle_details(cx);
-                }
-            }
+            palette::Run::ShowReview => self.open_tab(TabKind::Review, cx),
+            palette::Run::ShowFiles => self.open_tab(TabKind::Files, cx),
+            palette::Run::ShowSubagents => self.open_tab(TabKind::Subagents, cx),
             palette::Run::RevealFolder => {
                 let folder = self.session().history.workspace.clone();
                 cx.reveal_path(&folder);
@@ -1281,6 +1426,7 @@ impl Shell {
                 let _ = shell.update(cx, |shell, cx| {
                     shell.indexes.insert(root, IndexState::Ready(index, Instant::now()));
                     shell.refresh_mentions(cx);
+                    cx.notify();
                 });
             })
             .detach();
@@ -1817,17 +1963,17 @@ impl Shell {
                     cx.reveal_path(&folder);
                 }),
             ))
-            .child(
-                icon_button(
+            // While the pane is open its own tab row carries the toggle.
+            .when(!self.details.open, |bar| {
+                bar.child(icon_button(
                     "right-pane",
                     p,
                     "panel-right",
-                    if self.details.open { "Hide panel" } else { "Show panel" },
+                    "Show panel",
                     Some("Ctrl+Alt+B"),
                     cx.listener(|shell, _, _, cx| shell.toggle_details(cx)),
-                )
-                .when(self.details.open, |button| button.bg(p.hover)),
-            )
+                ))
+            })
     }
 
     fn composer(&self, window: &Window, cx: &Context<Self>) -> Div {
@@ -2032,12 +2178,12 @@ impl Shell {
                     .child(send),
             );
 
-        if let Some(menu) = menu_open
+        if let Some(menu) = menu_open.filter(|menu| *menu != Menu::Tabs)
             && let Some(bounds) = self.composer_bounds.get()
         {
             let (body, want) = match menu {
                 Menu::Model => (self.model_menu(cx), self.model_menu_height()),
-                Menu::Plus => (self.plus_menu(cx), MENU_PAD + ROW_H),
+                Menu::Plus | Menu::Tabs => (self.plus_menu(cx), MENU_PAD + ROW_H),
             };
             // Above the composer when it fits, else below it, else capped and scrolling on the
             // roomier side: the menu never covers the composer (src/glass.rs).
@@ -2048,8 +2194,8 @@ impl Shell {
             let (x, anchor) = match (menu, room.above) {
                 (Menu::Model, true) => (bounds.right(), gpui::Anchor::BottomRight),
                 (Menu::Model, false) => (bounds.right(), gpui::Anchor::TopRight),
-                (Menu::Plus, true) => (bounds.left(), gpui::Anchor::BottomLeft),
-                (Menu::Plus, false) => (bounds.left(), gpui::Anchor::TopLeft),
+                (_, true) => (bounds.left(), gpui::Anchor::BottomLeft),
+                (_, false) => (bounds.left(), gpui::Anchor::TopLeft),
             };
             composer = composer.child(
                 deferred(
@@ -2701,81 +2847,475 @@ impl Shell {
             )
     }
 
-    fn right_pane(&self, cx: &Context<Self>) -> Div {
+    fn right_pane(&self, window: &Window, cx: &Context<Self>) -> Div {
         let p = self.palette;
-        let session = self.session();
-        let running = session.conversation.subagents.iter().filter(|s| s.running()).count();
-        let mut review = Tab::new("review", "Review");
-        review.icon = Some("diff".into());
-        let mut subagents = Tab::new("subagents", "Subagents");
-        if !session.conversation.subagents.is_empty() {
-            subagents = subagents.count(session.conversation.subagents.len() as u32);
-        }
-        subagents.busy = running > 0;
-        let tabs = Tabs::new(
-            vec![review, subagents],
-            Some(match self.right_tab {
-                RightTab::Review => "review",
-                RightTab::Subagents => "subagents",
-            }),
-        );
-        let body = match self.right_tab {
-            RightTab::Review => self.review(cx).into_any_element(),
-            RightTab::Subagents => self.subagents_view().into_any_element(),
+        let pane = &self.session().history.pane;
+        let body = match pane.active {
+            Some(TabKind::Review) => self.review_tab(cx).into_any_element(),
+            Some(TabKind::Files) => self.files_view(cx),
+            Some(TabKind::Subagents) => self.subagents_view(),
+            // Coming-soon kinds never open (`PaneTabs::open` refuses them).
+            Some(_) => div().into_any_element(),
+            None => pane_note(p, "add-circle", "No tabs open. Open one with +.").into_any_element(),
         };
+        let custom = caption::custom();
         div()
             .size_full()
             .flex()
             .flex_col()
             .bg(p.window)
+            // Windows: the caption buttons sit in this strip, above the tab row, so the tabs
+            // never run under them; its empty space moves the window like the top bar.
+            .when(custom, |pane| {
+                pane.child(
+                    div()
+                        .h(px(PANE_CAPTION_H))
+                        .flex_none()
+                        .w_full()
+                        .window_control_area(gpui::WindowControlArea::Drag),
+                )
+            })
+            .child(self.tab_row(if custom { PANE_TABS_H } else { 48. }, window, cx))
+            .child(div().flex_1().min_h_0().child(body))
+    }
+
+    /// Tabs (icon + label, closable, drag to reorder), `+`, then expand and the pane toggle at
+    /// the right, MiniMax's order.
+    fn tab_row(&self, height: f32, window: &Window, cx: &Context<Self>) -> Div {
+        let p = self.palette;
+        let session = self.session();
+        let pane = &session.history.pane;
+        let running = session.conversation.subagents.iter().filter(|s| s.running()).count();
+        let roster = session.conversation.subagents.len();
+        let tabs = pane.tabs.iter().copied().enumerate().map(|(index, kind)| {
+            let selected = pane.active == Some(kind);
+            let fg = if selected { p.fg } else { p.muted };
+            let group: SharedString = format!("pane-tab-{index}").into();
+            div()
+                .id(("pane-tab", index))
+                .group(group.clone())
+                .flex_none()
+                .h(px(28.))
+                .pl(px(10.))
+                .pr(px(4.))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .rounded(px(8.))
+                .text_size(px(text::UI))
+                .text_color(fg)
+                .when(selected, |tab| tab.bg(p.raised))
+                .when(!selected, |tab| tab.hover(|tab| tab.bg(p.hover).text_color(p.fg)))
+                .cursor_pointer()
+                .child(icon(kind.icon(), 14., fg))
+                .child(div().whitespace_nowrap().child(kind.label()))
+                .when(kind == TabKind::Subagents && roster > 0, |tab| {
+                    tab.child(
+                        div()
+                            .px(px(5.))
+                            .rounded_full()
+                            .bg(p.hover)
+                            .text_size(px(11.))
+                            .text_color(p.muted)
+                            .child(roster.to_string()),
+                    )
+                })
+                .when(kind == TabKind::Subagents && running > 0, |tab| {
+                    tab.child(div().size(px(6.)).rounded_full().bg(p.add))
+                })
+                .child(
+                    div()
+                        .id(("pane-tab-close", index))
+                        .size(px(18.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(5.))
+                        .when(!selected, |x| x.opacity(0.).group_hover(group, |x| x.opacity(1.)))
+                        .hover(|x| x.bg(p.hover))
+                        .child(icon("x", 12., p.subtle))
+                        .tooltip(tooltip(p, "Close tab", None))
+                        .on_click(cx.listener(move |shell, _: &ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            shell.update_pane(cx, |pane| pane.close(index));
+                        })),
+                )
+                .on_click(cx.listener(move |shell, _: &ClickEvent, _, cx| {
+                    shell.update_pane(cx, |pane| pane.select(index));
+                }))
+                .on_mouse_down(
+                    gpui::MouseButton::Middle,
+                    cx.listener(move |shell, _, _, cx| shell.update_pane(cx, |pane| pane.close(index))),
+                )
+                .on_drag(
+                    TabDrag {
+                        from: index,
+                        kind,
+                        palette: p,
+                    },
+                    |drag: &TabDrag, _, _, cx| cx.new(|_| drag.clone()),
+                )
+                .drag_over::<TabDrag>(move |style, _, _, _| style.bg(p.hover))
+                .on_drop(cx.listener(move |shell, drag: &TabDrag, _, cx| {
+                    let from = drag.from;
+                    shell.update_pane(cx, |pane| pane.reorder(from, index));
+                }))
+        });
+        let menu_open = self.menu == Some(Menu::Tabs);
+        let add = div()
+            .relative()
+            .flex_none()
+            .child(
+                icon_button(
+                    "pane-add",
+                    p,
+                    "plus",
+                    "Open a tab",
+                    None,
+                    cx.listener(|shell, _, _, cx| {
+                        if shell.menu == Some(Menu::Tabs) {
+                            shell.menu = None;
+                        } else if shell.menu_closed_at.is_none_or(|at| at.elapsed() > Duration::from_millis(250)) {
+                            // (A press on `+` while the menu is open first closes it as a press
+                            // outside; the click that follows must not reopen it.)
+                            shell.menu = Some(Menu::Tabs);
+                            shell.pins_editing = false;
+                        }
+                        cx.notify();
+                    }),
+                )
+                .when(menu_open, |b| b.bg(p.hover)),
+            )
+            .when(menu_open, |add| {
+                let want = self.tabs_menu_height();
+                let room = (f32::from(window.viewport_size().height) - 80. - glass::MARGIN).max(120.);
+                add.child(
+                    div().absolute().top(px(30. + glass::GAP)).left_0().child(
+                        deferred(
+                            anchored()
+                                .anchor(gpui::Anchor::TopLeft)
+                                .snap_to_window_with_margin(px(glass::MARGIN))
+                                .child(
+                                    glass::surface(p, radius::MENU)
+                                        .id("tabs-menu")
+                                        .occlude()
+                                        .w(px(256.))
+                                        .max_h(px(want.min(room)))
+                                        .overflow_y_scroll()
+                                        .on_mouse_down_out(cx.listener(|shell, _, _, cx| {
+                                            if shell.menu == Some(Menu::Tabs) {
+                                                shell.menu = None;
+                                                shell.menu_closed_at = Some(Instant::now());
+                                                cx.notify();
+                                            }
+                                        }))
+                                        .child(self.tabs_menu(cx)),
+                                ),
+                        )
+                        .with_priority(1),
+                    ),
+                )
+            });
+        div()
+            .h(px(height))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .pl(px(8.))
+            .pr(px(8.))
             .child(
                 div()
-                    .h(px(48.))
+                    .id("pane-tab-strip")
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.))
+                    .overflow_x_scroll()
+                    .children(tabs),
+            )
+            .child(add)
+            .child(div().flex_1().h_full().window_control_area(gpui::WindowControlArea::Drag))
+            .child(
+                icon_button(
+                    "pane-wide",
+                    p,
+                    if pane.wide { "minimize-2" } else { "maximize-2" },
+                    if pane.wide { "Normal width" } else { "Widen panel" },
+                    None,
+                    cx.listener(|shell, _, _, cx| {
+                        shell.update_pane(cx, |pane| {
+                            pane.wide = !pane.wide;
+                            true
+                        })
+                    }),
+                )
+                .when(pane.wide, |b| b.bg(p.hover)),
+            )
+            .child(
+                icon_button(
+                    "close-pane",
+                    p,
+                    "panel-right",
+                    "Hide panel",
+                    Some("Ctrl+Alt+B"),
+                    cx.listener(|shell, _, _, cx| shell.toggle_details(cx)),
+                )
+                .bg(p.hover),
+            )
+    }
+
+    /// The `+` menu's height when nothing caps it: headings, a row per kind, a divider.
+    fn tabs_menu_height(&self) -> f32 {
+        let (pinned, _) = self.pins.groups();
+        let note = if pinned.is_empty() { ROW_H } else { 0. };
+        MENU_PAD + 2. + 2. * MENU_HEADING_H + TabKind::ALL.len() as f32 * ROW_H + note + 9.
+    }
+
+    /// "Commonly used" (the pins, with Edit / Done) and "More" (the rest). A row opens its tab;
+    /// while editing, a row pins or unpins its kind instead. Tabs without content yet say
+    /// "Coming soon" and do nothing.
+    fn tabs_menu(&self, cx: &Context<Self>) -> Div {
+        let p = self.palette;
+        let editing = self.pins_editing;
+        let open = &self.session().history.pane.tabs;
+        let (pinned, rest) = self.pins.groups();
+        let row = |kind: TabKind, is_pinned: bool| {
+            let enabled = editing || kind.available();
+            let trailing: AnyElement = if editing {
+                icon(if is_pinned { "pin-off" } else { "pin" }, 14., p.muted).into_any_element()
+            } else if !kind.available() {
+                div()
+                    .text_size(px(text::FOOTNOTE))
+                    .text_color(p.subtle)
+                    .child("Coming soon")
+                    .into_any_element()
+            } else if let Some(keys) = kind.shortcut() {
+                shortcut(p, keys)
+            } else {
+                div().into_any_element()
+            };
+            div()
+                .id(ElementId::Name(format!("tabs-menu-{}", kind.value()).into()))
+                .h(px(ROW_H))
+                .flex_none()
+                .px(px(8.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .rounded(px(7.))
+                .when(!enabled, |row| row.opacity(0.5))
+                .when(enabled, |row| row.hover(|row| row.bg(p.hover)).cursor_pointer())
+                .child(icon(kind.icon(), 15., p.muted))
+                .child(div().flex_1().min_w_0().truncate().child(kind.label()))
+                .when(!editing && open.contains(&kind), |row| {
+                    row.child(div().size(px(5.)).rounded_full().bg(p.muted))
+                })
+                .child(trailing)
+                .when(enabled, |row| {
+                    row.on_click(cx.listener(move |shell, _, _, cx| {
+                        if shell.pins_editing {
+                            shell.toggle_pin(kind, cx);
+                        } else {
+                            shell.menu = None;
+                            shell.open_tab(kind, cx);
+                        }
+                    }))
+                })
+        };
+        self.menu_shell()
+            .child(
+                div()
+                    .h(px(MENU_HEADING_H))
                     .flex_none()
+                    .px(px(8.))
+                    .pt(px(8.))
+                    .flex()
+                    .items_center()
+                    .text_size(px(text::FOOTNOTE))
+                    .text_color(p.subtle)
+                    .child(div().flex_1().child("Commonly used"))
+                    .child(
+                        div()
+                            .id("tabs-menu-edit")
+                            .px(px(4.))
+                            .rounded(px(4.))
+                            .text_color(if editing { p.fg } else { p.muted })
+                            .font_weight(FontWeight::MEDIUM)
+                            .hover(|b| b.text_color(p.fg))
+                            .cursor_pointer()
+                            .child(if editing { "Done" } else { "Edit" })
+                            .on_click(cx.listener(|shell, _, _, cx| {
+                                shell.pins_editing = !shell.pins_editing;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .when(pinned.is_empty(), |menu| {
+                menu.child(
+                    div()
+                        .h(px(ROW_H))
+                        .px(px(8.))
+                        .flex()
+                        .items_center()
+                        .text_size(px(text::FOOTNOTE))
+                        .text_color(p.subtle)
+                        .child("Edit to pin the tabs you use most."),
+                )
+            })
+            .children(pinned.into_iter().map(|kind| row(kind, true)))
+            .child(div().my(px(4.)).h(px(1.)).bg(p.hairline))
+            .child(menu_heading(p, "More".into()))
+            .children(rest.into_iter().map(|kind| row(kind, false)))
+    }
+
+    /// The workspace's files and folders (the `@` index): a click mentions one in the
+    /// composer.
+    fn files_view(&self, cx: &Context<Self>) -> AnyElement {
+        let p = self.palette;
+        let root = self.session().history.workspace.clone();
+        let index = match self.indexes.get(&root) {
+            Some(IndexState::Ready(index, _)) => Some(index.clone()),
+            Some(IndexState::Loading(previous)) => previous.clone(),
+            None => None,
+        };
+        let Some(index) = index else {
+            return pane_note(p, "loader-circle", "Listing this folder…").into_any_element();
+        };
+        if index.entries.is_empty() {
+            return pane_note(p, "folder", "This folder is empty.").into_any_element();
+        }
+        let count = index.entries.len();
+        let busy = self.session().conversation.busy;
+        let weak = self.weak.clone();
+        let rows = {
+            let index = index.clone();
+            uniform_list("files-list", count, move |range, _, _| {
+                range
+                    .map(|row| {
+                        let entry = index.entries[row].clone();
+                        let glyph = if entry.is_dir { "folder" } else { file_glyph(entry.name()) };
+                        let parent = entry.parent().trim_end_matches('/').to_owned();
+                        let weak = weak.clone();
+                        let root = index.root.clone();
+                        let name = if entry.is_dir { format!("{}/", entry.name()) } else { entry.name().to_owned() };
+                        div()
+                            .id(("file-row", row))
+                            .h(px(FILE_ROW_H))
+                            .mx(px(6.))
+                            .px(px(8.))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .rounded(px(7.))
+                            .text_size(px(text::UI))
+                            .when(!busy, |r| r.hover(|r| r.bg(p.hover)).cursor_pointer())
+                            .child(icon(glyph, 14., p.subtle))
+                            .child(div().flex_none().max_w(px(220.)).truncate().child(name))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(text::FOOTNOTE))
+                                    .text_color(p.subtle)
+                                    .child(parent),
+                            )
+                            .when(!busy, |r| {
+                                r.on_click(move |_, window, cx| {
+                                    let entry = entry.clone();
+                                    let root = root.clone();
+                                    let _ = weak.update(cx, |shell, cx| shell.mention_from_files(entry, root, window, cx));
+                                })
+                            })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .track_scroll(&self.files_scroll)
+            .flex_1()
+            .min_h_0()
+        };
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .h(px(30.))
+                    .flex_none()
+                    .px(px(14.))
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .pl(px(10.))
-                    // Room for the caption buttons over this pane's top-right corner.
-                    .pr(px(10. + if caption::custom() { caption::WIDTH } else { 0. }))
-                    .child(
-                        div().flex_1().child(
-                            TabsEl::new(tabs)
-                                .theme(p.theme)
-                                .on_select({
-                                    let this = cx.entity().downgrade();
-                                    move |index, _, cx| {
-                                        let _ = this.update(cx, |shell, cx| {
-                                            shell.right_tab = if index == 0 { RightTab::Review } else { RightTab::Subagents };
-                                            if shell.right_tab == RightTab::Review {
-                                                shell.refresh_changes(cx);
-                                            }
-                                            cx.notify();
-                                        });
-                                    }
-                                }),
-                        ),
-                    )
-                    .when(self.right_tab == RightTab::Review, |bar| {
-                        bar.child(icon_button(
-                            "refresh",
-                            p,
-                            "refresh-cw",
-                            "Refresh changes",
-                            None,
-                            cx.listener(|shell, _, _, cx| shell.refresh_changes(cx)),
-                        ))
-                    })
+                    .text_size(px(text::FOOTNOTE))
+                    .text_color(p.subtle)
+                    .child(div().flex_1().min_w_0().truncate().child(format!(
+                        "{} · {}{} {}",
+                        folder_name(&index.root),
+                        if index.truncated { "first " } else { "" },
+                        group_thousands(count as u64),
+                        if count == 1 { "entry" } else { "entries" }
+                    )))
+                    .child(if busy { "Mention after this run" } else { "Click to mention" })
                     .child(icon_button(
-                        "close-pane",
+                        "files-refresh",
                         p,
-                        "x",
-                        "Close panel",
-                        Some("Ctrl+Alt+B"),
-                        cx.listener(|shell, _, _, cx| shell.toggle_details(cx)),
+                        "refresh-cw",
+                        "Refresh files",
+                        None,
+                        cx.listener(|shell, _, _, cx| {
+                            // Mark the index stale: it is walked again behind the list shown.
+                            let root = shell.session().history.workspace.clone();
+                            if let (Some(IndexState::Ready(_, at)), Some(stale)) =
+                                (shell.indexes.get_mut(&root), Instant::now().checked_sub(INDEX_FRESH * 2))
+                            {
+                                *at = stale;
+                            }
+                            shell.mention_index(&root, cx);
+                            cx.notify();
+                        }),
                     )),
             )
-            .child(div().flex_1().min_h_0().child(body))
+            .child(rows)
+            .into_any_element()
+    }
+
+    /// Review: a summary line with refresh, then the changed files and the selected diff.
+    fn review_tab(&self, cx: &Context<Self>) -> Div {
+        let p = self.palette;
+        let summary = match &self.changes {
+            Some(Ok(changes)) if !changes.files.is_empty() => format!(
+                "{} {}",
+                changes.files.len(),
+                if changes.files.len() == 1 { "file changed" } else { "files changed" }
+            ),
+            _ => "Working tree".to_owned(),
+        };
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .h(px(30.))
+                    .flex_none()
+                    .px(px(14.))
+                    .pr(px(8.))
+                    .flex()
+                    .items_center()
+                    .text_size(px(text::FOOTNOTE))
+                    .text_color(p.subtle)
+                    .child(div().flex_1().child(summary))
+                    .child(icon_button(
+                        "refresh",
+                        p,
+                        "refresh-cw",
+                        "Refresh changes",
+                        None,
+                        cx.listener(|shell, _, _, cx| shell.refresh_changes(cx)),
+                    )),
+            )
+            .child(div().flex_1().min_h_0().child(self.review(cx)))
     }
 
     fn subagents_view(&self) -> AnyElement {
@@ -2843,18 +3383,6 @@ impl Shell {
                 .size_full()
                 .flex()
                 .flex_col()
-                .child(
-                    div()
-                        .px(px(14.))
-                        .py(px(6.))
-                        .text_size(px(text::FOOTNOTE))
-                        .text_color(p.subtle)
-                        .child(format!(
-                            "{} {}",
-                            changes.files.len(),
-                            if changes.files.len() == 1 { "file changed" } else { "files changed" }
-                        )),
-                )
                 .child(
                     div()
                         .id("change-list")
@@ -2946,6 +3474,17 @@ impl Render for Shell {
         let p = self.palette;
         let now = std::time::Instant::now();
         let (sidebar_width, sidebar_moving) = self.sidebar.width(now);
+        // The pane's open width follows the session's normal / wide choice: a toggle animates,
+        // a window resize just follows.
+        let wide = self.session().history.pane.wide;
+        let target = self.session().history.pane.width(
+            f32::from(window.viewport_size().width),
+            if self.sidebar.open { SIDEBAR_WIDTH } else { 0. },
+        );
+        if (self.details.open_width - target).abs() > 0.5 {
+            self.details.resize(target, now, wide != self.details_wide);
+        }
+        self.details_wide = wide;
         let (details_width, details_moving) = self.details.width(now);
         if self.commands.is_some() && self.commands_reveal.gone(now) {
             self.commands = None;
@@ -3067,6 +3606,8 @@ impl Render for Shell {
                 cx.notify();
             }))
             .on_action(cx.listener(|shell, _: &ToggleRightPane, _, cx| shell.toggle_details(cx)))
+            .on_action(cx.listener(|shell, _: &ShowFiles, _, cx| shell.open_tab(TabKind::Files, cx)))
+            .on_action(cx.listener(|shell, _: &ShowReview, _, cx| shell.open_tab(TabKind::Review, cx)))
             .on_action(cx.listener(|shell, _: &StopRun, window, cx| {
                 if shell.palette_live() {
                     shell.close_palette(window, cx);
@@ -3095,7 +3636,7 @@ impl Render for Shell {
             .text_size(px(text::UI))
             .child(pane_slot(sidebar_width, SIDEBAR_WIDTH, self.sidebar(cx)))
             .child(main)
-            .child(pane_slot(details_width, RIGHT_WIDTH, self.right_pane(cx)))
+            .child(pane_slot(details_width, self.details.inner_width(now), self.right_pane(window, cx)))
             .children(self.palette_overlay(now, cx))
             .when_some(self.settings.clone(), |root, settings| {
                 root.child(div().absolute().top_0().left_0().size_full().child(settings))
@@ -3406,27 +3947,57 @@ fn pane_slot(width: f32, open_width: f32, content: Div) -> Div {
         .child(div().w(px(open_width)).h_full().child(content))
 }
 
+/// A side pane sliding open and shut, and (the right pane) between its normal and wide widths.
+/// Under reduced motion it jumps.
 struct Pane {
     open_width: f32,
     open: bool,
     initial_width: f32,
     started: Option<std::time::Instant>,
+    /// The running animation is a resize of an open pane (its content follows the width
+    /// instead of sliding in at full width).
+    resizing: bool,
+    reduced: bool,
 }
 
 impl Pane {
     fn new(open_width: f32, open: bool) -> Self {
+        Self::with_motion(open_width, open, motion::reduced())
+    }
+
+    fn with_motion(open_width: f32, open: bool, reduced: bool) -> Self {
         Self {
             open_width,
             open,
             initial_width: 0.,
             started: None,
+            resizing: false,
+            reduced,
         }
     }
 
     fn toggle(&mut self, now: std::time::Instant) {
         self.initial_width = self.width(now).0;
         self.open = !self.open;
-        self.started = Some(now);
+        self.resizing = false;
+        self.started = (!self.reduced).then_some(now);
+    }
+
+    /// Sets the open width; `animate` eases an open pane there from where it is now.
+    fn resize(&mut self, open_width: f32, now: std::time::Instant, animate: bool) {
+        if animate && self.open && !self.reduced {
+            self.initial_width = self.width(now).0;
+            self.resizing = true;
+            self.started = Some(now);
+        }
+        self.open_width = open_width;
+    }
+
+    /// The width the pane's content is laid out at: the open width, or the current width while
+    /// a resize runs.
+    fn inner_width(&self, now: std::time::Instant) -> f32 {
+        let (width, moving) = self.width(now);
+        if moving && self.resizing { width } else { self.open_width }
     }
 
     fn width(&self, now: std::time::Instant) -> (f32, bool) {
@@ -3454,9 +4025,35 @@ mod tests {
     use std::time::Instant;
 
     #[test]
+    fn wide_toggle_eases_between_widths_and_content_follows() {
+        let start = Instant::now();
+        let mut pane = Pane::with_motion(380., true, false);
+        pane.resize(612., start, true);
+        let mid = start + PANE_OPEN / 2;
+        let (width, moving) = pane.width(mid);
+        assert!(moving && width > 380. && width < 612.);
+        assert_eq!(pane.inner_width(mid), width);
+        assert_eq!(pane.width(start + PANE_OPEN), (612., false));
+        assert_eq!(pane.inner_width(start + PANE_OPEN), 612.);
+        // A window resize follows at once.
+        pane.resize(700., start + PANE_OPEN, false);
+        assert_eq!(pane.width(start + PANE_OPEN), (700., false));
+    }
+
+    #[test]
+    fn reduced_motion_jumps() {
+        let start = Instant::now();
+        let mut pane = Pane::with_motion(380., false, true);
+        pane.toggle(start);
+        assert_eq!(pane.width(start), (380., false));
+        pane.resize(612., start, true);
+        assert_eq!(pane.width(start), (612., false));
+    }
+
+    #[test]
     fn pane_reverses_from_its_current_width() {
         let start = Instant::now();
-        let mut pane = Pane::new(254., false);
+        let mut pane = Pane::with_motion(254., false, false);
         pane.toggle(start);
 
         let reversal = start + PANE_OPEN / 2;
@@ -3471,7 +4068,7 @@ mod tests {
     #[test]
     fn closed_pane_stays_hidden_until_it_is_opened() {
         let start = Instant::now();
-        let mut pane = Pane::new(188., false);
+        let mut pane = Pane::with_motion(188., false, false);
         assert_eq!(pane.width(start), (0., false));
 
         pane.toggle(start);
