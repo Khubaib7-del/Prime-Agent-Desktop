@@ -1,5 +1,6 @@
 //! App preferences that are not provider settings, in
-//! `%LOCALAPPDATA%\Prime Agent Desktop\app.json`: today the theme (Settings > Appearance).
+//! `%LOCALAPPDATA%\Prime Agent Desktop\app.json`: the theme and the accent colour (Settings >
+//! Appearance).
 //! `PRIME_DESKTOP_THEME=light|dark|system` overrides the saved choice for one run (CI
 //! screenshots) without saving it.
 
@@ -50,10 +51,53 @@ impl ThemeChoice {
     }
 }
 
+/// The accent colour: the send button, primary buttons and the selected marks. `Mono` is
+/// Prime's own monochrome (Oxyn's accent token in the Prime themes); the rest are fixed hues that
+/// read on both themes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Accent {
+    #[default]
+    Mono,
+    Blue,
+    Violet,
+    Green,
+    Amber,
+    Rose,
+}
+
+impl Accent {
+    pub const ALL: [Accent; 6] = [Accent::Mono, Accent::Blue, Accent::Violet, Accent::Green, Accent::Amber, Accent::Rose];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Accent::Mono => "Mono",
+            Accent::Blue => "Blue",
+            Accent::Violet => "Violet",
+            Accent::Green => "Green",
+            Accent::Amber => "Amber",
+            Accent::Rose => "Rose",
+        }
+    }
+
+    /// The hue as 0xRRGGBB and whether text on it is dark; `None` for `Mono` (the theme's own).
+    pub fn rgb(self) -> Option<(u32, bool)> {
+        match self {
+            Accent::Mono => None,
+            Accent::Blue => Some((0x3b82f6, false)),
+            Accent::Violet => Some((0x8b5cf6, false)),
+            Accent::Green => Some((0x16a34a, false)),
+            Accent::Amber => Some((0xf59e0b, true)),
+            Accent::Rose => Some((0xf43f5e, false)),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Prefs {
     pub theme: ThemeChoice,
+    pub accent: Accent,
 }
 
 impl Prefs {
@@ -107,13 +151,26 @@ mod tests {
     }
 
     #[test]
+    fn accents_are_distinct_and_mono_keeps_the_theme() {
+        assert_eq!(Accent::default(), Accent::Mono);
+        assert_eq!(Accent::Mono.rgb(), None);
+        let hues: std::collections::HashSet<u32> = Accent::ALL.iter().filter_map(|a| a.rgb()).map(|(c, _)| c).collect();
+        assert_eq!(hues.len(), Accent::ALL.len() - 1);
+        assert_eq!(Accent::Amber.rgb().map(|(_, dark_text)| dark_text), Some(true));
+    }
+
+    #[test]
     fn prefs_round_trip() {
         let dir = std::env::temp_dir().join(format!("prime-prefs-{}", std::process::id()));
         let path = dir.join("app.json");
-        let prefs = Prefs { theme: ThemeChoice::System };
+        let prefs = Prefs { theme: ThemeChoice::System, accent: Accent::Violet };
         prefs.save_to(&path).unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap().contains("\"system\""), true);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"system\"") && text.contains("\"violet\""));
         assert_eq!(Prefs::load_from(&path), Some(prefs));
+        // An app.json from before the accent setting still loads, on the default accent.
+        fs::write(&path, r#"{"theme":"light"}"#).unwrap();
+        assert_eq!(Prefs::load_from(&path), Some(Prefs { theme: ThemeChoice::Light, accent: Accent::Mono }));
         assert_eq!(Prefs::load_from(&dir.join("missing.json")), None);
         let _ = fs::remove_dir_all(dir);
     }

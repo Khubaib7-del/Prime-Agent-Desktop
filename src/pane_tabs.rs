@@ -36,17 +36,20 @@ pub enum TabKind {
     Files,
     /// Prime Agent's subagent roster for this session (from ACP events).
     Subagents,
+    /// What fills the context window, from what Prime Agent reports (src/context_info.rs).
+    Context,
     Terminal,
     Browser,
 }
 
 impl TabKind {
     /// Every kind, in the `+` menu's order.
-    pub const ALL: [TabKind; 5] = [
+    pub const ALL: [TabKind; 6] = [
         TabKind::Review,
         TabKind::Files,
         TabKind::Terminal,
         TabKind::Subagents,
+        TabKind::Context,
         TabKind::Browser,
     ];
 
@@ -55,6 +58,7 @@ impl TabKind {
             TabKind::Review => "review",
             TabKind::Files => "files",
             TabKind::Subagents => "subagents",
+            TabKind::Context => "context",
             TabKind::Terminal => "terminal",
             TabKind::Browser => "browser",
         }
@@ -69,6 +73,7 @@ impl TabKind {
             TabKind::Review => "Review",
             TabKind::Files => "Files",
             TabKind::Subagents => "Subagents",
+            TabKind::Context => "Context",
             TabKind::Terminal => "Terminal",
             TabKind::Browser => "Browser",
         }
@@ -80,6 +85,7 @@ impl TabKind {
             TabKind::Review => "git-compare",
             TabKind::Files => "files",
             TabKind::Subagents => "network",
+            TabKind::Context => "chart-ring",
             TabKind::Terminal => "terminal",
             TabKind::Browser => "globe",
         }
@@ -92,14 +98,14 @@ impl TabKind {
             TabKind::Files => Some("Ctrl+P"),
             TabKind::Terminal => Some("Ctrl+`"),
             TabKind::Browser => Some("Ctrl+T"),
-            TabKind::Subagents => None,
+            TabKind::Subagents | TabKind::Context => None,
         }
     }
 
     /// Whether the tab has real content yet. The others are listed as "Coming soon" and can't
     /// be opened: the pane never shows a stand-in terminal or browser.
     pub fn available(self) -> bool {
-        matches!(self, TabKind::Review | TabKind::Files | TabKind::Subagents)
+        matches!(self, TabKind::Review | TabKind::Files | TabKind::Subagents | TabKind::Context)
     }
 }
 
@@ -230,7 +236,7 @@ pub struct Pins {
 impl Default for Pins {
     fn default() -> Self {
         Self {
-            pinned: vec![TabKind::Review, TabKind::Files, TabKind::Subagents],
+            pinned: vec![TabKind::Review, TabKind::Files, TabKind::Subagents, TabKind::Context],
         }
     }
 }
@@ -379,12 +385,12 @@ mod tests {
     fn pins_toggle_and_split_the_menu() {
         let mut pins = Pins::default();
         let (pinned, rest) = pins.groups();
-        assert_eq!(pinned, [TabKind::Review, TabKind::Files, TabKind::Subagents]);
+        assert_eq!(pinned, [TabKind::Review, TabKind::Files, TabKind::Subagents, TabKind::Context]);
         assert_eq!(rest, [TabKind::Terminal, TabKind::Browser]);
         pins.toggle(TabKind::Files);
         pins.toggle(TabKind::Browser);
         let (pinned, rest) = pins.groups();
-        assert_eq!(pinned, [TabKind::Review, TabKind::Subagents, TabKind::Browser]);
+        assert_eq!(pinned, [TabKind::Review, TabKind::Subagents, TabKind::Context, TabKind::Browser]);
         assert_eq!(rest, [TabKind::Files, TabKind::Terminal]);
     }
 

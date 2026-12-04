@@ -15,7 +15,7 @@ use std::{
 use async_channel::Receiver;
 use serde_json::{Value, json};
 
-use crate::{config::ConfigOption, secret::Secret, subagents};
+use crate::{config::ConfigOption, context_info, secret::Secret, subagents};
 
 /// What the ACP connection reports to the UI. Every variant maps to a real ACP frame; nothing
 /// here is synthesised by the app.
@@ -36,6 +36,11 @@ pub enum Event {
     /// `session_info_update` with prime-agent subagent roster rows, a parent-to-child message
     /// or the outstanding-subagent count (src/subagents.rs).
     Subagents(Vec<subagents::Input>),
+    /// `session_info_update` with a prime-agent `compaction` (src/context_info.rs).
+    Compaction(context_info::Compaction),
+    /// Usage on the `session/prompt` result's `_meta`, when the engine sends it (U10; Prime Agent
+    /// does not yet).
+    Usage(context_info::Usage),
     Finished(String),
     PromptError(String),
     Disconnected(String),
@@ -53,57 +58,8 @@ pub struct ToolPatch {
     pub output: String,
 }
 
-pub struct Permission {
-    pub id: Value,
-    pub title: String,
-    pub details: String,
-    pub options: Vec<(String, String)>,
-}
-
-impl Permission {
-    fn from_request(id: &Value, params: &Value) -> Option<Self> {
-        let tool = params["toolCall"].as_object()?;
-        let options: Vec<_> = params["options"]
-            .as_array()?
-            .iter()
-            .filter_map(|option| {
-                Some((
-                    option["optionId"].as_str()?.to_owned(),
-                    option["name"].as_str()?.to_owned(),
-                ))
-            })
-            .collect();
-        if options.is_empty() {
-            return None;
-        }
-        let details = tool
-            .iter()
-            .filter(|(field, value)| {
-                matches!(
-                    field.as_str(),
-                    "kind" | "rawInput" | "locations" | "content"
-                ) && !value.is_null()
-            })
-            .map(|(field, value)| {
-                format!(
-                    "{field}\n{}",
-                    serde_json::to_string_pretty(value).unwrap_or_default()
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        Some(Self {
-            id: id.clone(),
-            title: tool
-                .get("title")
-                .and_then(Value::as_str)
-                .unwrap_or("Tool call")
-                .to_owned(),
-            details,
-            options,
-        })
-    }
-}
+/// A `session/request_permission` request, read into a tool card (src/approval.rs).
+pub use crate::approval::Approval as Permission;
 
 enum Message {
     Prompt(Vec<Value>),
@@ -556,6 +512,9 @@ fn run(
                         if let Some(message) = error {
                             emit(Event::PromptError(message.into()))?;
                         } else if let Some(reason) = frame["result"]["stopReason"].as_str() {
+                            if let Some(usage) = context_info::usage(&frame["result"]) {
+                                emit(Event::Usage(usage))?;
+                            }
                             emit(Event::Finished(reason.into()))?;
                         } else {
                             emit(Event::PromptError(
@@ -659,13 +618,51 @@ pub fn updates(value: &Value) -> Vec<Event> {
             &value["configOptions"],
         ))],
         "session_info_update" => {
+            let mut events = Vec::new();
             let inputs = subagents::inputs(value);
-            if inputs.is_empty() {
-                Vec::new()
-            } else {
-                vec![Event::Subagents(inputs)]
+            if !inputs.is_empty() {
+                events.push(Event::Subagents(inputs));
             }
+            if let Some(compaction) = context_info::compaction(value) {
+                events.push(Event::Compaction(compaction));
+            }
+            events
         }
+        _ => Vec::new(),
+    }
+}
+
+/// The JSON-RPC frames of a replay fixture (tests/fixtures/acp/*.jsonl): one per line, `//`
+/// lines are comments. Requests and notifications, plus the `session/prompt` result that ends
+/// the turn.
+pub fn fixture_frames(jsonl: &str) -> Vec<Value> {
+    jsonl
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("//"))
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|frame| frame["method"].is_string() || frame["result"]["stopReason"].is_string())
+        .collect()
+}
+
+/// What one fixture frame shows, read by the same code a live connection uses: `session/update`
+/// payloads, `session/request_permission` requests and the `session/prompt` result that ends the
+/// turn (`PRIME_DESKTOP_REPLAY`).
+pub fn replay_events(frame: &Value) -> Vec<Event> {
+    match frame["method"].as_str() {
+        Some("session/update") => updates(&frame["params"]["update"]),
+        Some("session/request_permission") => Permission::from_request(&frame["id"], &frame["params"])
+            .map(Event::Permission)
+            .into_iter()
+            .collect(),
+        None => match frame["result"]["stopReason"].as_str() {
+            Some(reason) => context_info::usage(&frame["result"])
+                .map(Event::Usage)
+                .into_iter()
+                .chain([Event::Finished(reason.into())])
+                .collect(),
+            None => Vec::new(),
+        },
         _ => Vec::new(),
     }
 }
@@ -773,5 +770,44 @@ mod tests {
         let frame = cancel("session");
         assert!(frame.get("id").is_none());
         assert_eq!(frame["params"]["sessionId"], "session");
+    }
+
+    #[test]
+    fn compaction_rides_session_info_update() {
+        let frame = json!({"sessionUpdate":"session_info_update",
+            "_meta":{"ai.primeintellect.prime-agent":{"compaction":{"tokensBefore":9000}}}});
+        assert!(matches!(updates(&frame).as_slice(), [Event::Compaction(c)] if c.tokens_before == Some(9000)));
+    }
+
+    #[test]
+    fn replay_reads_updates_permission_requests_and_the_result() {
+        let jsonl = "// comment\n\
+            {\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"hi\"}}}}\n\
+            {\"jsonrpc\":\"2.0\",\"id\":\"perm-1\",\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"s\",\"toolCall\":{\"toolCallId\":\"t\",\"kind\":\"execute\",\"rawInput\":{\"command\":\"ls\"}},\"options\":[{\"optionId\":\"a\",\"name\":\"Allow\",\"kind\":\"allow_once\"}]}}\n\
+            {\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{}}\n\
+            {\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"stopReason\":\"end_turn\"}}";
+        let frames = fixture_frames(jsonl);
+        assert_eq!(frames.len(), 3, "a result without a stop reason is not a frame to replay");
+        assert!(matches!(replay_events(&frames[0]).as_slice(), [Event::Text(t)] if t == "hi"));
+        assert!(matches!(replay_events(&frames[1]).as_slice(), [Event::Permission(p)] if p.title == "Run command" && p.id == json!("perm-1")));
+        assert!(matches!(replay_events(&frames[2]).as_slice(), [Event::Finished(r)] if r == "end_turn"));
+    }
+
+    #[test]
+    fn every_replay_fixture_parses() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/acp");
+        let mut permissions = 0;
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let text = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+            for frame in fixture_frames(&text) {
+                permissions += replay_events(&frame).iter().filter(|e| matches!(e, Event::Permission(_))).count();
+            }
+        }
+        // approvals.jsonl carries the screenshot's requests.
+        assert!(permissions >= 2);
+        let models = std::fs::read_to_string(dir.join("models.jsonl")).unwrap();
+        let events: Vec<Event> = fixture_frames(&models).iter().flat_map(replay_events).collect();
+        assert!(matches!(events.first(), Some(Event::Config(options)) if options.len() == 2));
+        assert!(matches!(events.last(), Some(Event::Finished(reason)) if reason == "end_turn"));
     }
 }
