@@ -1,0 +1,119 @@
+name: release
+# Pushing a tag vX.Y.Z builds the Windows packages and publishes them as a GitHub Release.
+# Run it by hand (workflow_dispatch) on any branch to build the same packages as workflow
+# artifacts only; publishing also needs publish=true and a tag ref. Pushes to ci/release-*
+# branches build the packages without publishing, to try changes to this workflow.
+on:
+  push:
+    tags: ["v*"]
+    branches: ["ci/release-*"]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish a GitHub Release (only when run on a tag)"
+        type: boolean
+        default: false
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Version
+        id: version
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          if ("${{ github.ref_type }}" -eq "tag" -and "${{ github.ref_name }}" -ne "v$v") {
+            throw "Tag ${{ github.ref_name }} does not match Cargo.toml version $v"
+          }
+          "version=$v" >> $env:GITHUB_OUTPUT
+          "Prime Agent Desktop $v" >> $env:GITHUB_STEP_SUMMARY
+      - name: Oxyn + Pro overlay into vendor/oxyn
+        uses: ./.github/actions/oxyn
+        with:
+          rev: dc100259e577069321fb8020f01097ec1d6dc3a7
+          token: ${{ secrets.OXYN_PRO_TOKEN }}
+          require: "1"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+      # Release builds precompile GPUI's DirectX shaders into the exe (debug builds do not run on
+      # other PCs); every icon and brand mark is embedded, so the exe needs no assets folder.
+      - name: Build
+        run: cargo build --release --locked
+      - name: Inno Setup
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
+      - name: Package (zip, installer, SHA256SUMS)
+        run: pwsh -File packaging/package.ps1
+      - name: Smoke (bundled engine answers ACP initialize)
+        run: pwsh -File scripts/acp-smoke.ps1 -Engine "dist/Prime Agent Desktop/prime-agent/prime-agent.exe"
+      - name: Smoke (app starts with the bundled engine)
+        shell: pwsh
+        run: |
+          $app = Start-Process -FilePath "dist/Prime Agent Desktop/prime-agent-desktop.exe" -PassThru
+          Start-Sleep -Seconds 10
+          $app.Refresh()
+          if ($app.HasExited) { throw "The app exited early with code $($app.ExitCode)." }
+          Stop-Process -Id $app.Id -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-packages
+          path: |
+            dist/PrimeAgentDesktop-windows-x64.zip
+            dist/PrimeAgentDesktop-Setup-x64.exe
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: github.ref_type == 'tag' && (github.event_name == 'push' || inputs.publish)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-packages
+          path: dist
+      - name: Release notes
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          cat > notes.md <<EOF
+          ## Download
+
+          - **[PrimeAgentDesktop-Setup-x64.exe](https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/PrimeAgentDesktop-Setup-x64.exe)**: installer (per user, no admin needed; Start-menu shortcut, uninstall from Settings > Apps).
+          - [PrimeAgentDesktop-windows-x64.zip](https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/PrimeAgentDesktop-windows-x64.zip): portable; unzip anywhere and run \`prime-agent-desktop.exe\`.
+
+          Both include the Prime Agent engine (Prime Intellect's official Windows build, MIT), so nothing else needs installing. Add a provider key in Settings > Providers to start. The first session needs the internet once while Prime Agent sets up its Python kernel.
+
+          Windows 10 or 11, x64. The exe is not code-signed yet: if SmartScreen says "Windows protected your PC", choose **More info → Run anyway**.
+
+          SHA-256 checksums are in \`SHA256SUMS.txt\`:
+
+          \`\`\`
+          $(cat dist/SHA256SUMS.txt)
+          \`\`\`
+          EOF
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          files=(dist/PrimeAgentDesktop-Setup-x64.exe dist/PrimeAgentDesktop-windows-x64.zip dist/SHA256SUMS.txt)
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "${files[@]}" --clobber
+            gh release edit "$GITHUB_REF_NAME" --notes-file notes.md
+          else
+            gh release create "$GITHUB_REF_NAME" "${files[@]}" --title "Prime Agent Desktop $VERSION" --notes-file notes.md --latest
+          fi

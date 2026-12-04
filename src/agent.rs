@@ -180,22 +180,104 @@ impl Drop for Engine {
     }
 }
 
+/// The Prime Agent executable, first match wins:
+/// 1. `PRIME_AGENT_PATH` (an explicit override, for development and CI);
+/// 2. `prime-agent.exe` beside `prime-agent-desktop.exe`;
+/// 3. the engine bundled with the release, `prime-agent\prime-agent.exe` beside this exe;
+/// 4. a separate Prime Agent install from Prime Intellect's installer,
+///    `%PRIME_AGENT_RUST_PREFIX%` (default `%USERPROFILE%\.local`) `\share\prime-agent\prime-agent.exe`
+///    (that installer puts only a `prime-agent.cmd` launcher on PATH, which `Command` does not
+///    resolve, so its payload is looked up directly);
+/// 5. `prime-agent.exe` on PATH.
+///
+/// The bundled engine wins over any other install, so the version the app was tested with runs.
+/// With no match the bare name is returned and the spawn reports [`NOT_FOUND`].
 fn executable() -> PathBuf {
-    if let Some(path) = env::var_os("PRIME_AGENT_PATH").filter(|path| !path.is_empty()) {
-        return path.into();
+    let override_path = env::var_os("PRIME_AGENT_PATH").filter(|path| !path.is_empty());
+    let exe_dir = env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let prefix = env::var_os("PRIME_AGENT_RUST_PREFIX")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home().map(|home| home.join(".local")));
+    let path_var = env::var_os("PATH");
+    resolve_executable(
+        override_path.map(PathBuf::from),
+        exe_dir.as_deref(),
+        prefix.as_deref(),
+        path_var.as_deref(),
+    )
+    .unwrap_or_else(|| AGENT_EXE.into())
+}
+
+const AGENT_EXE: &str = if cfg!(windows) { "prime-agent.exe" } else { "prime-agent" };
+const UV_EXE: &str = if cfg!(windows) { "uv.exe" } else { "uv" };
+
+/// The error shown when no Prime Agent executable is found.
+const NOT_FOUND: &str = "Prime Agent was not found. The release download bundles it in \
+    prime-agent\\ beside the app; reinstall Prime Agent Desktop, or install Prime Agent with \
+    `irm https://app.primeintellect.ai/prime-agent/install.ps1 | iex` in PowerShell, \
+    then start a new session.";
+
+fn home() -> Option<PathBuf> {
+    env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+}
+
+/// The lookup behind [`executable`], on explicit inputs (no I/O besides `is_file`; tested).
+fn resolve_executable(
+    override_path: Option<PathBuf>,
+    exe_dir: Option<&Path>,
+    prefix: Option<&Path>,
+    path_var: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if let Some(path) = override_path {
+        return Some(path);
     }
-    let name = if cfg!(windows) {
-        "prime-agent.exe"
-    } else {
-        "prime-agent"
+    let on_path = || {
+        path_var.and_then(|value| {
+            env::split_paths(value)
+                .filter(|dir| dir.is_absolute())
+                .map(|dir| dir.join(AGENT_EXE))
+                .find(|candidate| candidate.is_file())
+        })
     };
-    if let Ok(path) = env::current_exe() {
-        let sibling = path.with_file_name(name);
-        if sibling.is_file() {
-            return sibling;
-        }
+    exe_dir
+        .map(|dir| dir.join(AGENT_EXE))
+        .filter(|p| p.is_file())
+        .or_else(|| exe_dir.map(|dir| bundled_dir(dir).join(AGENT_EXE)).filter(|p| p.is_file()))
+        .or_else(|| {
+            prefix
+                .map(|prefix| prefix.join("share").join("prime-agent").join(AGENT_EXE))
+                .filter(|p| p.is_file())
+        })
+        .or_else(on_path)
+}
+
+/// Where the release zip and installer put Prime Agent: `prime-agent\` beside the desktop exe.
+fn bundled_dir(exe_dir: &Path) -> PathBuf {
+    exe_dir.join("prime-agent")
+}
+
+/// Prime Agent needs `uv` to set up its Python kernel and looks for it only on PATH and in
+/// `~/.local/bin`. The release bundles `uv\uv.exe` beside the desktop exe; when the user has no uv
+/// of their own, that directory is appended to the child's PATH. `None` leaves PATH untouched.
+fn child_path_with_bundled_uv(
+    exe_dir: Option<&Path>,
+    home: Option<&Path>,
+    path_var: Option<&std::ffi::OsStr>,
+) -> Option<std::ffi::OsString> {
+    let bundled = exe_dir?.join("uv");
+    if !bundled.join(UV_EXE).is_file() {
+        return None;
     }
-    name.into()
+    let paths: Vec<PathBuf> = path_var.map(|v| env::split_paths(v).collect()).unwrap_or_default();
+    let has_own = paths.iter().any(|dir| dir.join(UV_EXE).is_file())
+        || home.is_some_and(|home| home.join(".local").join("bin").join(UV_EXE).is_file());
+    if has_own {
+        return None;
+    }
+    env::join_paths(paths.into_iter().chain([bundled])).ok()
 }
 
 fn send(input: &mut impl Write, message: &Value) -> io::Result<()> {
@@ -215,6 +297,12 @@ fn command(cwd: &Path, env: &[(&'static str, Secret)]) -> Command {
         .stderr(Stdio::null());
     for (name, key) in env {
         command.env(name, key.expose());
+    }
+    let exe_dir = env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf));
+    if let Some(path) =
+        child_path_with_bundled_uv(exe_dir.as_deref(), home().as_deref(), env::var_os("PATH").as_deref())
+    {
+        command.env("PATH", path);
     }
     #[cfg(windows)]
     {
@@ -240,10 +328,7 @@ fn run(
     drop(env);
     let mut engine = Engine(spawned.map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
-            io::Error::new(
-                error.kind(),
-                "Prime Agent executable was not found. Install it on PATH or set PRIME_AGENT_PATH.",
-            )
+            io::Error::new(error.kind(), NOT_FOUND)
         } else {
             error
         }
@@ -608,6 +693,73 @@ mod tests {
             matches!(update(&frame), Some(Event::Tool(ToolPatch { id, title: None, status: None, output, .. }))
             if id == "1" && output == "result")
         );
+    }
+
+    /// A fresh empty directory under the temp dir.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = env::temp_dir().join(format!("pad-agent-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn touch(path: &Path) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"").unwrap();
+    }
+
+    #[test]
+    fn executable_lookup_prefers_the_bundled_engine() {
+        let root = scratch("lookup");
+        let app = root.join("app");
+        let prefix = root.join("prefix");
+        let path_dir = root.join("path");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(&path_dir).unwrap();
+        let path_var = env::join_paths([&path_dir]).unwrap();
+        let resolve = |over: Option<PathBuf>| {
+            resolve_executable(over, Some(&app), Some(&prefix), Some(&path_var))
+        };
+
+        assert_eq!(resolve(None), None);
+        let on_path = path_dir.join(AGENT_EXE);
+        touch(&on_path);
+        assert_eq!(resolve(None), Some(on_path.clone()));
+        let installed = prefix.join("share").join("prime-agent").join(AGENT_EXE);
+        touch(&installed);
+        assert_eq!(resolve(None), Some(installed.clone()));
+        let bundled = app.join("prime-agent").join(AGENT_EXE);
+        touch(&bundled);
+        assert_eq!(resolve(None), Some(bundled.clone()), "the bundled engine beats other installs");
+        let sibling = app.join(AGENT_EXE);
+        touch(&sibling);
+        assert_eq!(resolve(None), Some(sibling));
+        assert_eq!(resolve(Some("custom.exe".into())), Some(PathBuf::from("custom.exe")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bundled_uv_joins_the_child_path_only_without_an_own_uv() {
+        let root = scratch("uv");
+        let app = root.join("app");
+        let home = root.join("home");
+        let path_dir = root.join("path");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(&path_dir).unwrap();
+        let path_var = env::join_paths([&path_dir]).unwrap();
+        let child = || child_path_with_bundled_uv(Some(&app), Some(&home), Some(&path_var));
+
+        assert_eq!(child(), None, "nothing bundled");
+        touch(&app.join("uv").join(UV_EXE));
+        let joined = child().expect("bundled uv appended");
+        let dirs: Vec<PathBuf> = env::split_paths(&joined).collect();
+        assert_eq!(dirs, [path_dir.clone(), app.join("uv")]);
+        touch(&home.join(".local").join("bin").join(UV_EXE));
+        assert_eq!(child(), None, "the user's ~/.local/bin uv wins");
+        std::fs::remove_file(home.join(".local").join("bin").join(UV_EXE)).unwrap();
+        touch(&path_dir.join(UV_EXE));
+        assert_eq!(child(), None, "the user's PATH uv wins");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
