@@ -4479,6 +4479,7 @@ mod tests {
             kind: "execute".into(),
             target: Some("cargo test".into()),
             locations: Vec::new(),
+            code: None,
             started_at: Some(1_000),
             ended_at: Some(1_400),
         };
