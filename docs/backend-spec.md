@@ -197,3 +197,287 @@ Read from `crates/pa-daemon/src/acp/` at `3b8f40e`.
 | F8 | Prime Agent needs `uv` for its Python kernel; the installer installs it into `%USERPROFILE%\.local\bin` (`install.ps1:650-680`). The release branch bundles `uv\uv.exe` and appends it to the child's PATH only when the user has none (`ci/release-v1` `src/agent.rs:265-283`). | as cited |
 | F9 | The desktop sends `clientCapabilities: {}` (`src/agent.rs:274-277`) and answers every other client method with `-32601` (`src/agent.rs:373-378`). It drops `diff` tool content: only `content[].content.text` is read (`src/agent.rs:558-564`). | as cited |
 | F10 | `session/list` is never called; the sidebar is built from the app's own files under `%LOCALAPPDATA%\Prime Agent Desktop\sessions` (`src/session.rs:37-60`, `87-92`). | as cited |
+
+# 3. Features
+
+## 3.1 ACP session lifecycle (new, load, list, close, cancel, model and thought level)
+
+**Current state.**
+
+- One thread per session runs the whole protocol in a single loop (`src/agent.rs:227-506`):
+  `initialize` with id 1, then `session/new` or `session/load` with id 2 (`src/agent.rs:402-427`),
+  prompts from id 3 (`src/agent.rs:280`). A 30 s deadline guards the handshake
+  (`src/agent.rs:279`, `426`) and 15 s guards a cancel (`src/agent.rs:352`).
+- `session/close` is sent on drop, after a cancel when a turn is active (`src/agent.rs:305-317`);
+  the child is then killed by `Engine::drop` (`src/agent.rs:174-181`) without waiting for the
+  close answer.
+- A second prompt while one runs is silently dropped (`src/agent.rs:324-327`).
+- `session/set_config_option` is sent with an opaque value (`src/agent.rs:334-345`); the answer or
+  `config_option_update` becomes `Event::Config` (`src/agent.rs:449-458`, `567-569`). The parsed
+  option is `ConfigOption {id, name, category, current, options}` (`src/config.rs:9-16`). The
+  default model from Settings is applied to new sessions only (`src/shell.rs:572-583`).
+- Session history (turns, workspace, resume id, pane tabs) is the app's own JSON under
+  `%LOCALAPPDATA%\Prime Agent Desktop\sessions` (`src/session.rs:12-92`); `session/list` is never
+  used (F10).
+- stderr of the child is discarded (`src/agent.rs:215`), so a crash shows only
+  "Prime Agent disconnected."
+
+**Prime Agent today.** All of `initialize`, `session/new|load|list|close|prompt|cancel|
+set_config_option` (section 2.1). `session/load` replays `user_message_chunk`, agent chunks and tool
+calls before answering. `configOptions` carries `model` and `thought_level` selects; the
+`thought_level` list changes when the model changes (republished as `config_option_update`).
+
+**Backend work.**
+
+1. Move the protocol into `pad-core::acp` as a typed client: a writer task, a reader task, a
+   request table keyed by id with per-request timeouts, and one `AcpEvent` stream (section 1.2).
+   Keep the single-child-per-session model.
+2. Capture the last 64 KB of the child's stderr in a ring buffer; attach it to
+   `Disconnected` and to the crash report (`src/crash.rs`), with keys redacted by
+   `secret::redact` (`src/secret.rs:74`).
+3. Session list: call `session/list {cwd}` (paged with `cursor`) when a workspace opens and merge
+   it with the local store by `sessionId`: local entries keep their transcript cache; engine-only
+   sessions appear with title and `updatedAt` and open through `session/load`. A local entry whose
+   id the engine no longer lists is marked "Not in Prime Agent" and opens read-only.
+4. Load: during replay, route frames into the transcript without marking them live (no timers, no
+   "running" rows), then emit `ReplayDone`.
+5. Close: send `session/close`, wait up to 5 s for its answer, then kill. Closing the window closes
+   every session in parallel.
+6. Config: one in-flight `set_config_option` per `configId`; a newer choice supersedes an older
+   pending one (send the newest when the older answers). On error restore the previous `current`.
+7. Busy prompts: while a turn runs, a new composer submission becomes a **steer** (section 3.5),
+   not a dropped message.
+
+**Contracts.**
+
+```rust
+pub struct SessionSummary {            // sidebar row
+    pub session_id: Option<String>,    // None until session/new answers
+    pub local_key: String,             // History::key
+    pub cwd: PathBuf,
+    pub title: Option<String>,         // from session/list or the first prompt
+    pub updated_at: Option<SystemTime>,
+    pub origin: SessionOrigin,         // Local | Engine | Both | LocalOnly
+}
+pub struct ConfigOption { pub id: String, pub name: String, pub category: String,
+                          pub current: String, pub options: Vec<(String, String)> }
+```
+
+```json
+{"jsonrpc":"2.0","id":7,"method":"session/list","params":{"cwd":"C:\\work\\repo","cursor":null}}
+{"jsonrpc":"2.0","id":8,"method":"session/set_config_option",
+ "params":{"sessionId":"acp-1","configId":"model","value":"[\"subq\",\"subq-savant-latest\"]"}}
+```
+
+**Acceptance tests (Windows CI, fake engine).**
+
+- `lifecycle_new_prompt_close`: script answers initialize, new, one prompt, close; the client
+  emits `Connected, SessionReady, Text..., TurnEnded(EndTurn)` and the child exits within 6 s.
+- `load_replays_without_live_state`: a load script with 3 turns produces transcript entries with no
+  running tool and no elapsed timer, then `ReplayDone`.
+- `list_merges_local_and_engine`: two local histories plus a `session/list` page with one shared id
+  and one engine-only id yields three rows with the right `origin`.
+- `config_supersedes_pending`: two rapid model changes send two requests; only the second value
+  ends as `current`; an error answer restores the old value.
+- `handshake_timeout`: a script that never answers initialize ends in `Disconnected` after the
+  timeout with the stderr tail attached.
+- `cancel_settles_permissions_then_turn`: cancel during a turn sends `session/cancel` and the turn
+  ends `Cancelled` within 15 s.
+
+## 3.2 Streaming, tool calls and permissions
+
+**Current state.** `updates()` maps chunks and tool frames (`src/agent.rs:526-580`). Tool output
+keeps only text content (`src/agent.rs:558-564`); `diff` and `terminal` content and `rawOutput`
+are ignored (F9). Chunks are coalesced (`src/stream.rs:21`) and Markdown is parsed incrementally
+(`src/stream.rs:35-104`). The conversation reducer folds patches (`src/conversation.rs:193-355`).
+Permission requests are parsed (`src/agent.rs:56-106`), shown as cards (`src/shell.rs:563-567`),
+answered or cancelled (`src/agent.rs:328-333`, `512-518`), and auto-cancelled when a turn ends.
+
+**Prime Agent today.** Streams thought and text chunks with message ids, `tool_call` and
+`tool_call_update` with `kind` from its tool map (`types.rs` test `tool_kind_map_matches_the_ts_map`:
+`python_repl` and `bash` -> execute, `read` -> read, `edit`/`write` -> edit, `fetch` -> other).
+Python-cell attachments and `diffCount` ride `_meta` (F3). **It never asks for permission (F1).**
+
+**Backend work.**
+
+1. Parse the full ACP `ToolCallContent` union into `ToolContent` (text, diff, terminal) and keep
+   `rawOutput` and the namespaced `_meta`. A Python cell's `diffCount` is shown as "changed N
+   files" only; never synthesise the diff (the Review tab shows the real working-tree diff).
+2. Keep the permission path complete and tested even though the engine does not use it yet, so
+   it lights up the day U1 lands. Answer with the chosen `optionId`; `cancelled` on Stop, on turn
+   end and on window close.
+3. Add an app-side **tool policy** that only reports: because tools run unasked, the UI must not
+   present an "approval" control for them. Settings shows "Prime Agent runs tools without asking
+   in this version" until `initialize` advertises U1's capability.
+4. Throughput: coalesce chunks per 16 ms frame in the backend (move `stream::coalesce` into
+   `pad-core`), never drop or reorder text.
+
+**Contracts.** `ToolPatch`, `ToolContent`, `PermissionRequest`:
+
+```rust
+pub struct PermissionRequest {
+    pub request_id: serde_json::Value,     // JSON-RPC id, echoed back
+    pub tool_call: ToolPatch,
+    pub options: Vec<PermissionOption>,     // { option_id, name, kind: allow_once|allow_always|reject_once|reject_always }
+}
+pub enum PermissionOutcome { Selected(String), Cancelled }
+```
+
+**Acceptance tests.**
+
+- `diff_content_survives`: a `tool_call_update` with `{"type":"diff","path":"a.rs","oldText":"x","newText":"y"}`
+  yields `ToolContent::Diff`.
+- `python_cell_diff_count_is_not_expanded`: `_meta.diffCount: 3` produces a `meta` value and no
+  `Diff` items.
+- `permission_round_trip`: a scripted `session/request_permission` reaches the UI stream; answering
+  `allow_once` sends exactly `{"outcome":{"outcome":"selected","optionId":"allow_once"}}`.
+- `permission_cancelled_on_turn_end`: an unanswered request is answered `cancelled` when the prompt
+  result arrives.
+- `stream_order_is_preserved`: 10,000 one-character chunks arrive in order after coalescing.
+
+## 3.3 Providers, keys and model listing
+
+**Current state.**
+
+- Provider table (`src/providers.rs:72-146`): SubQ (`SUBQ_API_KEY`, `https://api.subq.ai/v1`),
+  Prime Inference (`PRIME_API_KEY`, `https://api.pinference.ai/api/v1`), OpenAI
+  (`OPENAI_API_KEY`), Anthropic (`ANTHROPIC_API_KEY`), OpenRouter (`OPENROUTER_API_KEY`) and a
+  custom OpenAI-compatible endpoint (`PRIME_DESKTOP_CUSTOM_API_KEY`).
+- Keys: `Secret` (redacted `Debug`, wiped on drop, `src/secret.rs:15-70`); Windows Credential
+  Manager generic credentials named `Prime Agent Desktop/<provider>` (`src/secret.rs:96-160`,
+  `keyring` with `windows-native` in `Cargo.toml`).
+- `providers.json` in `%LOCALAPPDATA%\Prime Agent Desktop` (`src/providers.rs:183-282`).
+- `models.json` merge for SubQ and custom only, entries the app owns, JSONC backup
+  (`src/providers.rs:329-569`); SubQ entry with `subq-savant-latest` and `subq-savant-1.4`,
+  thinking map `low/high/max` (`src/providers.rs:359-399`, explained in `docs/providers.md`).
+- Keys reach the child as env vars only (`src/providers.rs:571-576`, `src/agent.rs:216-218`;
+  test `provider_keys_ride_the_child_env_not_its_arguments`, `src/agent.rs:587-601`).
+- Test connection via `curl.exe` with a stdin config so keys never hit a command line
+  (`src/provider_test.rs:88-320`).
+- Model list: ids only, capped at 400 (`src/providers.rs:211`, `284`). A by-category catalog is
+  being written in the local `m7/minimax-parity` tree (`model_catalog.rs`, not pushed).
+
+**Prime Agent today.** Reads built-in keys from fixed env vars; custom providers from
+`<agentDir>/models.json` (`pa-core/src/models/custom.rs`); `apiKey` may name an env var. ACP
+`model` option lists every model the session can authenticate.
+
+**Backend work.**
+
+1. Move providers, keys and the probe into `pad-core::providers` unchanged; add a `KeyStore` trait
+   implementation for tests (already `MemoryStore`, `src/secret.rs:161`).
+2. **Real model listing by category.** One `list_models(provider)` per provider that calls the
+   provider's own endpoint and never adds a model the endpoint did not return:
+
+   | Provider | Request | Category source |
+   | --- | --- | --- |
+   | SubQ | `GET https://api.subq.ai/v1/models` (public; any key) | ids; `subq-savant-*` = chat+reasoning; `subq-snap-*` listed but marked "not usable by Prime Agent" (Decisions API) |
+   | OpenAI | `GET https://api.openai.com/v1/models` | ids only: category from the name, flagged `source: name` |
+   | Anthropic | `GET https://api.anthropic.com/v1/models?limit=100` (`x-api-key`, `anthropic-version: 2023-06-01`), follow `has_more`/`last_id` | all chat; `display_name` used as name |
+   | OpenRouter | `GET https://openrouter.ai/api/v1/models` | `architecture.input_modalities`/`output_modalities`, `supported_parameters` contains `reasoning` |
+   | Prime Inference | `GET https://api.pinference.ai/api/v1/models` | `type`/capabilities when present, else name |
+   | Custom | `GET {base}/models` | `type`/capabilities when present, else name |
+
+   Categories: `chat, reasoning, vision, code, embedding, image, audio, video, moderation, other`.
+   Enabled-by-default: chat, reasoning, vision, code. The user's on/off choices persist in
+   `providers.json`. Only enabled models are written to `models.json` for SubQ/custom.
+3. Keep SubQ specifics: `subq-savant-latest` is the probe model; `temperature` omitted;
+   `max_tokens` field; reasoning `low|high|max`; a `403 model_not_allowed` means "Savant not
+   enabled for this organisation", not a bad key.
+4. Never put a key into `models.json`: the `apiKey` value is always the variable name.
+
+**Contracts.**
+
+```rust
+pub struct CatalogModel { pub id: String, pub name: String, pub category: Category,
+                          pub source: CategorySource /* Api | Name */, pub context: Option<u64>,
+                          pub enabled: bool }
+pub struct ProviderCatalog { pub provider: String, pub fetched_at: SystemTime,
+                             pub models: Vec<CatalogModel>, pub error: Option<String> }
+pub fn list_models(spec: &ProviderSpec, base_url: &str, key: Option<&Secret>) -> ProviderCatalog;
+```
+
+```json
+// providers.json (non-secret)
+{"providers":{"openrouter":{"models":["anthropic/claude-sonnet-4"],
+  "enabled":{"openai/text-embedding-3-small":false}}},
+ "default_model":{"provider":"subq","model":"subq-savant-latest"},
+ "managed":["subq"]}
+```
+
+**Acceptance tests.** All offline against recorded bodies in `tests/fixtures/models/*.json`:
+`openrouter_categories_from_modalities`, `anthropic_pagination_followed`,
+`subq_snap_marked_unusable`, `name_guess_is_flagged`, `disabled_models_not_written_to_models_json`,
+`models_json_never_contains_a_key` (scan output for every stored secret),
+`credential_manager_round_trip` (Windows only: write, read, delete a test target
+`Prime Agent Desktop/ci-test`).
+
+## 3.4 Subagents and swarm
+
+**Current state.** `src/subagents.rs` (GPUI-free) parses `_meta["ai.primeintellect.prime-agent"]`
+rows (`Row::parse`, lines 43-58), agent messages (61-79) and quiescence, keeps a roster (237-355)
+and derives spawn site and task from the parent cell's `rawInput.code` (`spawn_calls`, 403-575).
+Tested on `tests/fixtures/acp/subagents-{run,load,live}.jsonl`. Elapsed time is measured on the app
+clock only for children first seen running live (`docs/subagents.md`).
+
+**Prime Agent today.** Subagents are RLM children (`rlm.spawn(prompt, name=, model=)`); status rows
+on each status change; `agentMessage` from parent to child; `quiescence.outstandingSubagents`.
+Missing: label/task, duration, depth, tool count, tokens, the child's own stream (F2). Daemon
+commands exist for `cancel_rlm_child`, `delete_rlm_subagent`, `get_rlm_children`,
+`set_rlm_max_depth` (`pa-daemon/src/protocol.rs`) but none is on ACP.
+
+**Backend work.**
+
+1. Move the reducer to `pad-core::session::subagents` as is.
+2. Accept the U2 fields when present (label, durationMs, parentId, depth, toolUseCount,
+   progressNote, tokenCount) and prefer them over app-derived values; keep the derivation only as
+   a fallback and label it "from the spawning cell".
+3. "Swarm" view = the same roster grouped by `parentId` once U2 provides it; until then a flat list
+   (no invented tree).
+4. Stop a child: wire to U3 (`_session/subagent_cancel`) when advertised; hide the control otherwise.
+5. Child transcript: when U2's child `tool_call`s with `_meta.subagentId` arrive, route them into a
+   per-child trail. Never show the parent's own tools as the child's.
+
+**Contracts.**
+
+```rust
+pub struct Subagent { pub id: String, pub session_name: Option<String>, pub status: Phase,
+    pub model: Option<String>, pub label: Option<String>, pub label_source: LabelSource /* Engine | SpawnCell */,
+    pub parent_id: Option<String>, pub depth: Option<u32>, pub tool_count: Option<u64>,
+    pub tokens: Option<u64>, pub engine_duration_ms: Option<u64>, pub observed_elapsed_ms: Option<u64>,
+    pub error: Option<String>, pub trail: Vec<Entry> }
+```
+
+**Acceptance tests.** Existing fixture tests keep passing after the move; new
+`u2_fields_override_derivation` (fixture with `label`/`durationMs`), `no_tree_without_parent_id`,
+`stop_hidden_without_capability`, `replayed_child_has_no_elapsed`.
+
+## 3.5 Steering and side chat
+
+**Current state.** None. A message typed while a turn runs is dropped (`src/agent.rs:327`).
+
+**Prime Agent today.** Steering: `_session/steering {sessionId, prompt:[{type:"text",text}],
+messageId}`, admitted only while the turn is busy, deduplicated by `messageId`, conflicting text
+for the same id rejected (`daemon.rs:1632-1712`, test at `2635-2725`). Side chat: the daemon can
+`start_side_question`/`abort_side_question` and streams a side answer with no effect on the main
+transcript (`pa-core/src/session_engine/side_question.rs`), but ACP has no method for it (F4).
+
+**Backend work.**
+
+1. `SessionHandle::steer(message_id, text)`: generate a UUID `messageId`; on an "idle" answer
+   (`_meta.steering.idleBehavior: "promptRequired"` in the test), send it as a normal
+   `session/prompt` instead. Retries reuse the same id.
+2. Steering is text only (the extension rejects non-text blocks): attachments in a steer are
+   refused before sending with a clear message.
+3. Side chat: implement against U4 when `initialize._meta` advertises `sideQuestion.supported`.
+   Until then the UI hides side chat. Do **not** emulate it with a second hidden session.
+
+**Contracts.**
+
+```json
+{"jsonrpc":"2.0","id":12,"method":"_session/steering",
+ "params":{"sessionId":"acp-1","messageId":"6f1c...","prompt":[{"type":"text","text":"use pytest, not unittest"}]}}
+```
+
+**Acceptance tests.** `steer_while_busy_is_accepted`, `steer_when_idle_falls_back_to_prompt`,
+`steer_retry_reuses_message_id`, `steer_with_image_refused_locally`,
+`side_chat_hidden_without_capability`.
