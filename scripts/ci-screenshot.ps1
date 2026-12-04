@@ -1,7 +1,7 @@
 # Launches the built app with no Prime Agent binary (the shell opens in its idle, empty state),
 # maximizes its window, captures the primary screen to screenshot.png and closes the app.
-# -Open palette | mention[:query] sets PRIME_DESKTOP_OPEN so the command palette or the @ popover
-# is open in the capture.
+# -Open palette | mention[:query] | settings:providers sets PRIME_DESKTOP_OPEN so the command
+# palette, the @ popover or Settings > Providers is open in the capture.
 # Used by the Windows CI job; runs locally too: pwsh scripts/ci-screenshot.ps1 [-Open palette]
 param(
   [string]$Exe = "target/debug/prime-agent-desktop.exe",

@@ -25,6 +25,7 @@ pub enum Run {
     ShowSubagents,
     RevealFolder,
     ToggleTheme,
+    Settings,
     Stop,
     Session(usize),
 }
@@ -42,6 +43,7 @@ impl Run {
             Run::ShowSubagents => "subagents".into(),
             Run::RevealFolder => "reveal".into(),
             Run::ToggleTheme => "theme".into(),
+            Run::Settings => "settings".into(),
             Run::Stop => "stop".into(),
             Run::Session(i) => format!("session:{i}"),
         }
@@ -59,6 +61,7 @@ impl Run {
             "subagents" => Run::ShowSubagents,
             "reveal" => Run::RevealFolder,
             "theme" => Run::ToggleTheme,
+            "settings" => Run::Settings,
             "stop" => Run::Stop,
             other => Run::Session(other.strip_prefix("session:")?.parse().ok()?),
         })
@@ -152,6 +155,9 @@ impl CommandPalette {
             )
             .shortcut("Ctrl+Shift+L")
             .keywords(&["theme", "appearance", "dark", "light"]),
+            command(Run::Settings, "Providers and API keys", "settings", "View")
+                .shortcut("Ctrl+,")
+                .keywords(&["settings", "preferences", "provider", "api key", "model", "subq", "savant"]),
         ]);
         for (n, (index, title, folder)) in cx.sessions.into_iter().enumerate() {
             let mut session = Command::new(&Run::Session(index).id(), &title)
@@ -304,6 +310,15 @@ mod tests {
         let mut p = palette(false);
         p.set_query("seven");
         assert_eq!(first(&p), Some(Run::Session(8)));
+    }
+
+    #[test]
+    fn settings_are_found_by_provider_words() {
+        for query in ["settings", "api key", "subq", "providers"] {
+            let mut p = palette(false);
+            p.set_query(query);
+            assert_eq!(first(&p), Some(Run::Settings), "{query}");
+        }
     }
 
     #[test]
