@@ -4,17 +4,19 @@
 //! visible agent state comes from an ACP event (`crate::agent::Event`).
 
 use std::{
+    cell::Cell,
     collections::{BTreeSet, HashMap},
     path::{Path, PathBuf},
+    rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use gpui::{
-    AnyElement, AnyView, App, ClickEvent, Context, Div, ElementId, Entity, ExternalPaths,
+    AnyElement, AnyView, App, Bounds, ClickEvent, Context, Div, ElementId, Entity, ExternalPaths,
     FocusHandle, Focusable, FollowMode, FontWeight, HighlightStyle, IntoElement, ListAlignment,
-    ListState, PathPromptOptions, Render, ScrollHandle, SharedString, Stateful, StyledText,
-    WeakEntity, Window, anchored, deferred, div, list, prelude::*, px,
+    ListState, PathPromptOptions, Pixels, Render, ScrollHandle, SharedString, Stateful, StyledText,
+    WeakEntity, Window, anchored, canvas, deferred, div, list, prelude::*, px,
 };
 use oxyn_core::{
     AgentState, ClockMs,
@@ -31,12 +33,12 @@ use oxyn_gpui::{ImeEvent, ImeInput, ShimmerText, SubagentTreeEl, TabsEl, TimerTe
 use crate::{
     agent::{Agent, Event, Permission},
     assets::{icon, prime_mark},
-    clock,
+    caption, clock,
     config::{Pickers, split_provider},
     conversation::{Conversation, Step, Tool, groups, summary},
     input::{PopupKey, PromptEvent, PromptInput},
-    flight::{self, Flight, Pose},
-    markdown,
+    flight::{Flight, Pose},
+    glass, markdown,
     mention::{self, Mention},
     motion::{self, Reveal},
     palette::{self, CommandPalette},
@@ -73,6 +75,17 @@ const PANE_CLOSE: Duration = Duration::from_millis(240);
 const SIDEBAR_WIDTH: f32 = 260.;
 const RIGHT_WIDTH: f32 = 380.;
 const COLUMN: f32 = 768.;
+/// Popover row height (palette, `@`, model and `+` menus): MiniMax's compact 32 px.
+const ROW_H: f32 = 32.;
+/// Command palette width and the height of its result list (about eight rows).
+const PALETTE_W: f32 = 520.;
+const PALETTE_LIST_H: f32 = 296.;
+/// `@` popover width and the rows it shows before scrolling.
+const MENTION_W: f32 = 380.;
+const MENTION_VISIBLE: usize = 6;
+/// A composer menu's padding (both edges together) and its group heading height.
+const MENU_PAD: f32 = 8.;
+const MENU_HEADING_H: f32 = 26.;
 /// The butterfly's flight is the same every launch (any seed flies; this one opens well).
 const FLIGHT_SEED: u64 = 0x5052_494D_4501;
 /// Rows an open activity group shows before the rest fold behind "Show N earlier steps".
@@ -146,6 +159,9 @@ pub struct Shell {
     indexes: HashMap<PathBuf, IndexState>,
     /// The full-window settings screen while it is open.
     settings: Option<Entity<SettingsView>>,
+    /// The composer's window bounds as last painted: the `@`, model and `+` popovers open
+    /// beside it (src/glass.rs) instead of over it.
+    composer_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
 
 struct Session {
@@ -286,6 +302,7 @@ impl Shell {
             mention_dismissed: None,
             indexes: HashMap::new(),
             settings: None,
+            composer_bounds: Rc::default(),
         };
         if let Some(problem) = providers::sync_at_launch(secret::store()) {
             shell.storage_error = Some(format!("Providers · {problem}"));
@@ -1067,8 +1084,9 @@ impl Shell {
             .id("palette-rows")
             .flex()
             .flex_col()
-            .p(px(6.))
-            .max_h(px(380.))
+            .p(px(4.))
+            // About eight rows and their group labels: compact like MiniMax's palette.
+            .max_h(px(PALETTE_LIST_H))
             .overflow_y_scroll()
             .track_scroll(&self.commands_scroll);
         let mut flat = 0usize;
@@ -1076,7 +1094,7 @@ impl Shell {
         if sections.is_empty() {
             rows = rows.child(
                 div()
-                    .h(px(64.))
+                    .h(px(48.))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -1087,9 +1105,9 @@ impl Shell {
         for section in sections {
             rows = rows.child(
                 div()
-                    .px(px(10.))
-                    .pt(px(8.))
-                    .pb(px(4.))
+                    .px(px(8.))
+                    .pt(px(6.))
+                    .pb(px(2.))
                     .text_size(px(text::FOOTNOTE))
                     .text_color(p.subtle)
                     .child(section.label.clone()),
@@ -1113,21 +1131,21 @@ impl Shell {
                 rows = rows.child(
                     div()
                         .id(("palette-row", row))
-                        .h(px(36.))
-                        .px(px(10.))
+                        .h(px(ROW_H))
+                        .px(px(8.))
                         .flex()
                         .flex_none()
                         .items_center()
-                        .gap(px(10.))
-                        .rounded(px(8.))
+                        .gap(px(8.))
+                        .rounded(px(7.))
                         .when(active, |r| r.bg(p.hover))
                         .cursor_pointer()
                         .child(
                             div()
-                                .size(px(16.))
+                                .size(px(15.))
                                 .flex_none()
                                 .when(crate::assets::has_icon(&glyph), |slot| {
-                                    slot.child(icon(&glyph, 16., if active { p.fg } else { p.muted }))
+                                    slot.child(icon(&glyph, 15., if active { p.fg } else { p.muted }))
                                 }),
                         )
                         .child(
@@ -1138,14 +1156,14 @@ impl Shell {
                                 .child(StyledText::new(label.clone()).with_highlights(highlights)),
                         )
                         .when_some(command.hint.clone(), |r, hint| {
-                            r.child(div().max_w(px(160.)).truncate().text_size(px(text::FOOTNOTE)).text_color(p.subtle).child(hint))
+                            r.child(div().max_w(px(140.)).truncate().text_size(px(text::FOOTNOTE)).text_color(p.subtle).child(hint))
                         })
                         .when_some(command.shortcut.clone(), |r, keys| {
                             r.child(
                                 div()
                                     .flex_none()
-                                    .px(px(6.))
-                                    .h(px(20.))
+                                    .px(px(5.))
+                                    .h(px(18.))
                                     .flex()
                                     .items_center()
                                     .rounded(px(5.))
@@ -1178,11 +1196,11 @@ impl Shell {
             }
         }
         let footer = div()
-            .h(px(34.))
-            .px(px(14.))
+            .h(px(28.))
+            .px(px(12.))
             .flex()
             .items_center()
-            .gap(px(14.))
+            .gap(px(12.))
             .border_t_1()
             .border_color(p.hairline)
             .text_size(px(text::FOOTNOTE))
@@ -1192,19 +1210,13 @@ impl Shell {
             .child(key_hint(p, "Tab", "Next group"))
             .child(div().flex_1())
             .child(key_hint(p, "Esc", "Close"));
-        let panel = div()
+        let panel = glass::surface(p, radius::MENU)
             .id("palette")
             .key_context("CommandPalette")
-            .w(px(580.))
+            .w(px(PALETTE_W))
             .max_w(relative_px(0.9))
             .flex()
             .flex_col()
-            .rounded(px(radius::COMPOSER))
-            .bg(p.raised)
-            .border_1()
-            .border_color(p.border)
-            .shadow_lg()
-            .overflow_hidden()
             .text_size(px(text::UI))
             .text_color(p.fg)
             .opacity(shown)
@@ -1219,15 +1231,15 @@ impl Shell {
             .on_mouse_down_out(cx.listener(|shell, _, window, cx| shell.close_palette(window, cx)))
             .child(
                 div()
-                    .h(px(50.))
-                    .px(px(14.))
+                    .h(px(42.))
+                    .px(px(12.))
                     .flex()
                     .items_center()
-                    .gap(px(10.))
+                    .gap(px(8.))
                     .border_b_1()
                     .border_color(p.hairline)
-                    .child(icon("search", 17., p.muted))
-                    .child(div().flex_1().min_w_0().text_size(px(15.)).child(self.commands_input.clone())),
+                    .child(icon("search", 15., p.muted))
+                    .child(div().flex_1().min_w_0().text_size(px(14.)).child(self.commands_input.clone())),
             )
             .child(rows)
             .child(footer);
@@ -1241,7 +1253,7 @@ impl Shell {
                 .justify_center()
                 .items_start()
                 .pt(px(72.))
-                .bg(gpui::black().opacity(shown * if p.dark { 0.35 } else { 0.12 }))
+                .bg(gpui::black().opacity(shown * if p.dark { 0.28 } else { 0.08 }))
                 .occlude()
                 .child(panel)
                 .into_any_element(),
@@ -1391,22 +1403,48 @@ impl Shell {
         cx.notify();
     }
 
-    fn mention_popover(&self, now: Instant, cx: &Context<Self>) -> Option<AnyElement> {
+    fn mention_popover(&self, now: Instant, window: &Window, cx: &Context<Self>) -> Option<AnyElement> {
         let popup = self.mention_popup.as_ref()?;
+        // Opens beside the composer as last painted; the first frame after it opens measures.
+        let composer = self.composer_bounds.get()?;
         let p = self.palette;
         let (shown, _) = self.mention_reveal.value(now);
+        // Header, footer, list padding and the border around the rows.
+        const CHROME: f32 = 24. + 26. + 8. + 2.;
+        let rows = match &popup.index {
+            Some(_) if !popup.matches.is_empty() => popup.matches.len().min(MENTION_VISIBLE),
+            _ => 1,
+        };
+        let viewport = window.viewport_size();
+        let room = glass::place(
+            f32::from(composer.top()),
+            f32::from(composer.bottom()),
+            f32::from(viewport.height),
+            CHROME + rows as f32 * ROW_H,
+        );
+        // At the `@` sign, kept inside the composer and the window.
+        let at = self.draft.read(cx).x_of(popup.start).unwrap_or(composer.left() + px(12.));
+        let x = glass::clamp_x(
+            f32::from(at) - 10.,
+            MENTION_W,
+            f32::from(composer.left()),
+            f32::from(composer.right()),
+            f32::from(viewport.width),
+        );
+        let y = glass::edge_y(room, f32::from(composer.top()), f32::from(composer.bottom()));
+        // Slides the last 6 px toward its place as it fades in, away from the composer.
+        let slide = 6. * (1. - shown) * if room.above { 1. } else { -1. };
         let mut list = div()
             .id("mention-rows")
             .flex()
             .flex_col()
-            // Seven rows, so the popover fits above a composer in the middle of a small window
-            // (the empty state on a 768 px screen) instead of being pushed down over it.
-            .max_h(px(224.))
+            // Six rows, or what fits beside the composer on a small window.
+            .max_h(px((room.max_h - CHROME).clamp(ROW_H, MENTION_VISIBLE as f32 * ROW_H)))
             .overflow_y_scroll()
             .track_scroll(&self.mention_scroll);
         let note = |glyph: &'static str, text: String| {
             div()
-                .h(px(40.))
+                .h(px(ROW_H))
                 .px(px(10.))
                 .flex()
                 .items_center()
@@ -1447,20 +1485,20 @@ impl Shell {
                     list = list.child(
                         div()
                             .id(("mention-row", row))
-                            .h(px(32.))
+                            .h(px(ROW_H))
                             .px(px(8.))
                             .flex()
                             .flex_none()
                             .items_center()
                             .gap(px(8.))
-                            .rounded(px(8.))
+                            .rounded(px(7.))
                             .when(active, |r| r.bg(p.hover))
                             .cursor_pointer()
-                            .child(icon(glyph, 15., if active { p.fg } else { p.muted }))
+                            .child(icon(glyph, 14., if active { p.fg } else { p.muted }))
                             .child(
                                 div()
                                     .flex_none()
-                                    .max_w(px(260.))
+                                    .max_w(px(200.))
                                     .truncate()
                                     .text_color(if active { p.fg } else { p.muted })
                                     .child(StyledText::new(if entry.is_dir { format!("{name}/") } else { name }).with_highlights(highlights)),
@@ -1481,11 +1519,11 @@ impl Shell {
         }
         let truncated = popup.index.as_ref().is_some_and(|index| index.truncated);
         let footer = div()
-            .h(px(28.))
+            .h(px(26.))
             .px(px(10.))
             .flex()
             .items_center()
-            .gap(px(12.))
+            .gap(px(10.))
             .border_t_1()
             .border_color(p.hairline)
             .text_size(px(text::FOOTNOTE))
@@ -1498,23 +1536,16 @@ impl Shell {
         Some(
             deferred(
                 anchored()
-                    .anchor(gpui::Anchor::BottomLeft)
-                    .snap_to_window_with_margin(px(8.))
+                    .position(gpui::point(px(x), px(y + slide)))
+                    .anchor(if room.above { gpui::Anchor::BottomLeft } else { gpui::Anchor::TopLeft })
+                    .snap_to_window_with_margin(px(glass::MARGIN))
                     .child(
-                        div()
+                        glass::surface(p, radius::MENU)
                             .occlude()
-                            // Clears the composer's 12 px padding: the popover sits 8 px above it.
-                            .mb(px(20. + 6. * (1. - shown)))
                             .opacity(shown)
-                            .w(px(520.))
+                            .w(px(MENTION_W))
                             .flex()
                             .flex_col()
-                            .rounded(px(radius::MENU))
-                            .bg(p.raised)
-                            .border_1()
-                            .border_color(p.border)
-                            .shadow_lg()
-                            .overflow_hidden()
                             .text_size(px(text::UI))
                             .on_mouse_down_out(cx.listener(|shell, _, _, cx| {
                                 if let Some(popup) = &shell.mention_popup {
@@ -1524,14 +1555,14 @@ impl Shell {
                             }))
                             .child(
                                 div()
-                                    .px(px(10.))
-                                    .pt(px(8.))
-                                    .pb(px(2.))
+                                    .h(px(24.))
+                                    .px(px(12.))
+                                    .pt(px(6.))
                                     .text_size(px(text::FOOTNOTE))
                                     .text_color(p.subtle)
                                     .child(if popup.query.is_empty() { "Files and folders".to_owned() } else { format!("Files matching “{}”", popup.query) }),
                             )
-                            .child(div().p(px(6.)).child(list))
+                            .child(div().p(px(4.)).child(list))
                             .child(footer),
                     ),
             )
@@ -1630,8 +1661,12 @@ impl Shell {
                     .child(
                         div()
                             .flex_1()
+                            .h_full()
+                            .flex()
+                            .items_center()
                             .text_size(px(14.))
                             .font_weight(FontWeight::SEMIBOLD)
+                            .window_control_area(gpui::WindowControlArea::Drag)
                             .child("Prime Agent"),
                     )
                     .child(icon_button(
@@ -1716,13 +1751,18 @@ impl Shell {
         let p = self.palette;
         let session = self.session();
         let has_turns = !session.conversation.turns.is_empty();
+        // The caption buttons sit over the window's top-right corner: keep their width free
+        // while the right pane (which then carries them) is closed or sliding.
+        let (details_width, _) = self.details.width(std::time::Instant::now());
+        let reserve = if caption::custom() { (caption::WIDTH - details_width).max(0.) } else { 0. };
         div()
             .h(px(48.))
             .flex_none()
             .flex()
             .items_center()
             .gap(px(6.))
-            .px(px(12.))
+            .pl(px(12.))
+            .pr(px(12. + reserve))
             .when(!sidebar_open, |bar| {
                 bar.child(icon_button(
                     "sidebar-show",
@@ -1741,9 +1781,13 @@ impl Shell {
                 div()
                     .flex_1()
                     .min_w_0()
+                    .h_full()
                     .flex()
                     .items_center()
                     .gap(px(8.))
+                    // Empty top-bar space moves the window (double-click maximises / restores,
+                    // Aero snap); the buttons around it stay buttons.
+                    .window_control_area(gpui::WindowControlArea::Drag)
                     .when(has_turns, |title| {
                         title.child(
                             div()
@@ -1802,7 +1846,6 @@ impl Shell {
         let model_label = model.map(|m| split_provider(m.current_name()).0.to_owned());
         let effort_label = effort.map(|e| e.current_name().to_owned());
         let menu_open = self.menu;
-        let _ = window;
 
         let attachments = div()
             .flex()
@@ -1914,6 +1957,23 @@ impl Shell {
                 shell.attach_paths(paths.paths().to_vec(), cx)
             }))
             .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(p.card))
+            .child({
+                // Records where the composer is painted, for the popovers that open beside it.
+                let cell = self.composer_bounds.clone();
+                canvas(
+                    move |bounds, window, _| {
+                        if cell.get() != Some(bounds) {
+                            cell.set(Some(bounds));
+                            window.request_animation_frame();
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+            })
             .when(!session.attachments.is_empty(), |c| c.child(attachments))
             .child(div().px(px(4.)).child(self.draft.clone()))
             .child(
@@ -1972,20 +2032,39 @@ impl Shell {
                     .child(send),
             );
 
-        if let Some(menu) = menu_open {
-            let body = match menu {
-                Menu::Model => self.model_menu(cx),
-                Menu::Plus => self.plus_menu(cx),
+        if let Some(menu) = menu_open
+            && let Some(bounds) = self.composer_bounds.get()
+        {
+            let (body, want) = match menu {
+                Menu::Model => (self.model_menu(cx), self.model_menu_height()),
+                Menu::Plus => (self.plus_menu(cx), MENU_PAD + ROW_H),
+            };
+            // Above the composer when it fits, else below it, else capped and scrolling on the
+            // roomier side: the menu never covers the composer (src/glass.rs).
+            let (top, bottom) = (f32::from(bounds.top()), f32::from(bounds.bottom()));
+            let room = glass::place(top, bottom, f32::from(window.viewport_size().height), want);
+            let y = glass::edge_y(room, top, bottom);
+            // The model menu lines up with the picker at the composer's right, `+` with its left.
+            let (x, anchor) = match (menu, room.above) {
+                (Menu::Model, true) => (bounds.right(), gpui::Anchor::BottomRight),
+                (Menu::Model, false) => (bounds.right(), gpui::Anchor::TopRight),
+                (Menu::Plus, true) => (bounds.left(), gpui::Anchor::BottomLeft),
+                (Menu::Plus, false) => (bounds.left(), gpui::Anchor::TopLeft),
             };
             composer = composer.child(
                 deferred(
                     anchored()
-                        .anchor(if menu == Menu::Model { gpui::Anchor::BottomRight } else { gpui::Anchor::BottomLeft })
-                        .snap_to_window_with_margin(px(8.))
+                        .position(gpui::point(x, px(y)))
+                        .anchor(anchor)
+                        .snap_to_window_with_margin(px(glass::MARGIN))
                         .child(
-                            div()
+                            glass::surface(p, radius::MENU)
+                                .id("composer-menu")
                                 .occlude()
-                                .mb(px(6.))
+                                .min_w(px(220.))
+                                .max_w(px(320.))
+                                .max_h(px(room.max_h))
+                                .overflow_y_scroll()
                                 .on_mouse_down_out(cx.listener(|shell, _, _, cx| {
                                     shell.menu = None;
                                     cx.notify();
@@ -1996,7 +2075,7 @@ impl Shell {
                 .with_priority(1),
             );
         }
-        if let Some(popover) = self.mention_popover(Instant::now(), cx) {
+        if let Some(popover) = self.mention_popover(Instant::now(), window, cx) {
             composer = composer.child(popover);
         }
 
@@ -2017,21 +2096,23 @@ impl Shell {
             })
     }
 
+    /// The rows' column inside a composer menu; the glass container around it is drawn where
+    /// the menu opens.
     fn menu_shell(&self) -> Div {
-        let p = self.palette;
         div()
-            .min_w(px(240.))
-            .max_w(px(340.))
-            .p(px(6.))
+            .p(px(MENU_PAD / 2.))
             .flex()
             .flex_col()
-            .gap(px(1.))
-            .rounded(px(radius::MENU))
-            .bg(p.raised)
-            .border_1()
-            .border_color(p.border)
-            .shadow_lg()
             .text_size(px(text::UI))
+    }
+
+    /// The model menu's full height: a heading and a row per option, plus the padding.
+    fn model_menu_height(&self) -> f32 {
+        let session = self.session();
+        let groups = [session.pickers.model(), session.pickers.effort()];
+        let rows: usize = groups.iter().flatten().map(|option| option.options.len()).sum();
+        let headings = groups.iter().flatten().count();
+        MENU_PAD + 2. + headings as f32 * MENU_HEADING_H + rows as f32 * ROW_H
     }
 
     fn model_menu(&self, cx: &Context<Self>) -> Div {
@@ -2071,13 +2152,13 @@ impl Shell {
                 rows = rows.child(
                     div()
                         .id(ElementId::Name(format!("{}-{i}", option.id).into()))
-                        .h(px(32.))
+                        .h(px(ROW_H))
                         .flex_none()
                         .px(px(8.))
                         .flex()
                         .items_center()
                         .gap(px(8.))
-                        .rounded(px(8.))
+                        .rounded(px(7.))
                         .hover(|row| row.bg(p.hover))
                         .cursor_pointer()
                         .when(option.category == "model", |row| row.child(model_glyph(label, p)))
@@ -2117,12 +2198,12 @@ impl Shell {
         self.menu_shell().child(
             div()
                 .id("attach")
-                .h(px(32.))
+                .h(px(ROW_H))
                 .px(px(8.))
                 .flex()
                 .items_center()
-                .gap(px(10.))
-                .rounded(px(8.))
+                .gap(px(8.))
+                .rounded(px(7.))
                 .hover(|row| row.bg(p.hover))
                 .cursor_pointer()
                 .child(icon("paperclip", 15., p.muted))
@@ -2155,21 +2236,26 @@ impl Shell {
                     .flex_col()
                     .gap(px(14.))
                     .child(
-                        // The Prime Agent butterfly in flight over the welcome line, its wings
-                        // lined up with the text (the box leaves room for the bob and tilt).
+                        // The Prime Agent butterfly in flight, centred over the centred welcome
+                        // line (its box has the same room for the bob and tilt on every side,
+                        // so centring the box centres the mark).
                         div()
+                            .w_full()
                             .flex()
                             .flex_col()
+                            .items_center()
                             .gap(px(6.))
                             .mb(px(10.))
-                            .child(div().ml(px(4. - flight::LIFT_LIMIT)).child(splash::butterfly(
+                            .child(splash::butterfly(
                                 72.,
                                 if motion::reduced() { Pose::REST } else { self.flight.pose() },
                                 p.fg,
-                            )))
+                            ))
                             .child(
                                 div()
+                                    .w_full()
                                     .px(px(4.))
+                                    .text_center()
                                     .text_size(px(24.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .child(format!("What should we build in {folder}?")),
@@ -2649,7 +2735,9 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .px(px(10.))
+                    .pl(px(10.))
+                    // Room for the caption buttons over this pane's top-right corner.
+                    .pr(px(10. + if caption::custom() { caption::WIDTH } else { 0. }))
                     .child(
                         div().flex_1().child(
                             TabsEl::new(tabs)
@@ -3012,6 +3100,11 @@ impl Render for Shell {
             .when_some(self.settings.clone(), |root, settings| {
                 root.child(div().absolute().top_0().left_0().size_full().child(settings))
             })
+            // Windows: the app's own minimise / maximise / close, top-right over whichever bar
+            // is there (header or right pane), drawn last so they stay reachable.
+            .when(caption::custom(), |root| {
+                root.child(div().absolute().top_0().right_0().child(caption::controls(window, p)))
+            })
     }
 }
 
@@ -3205,9 +3298,10 @@ fn pane_note(p: Palette, glyph: &'static str, note: &str) -> Div {
 
 fn menu_heading(p: Palette, label: String) -> Div {
     div()
+        .h(px(MENU_HEADING_H))
+        .flex_none()
         .px(px(8.))
-        .pt(px(6.))
-        .pb(px(2.))
+        .pt(px(8.))
         .text_size(px(text::FOOTNOTE))
         .text_color(p.subtle)
         .child(label)

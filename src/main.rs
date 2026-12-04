@@ -4,10 +4,12 @@ use gpui::{App, AppContext as _, Bounds, KeyBinding, TitlebarOptions, WindowBoun
 
 mod agent;
 mod assets;
+mod caption;
 mod clock;
 mod config;
 mod conversation;
 mod flight;
+mod glass;
 mod input;
 mod markdown;
 mod mention;
@@ -59,6 +61,9 @@ fn main() {
                 WindowOptions {
                     titlebar: Some(TitlebarOptions {
                         title: Some("Prime Agent Desktop".into()),
+                        // Windows: no OS caption strip; the shell draws its own caption buttons
+                        // in its top bar (src/caption.rs).
+                        appears_transparent: caption::custom(),
                         ..Default::default()
                     }),
                     window_bounds: Some(WindowBounds::Windowed(bounds)),

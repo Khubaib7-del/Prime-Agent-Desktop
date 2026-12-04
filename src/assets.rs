@@ -1,6 +1,6 @@
-//! App assets: Hugeicons stroke-rounded icons (MIT), the Prime Agent butterfly and the working
-//! pulse diamonds (embedded), with Oxyn's brand marks behind them so `brand/<id>.svg` keeps
-//! resolving for model logos.
+//! App assets: Hugeicons stroke-rounded icons (MIT), the Prime Agent butterfly, the working
+//! pulse diamonds and the window chrome (caption glyphs, glass grain), all embedded, with Oxyn's
+//! brand marks behind them so `brand/<id>.svg` keeps resolving for model logos.
 
 use std::borrow::Cow;
 
@@ -88,6 +88,12 @@ const BRAND: &[(&str, &[u8])] = &[
     ("brand/diamond.svg", include_bytes!("../assets/brand/diamond.svg")),
     ("brand/diamond-outline.svg", include_bytes!("../assets/brand/diamond-outline.svg")),
     ("brand/diamond-dot.svg", include_bytes!("../assets/brand/diamond-dot.svg")),
+    // Window chrome: the caption glyphs and the glass grain tile (src/caption.rs, src/glass.rs).
+    ("chrome/caption-minimize.svg", include_bytes!("../assets/chrome/caption-minimize.svg")),
+    ("chrome/caption-maximize.svg", include_bytes!("../assets/chrome/caption-maximize.svg")),
+    ("chrome/caption-restore.svg", include_bytes!("../assets/chrome/caption-restore.svg")),
+    ("chrome/caption-close.svg", include_bytes!("../assets/chrome/caption-close.svg")),
+    ("chrome/glass-noise.svg", include_bytes!("../assets/chrome/glass-noise.svg")),
 ];
 
 /// The butterfly's width over its height (the cropped mark's viewBox, 178 x 114).

@@ -1,0 +1,5 @@
+<!-- Window control: restore. Two soft-cornered squares, 10 px grid, 1 px stroke. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 10 10" fill="none">
+  <rect x="0.5" y="2.5" width="7" height="7" rx="1.25" stroke="currentColor" stroke-width="1" />
+  <path d="M2.5 0.5H8C8.82843 0.5 9.5 1.17157 9.5 2V7.5" stroke="currentColor" stroke-linecap="round" stroke-width="1" />
+</svg>

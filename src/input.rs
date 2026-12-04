@@ -246,6 +246,13 @@ impl PromptInput {
     }
 
     /// Focus handle.
+    /// Window x of the character at byte `offset` as last painted (the `@` popover opens
+    /// there), or `None` before the first paint.
+    pub fn x_of(&self, offset: usize) -> Option<Pixels> {
+        let bounds = self.bounds?;
+        Some(bounds.left() + self.position_for(offset.min(self.buf.text.len()))?.x)
+    }
+
     pub fn focus_handle(&self) -> &FocusHandle {
         &self.focus
     }
