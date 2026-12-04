@@ -23,7 +23,7 @@ Every feature section has the same five parts:
 ## 0.1 Pinned sources
 
 | Source | Revision | Notes |
-| --- | --- | --- |
+| ---------------------- | ---------------------------- | -------------------------------------------------- |
 | Prime Agent Desktop `main` | `b4087a6` (merge of PR #11, subagents panel) | All `file:line` references are to this commit unless marked otherwise. |
 | Desktop branch `ci/release-v1` | `4d5b2c8` | Release workflow, Inno Setup installer, engine discovery fix (not merged yet). |
 | Desktop branch `m6/subagents-panel` | `4a4f15b` | Already merged into `main`. |
@@ -157,7 +157,7 @@ Read from `crates/pa-daemon/src/acp/` at `3b8f40e`.
 ## 2.1 Methods the agent serves
 
 | Method | Where | Notes |
-| --- | --- | --- |
+| ---------------------- | -------------------------- | ---------------------------------------------------- |
 | `initialize` | `daemon.rs:1174`, result `types.rs:478-503` | `protocolVersion: 1`; `loadSession: true`; `promptCapabilities {image, embeddedContext}`; `mcpCapabilities {http: true}`; `sessionCapabilities {close: {}, list: {}}`; `_meta.steering.supported: true`. |
 | `session/new` | `daemon.rs:1177`, `1241` | Takes `cwd`, `mcpServers` (HTTP servers are accepted and resolved, `daemon.rs:1308`). Returns `sessionId` and `configOptions`. |
 | `session/load` | `sessions.rs:115` | Replays history as updates, then answers. |
@@ -186,7 +186,7 @@ Read from `crates/pa-daemon/src/acp/` at `3b8f40e`.
 ## 2.4 Verified findings (carried over from the lost run, re-checked)
 
 | # | Finding | Evidence |
-| --- | --- | --- |
+| ---- | ------------------------------------------------------------------ | ------------------------------ |
 | F1 | Prime Agent never sends `session/request_permission`; tools run unasked. The desktop's approval card (`src/shell.rs:563-567`, `src/agent.rs:361-372`) can never fire against the real engine. | No occurrence in `pa-daemon`, `pa-core`, `pa-cli`, `pa-ai`. |
 | F2 | ACP drops a subagent's task label, duration, depth, tool count and tokens. The daemon event carries `label` and `durationMs` (test fixture `wire_events.rs:699-712`), but the mapping (`wire_events.rs:292-325`) copies only `id`, `sessionName`, `status`, `model`, `error`, sets `depth: None` and reads a `tokenCount` the snapshot does not carry. `toolUseCount`/`progressNote` stay internal. | `wire_events.rs:292-325`; `docs/subagents.md` "What it does not send". |
 | F3 | Python-cell diffs collapse to a count (`diffCount`). | `wire_events.rs:487-500`. |
@@ -369,7 +369,7 @@ pub enum PermissionOutcome { Selected(String), Cancelled }
    provider's own endpoint and never adds a model the endpoint did not return:
 
    | Provider | Request | Category source |
-   | --- | --- | --- |
+   | -------------- | ---------------------------------------------- | ---------------------------------------- |
    | SubQ | `GET https://api.subq.ai/v1/models` (public; any key) | ids; `subq-savant-*` = chat+reasoning; `subq-snap-*` listed but marked "not usable by Prime Agent" (Decisions API) |
    | OpenAI | `GET https://api.openai.com/v1/models` | ids only: category from the name, flagged `source: name` |
    | Anthropic | `GET https://api.anthropic.com/v1/models?limit=100` (`x-api-key`, `anthropic-version: 2023-06-01`), follow `has_more`/`last_id` | all chat; `display_name` used as name |
@@ -495,7 +495,7 @@ walk honouring `.gitignore`, capped at 50,000 entries and a 4 s budget, skipping
 embedded `resource` blocks up to 256 KB each and 1 MB per prompt (`src/mention.rs:34-38`).
 
 **Prime Agent today.** Nothing file-related is exposed to the client beyond `locations[]` on tool
-calls. The agent reads and writes files itself (F2.2: no `fs/*` client calls).
+calls. The agent reads and writes files itself (section 2.2: no `fs/*` client calls).
 
 **Backend work.**
 
@@ -973,7 +973,7 @@ working. Each is advertised in `initialize` `_meta["ai.primeintellect.prime-agen
 so the desktop can light features up only when present. The desktop must work without any of them.
 
 | ID | Change | Unblocks |
-| --- | --- | --- |
+| ----- | ----------------------------------------------------------------- | ------------------------------ |
 | U1 | Send `session/request_permission` for mutating tools, governed by a `permission_mode` config option | Approvals (3.2), blocking hooks (3.12) |
 | U2 | Fill the subagent row: `label`, `durationMs`, `parentId`, `depth`, `toolUseCount`, `progressNote`, `tokenCount`; periodic rows while running; child tool calls tagged with `subagentId` | Subagents and swarm (3.4) |
 | U3 | `_session/subagent_cancel` over the existing `cancel_rlm_child` | Stop a child (3.4) |
@@ -1073,7 +1073,7 @@ Replace (or accompany) `diffCount` with standard content items on the cell's `to
 # 5. Open decisions for Khubaib
 
 | ID | Decision | Options | Recommendation |
-| --- | --- | --- | --- |
+| ----- | ---------------------- | -------------------------------------- | ----------------------------------- |
 | D1 | Code signing | Buy an OV/EV certificate or Azure Trusted Signing; or ship unsigned with SHA256SUMS | Ship v1 unsigned, plan Trusted Signing before wider release (SmartScreen warnings otherwise). |
 | D2 | Plan limits for MCP servers, plugins, skills | Numbers per plan, and where plans come from (bundled `limits.json`, signed remote file, account API) | Keep `None` everywhere until decided; the code path and tests exist either way. |
 | D3 | Engine precedence | Bundled engine first (tested) vs the user's installed engine first (newer) | Bundled first, with a "Prefer my installed Prime Agent" setting. |
@@ -1092,7 +1092,7 @@ contracts in this document are the meeting point). Each PR description lists whi
 adds or changes.
 
 | Order | PR | Contents | Depends on |
-| --- | --- | --- | --- |
+| ------- | -------------------- | ------------------------------------------------------------ | ------------- |
 | P0-1 | `crates/pad-core` | Cargo workspace; move GPUI-free modules (section 1.1) with no behaviour change; `cargo test -p pad-core` in CI; app compiles against it. | none |
 | P0-2 | Engine discovery fix | Port `ci/release-v1` discovery and bundled-uv PATH into `pad-core::engine`; launcher parsing; `PRIME_AGENT_CODING_AGENT_DIR` on the child; stderr ring buffer. | P0-1 |
 | P0-3 | ACP client rewrite + fake engine | Typed `AcpEvent`/`SessionHandle`, request table, load replay, list, close-with-wait, full tool content, permission path kept; `crates/pad-fake-engine`; lifecycle and streaming tests (3.1, 3.2). | P0-1 |
@@ -1118,7 +1118,7 @@ adds or changes.
 `crates/pad-fake-engine` is a small test-only binary that speaks ACP over stdio from a script, so
 every acceptance test runs on `windows-latest` without Prime Agent, network or keys.
 
-```jsonl
+```json
 {"expect":{"method":"initialize"},"reply":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true,"embeddedContext":true},"sessionCapabilities":{"close":{},"list":{}}},"agentInfo":{"name":"prime-agent","title":"Prime Agent","version":"fake"},"_meta":{"steering":{"supported":true}}}}
 {"expect":{"method":"session/new"},"reply":{"sessionId":"acp-1","configOptions":[]}}
 {"expect":{"method":"session/prompt"},"hold":true}
