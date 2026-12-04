@@ -30,15 +30,3 @@ keyring = { version = "3", default-features = false, features = ["windows-native
 
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3.0"
-
-# gpui_windows compiles its DirectX shaders at run time from its own source path in debug
-# builds, so a debug exe only starts on the machine that built it ("Creating DirectX render
-# pipelines: The system cannot find the path specified"). Turning debug assertions off for
-# that one crate makes its build script precompile the shaders into the exe, so the CI
-# artifact runs anywhere.
-[profile.dev.package.gpui_windows]
-debug-assertions = false
-
-# Its build script decides with its own cfg(debug_assertions), so build scripts need the same.
-[profile.dev.build-override]
-debug-assertions = false
