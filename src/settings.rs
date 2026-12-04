@@ -1123,7 +1123,7 @@ impl SettingsView {
                         p,
                         false,
                         "Protocol",
-                        "Each session starts `prime-agent --mode acp` in its folder and talks Agent Client Protocol over stdio.".into(),
+                        "Each session starts prime-agent --mode acp in its folder and talks Agent Client Protocol over stdio.".into(),
                         value_text(p, "ACP").into_any_element(),
                     ))
                     .child(setting_row(
