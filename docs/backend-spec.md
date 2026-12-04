@@ -652,8 +652,8 @@ pub struct SkillInfo { pub name: String, pub description: String, pub scope: Sco
 **Current state.** `session/new` always sends `"mcpServers": []` (`src/agent.rs:414-415`). Brand
 art for MCP exists (`src/brands.rs:52-63`); nothing else.
 
-**Prime Agent today.** ACP accepts HTTP MCP servers per session (`mcpCapabilities.http: true`,
-resolved in `daemon.rs:1308`, `1574-1585`, `acp/mcp.rs`) and pushes changes with the internal
+**Prime Agent today.** ACP accepts MCP servers per session: HTTP (`mcpCapabilities.http: true`) and
+stdio, resolved in `daemon.rs:1308`, `1574-1585` and `acp/mcp.rs:112-280`, and pushes changes with the internal
 `replace_acp_mcp_servers` command. Globally configured servers live in `settings.json`
 `mcp_servers` with catalog sources (`mcp_catalog_sources`) and OAuth/static-token connection
 records (`pa-core/src/mcp/`, daemon `get_mcp_connections`, `set_mcp_static_token`,
@@ -663,13 +663,16 @@ records (`pa-core/src/mcp/`, daemon `get_mcp_connections`, `set_mcp_static_token
 **Backend work.**
 
 1. Registry in `%LOCALAPPDATA%\Prime Agent Desktop\mcp.json` (non-secret): name, URL, transport
-   (HTTP only for per-session ACP injection), enabled, scope (all sessions or one workspace).
+   (`http` or `stdio`), enabled, scope (all sessions or one workspace).
    Tokens go to Credential Manager as `Prime Agent Desktop/mcp/<name>` and are sent only in the
    `headers` of the `mcpServers` entry at `session/new`/`session/load`.
 2. Read-only view of the engine's own `settings.json` `mcp_servers` so the user sees both, labelled
    "configured in Prime Agent".
-3. stdio servers: ACP `mcpServers` also allows `{name, command, args, env}`, but Prime Agent
-   advertises only `http`; do not send stdio entries until it advertises stdio.
+3. stdio servers: the adapter also accepts stdio entries `{name, command, args, env}` and runs
+   them with the session `cwd` (`acp/mcp.rs:140-266`); `sse` and `acp` transports are rejected
+   with "uses unsupported ... transport", which fails `session/new`. So the registry offers HTTP
+   and stdio only, validates before sending, and passes stdio secrets through `env` read from
+   Credential Manager at spawn time.
 4. Health check: `initialize` + `tools/list` against the server from the app (HTTP, 10 s), showing
    tool count; this is the app's own measurement.
 5. **Plan limits (numbers undecided).** A `Limits` provider with no hard-coded numbers:
@@ -697,5 +700,130 @@ pub enum EnableError { LimitReached { limit: u32, current: u32 }, Invalid(String
 
 **Acceptance tests.** `session_new_carries_enabled_servers_only`,
 `token_only_in_headers_never_on_disk` (scan `%LOCALAPPDATA%` tree), `limit_enforced_in_backend`
-(injected limit 2, third enable fails), `no_limits_means_unlimited`, `stdio_not_sent_without_capability`,
+(injected limit 2, third enable fails), `no_limits_means_unlimited`, `sse_rejected_before_session_new`,
 `health_check_against_local_mock_server`.
+
+## 3.12 Hooks
+
+**Current state.** None.
+
+**Prime Agent today.** There is no user hook system in Prime Agent at `3b8f40e`: no `hooks` key in
+`settings.json` (`pa-core/src/settings/types.rs`), and `grep -rn '"hooks"'` finds only provider
+stream hooks in `pa-ai`. Because the engine never asks for permission (F1), the app cannot run a
+blocking "before tool" hook today.
+
+**Backend work.**
+
+1. App-side, **observing** hooks only: run a user command on `turn_ended`, `turn_failed`,
+   `tool_completed` (by kind), `subagent_finished`, `session_opened`. The command gets a JSON
+   payload on stdin built from the real frames (never secrets), runs with a 60 s timeout, no shell
+   by default (`program` + `args`), in the workspace, with its output captured to the hook log.
+2. Blocking hooks (`before_tool` that can deny) are specified but disabled until U1 lands: the hook
+   decides the permission answer (`allow_once`/`reject_once`) and the UI shows which hook decided.
+3. Hooks are stored per scope (global, workspace) in `hooks.json`; a workspace hook needs a
+   one-time trust confirmation per workspace (it runs code from a cloned repo).
+
+**Contracts.**
+
+```json
+// %LOCALAPPDATA%\Prime Agent Desktop\hooks.json
+{"hooks":[{"id":"notify-done","event":"turn_ended","program":"pwsh.exe",
+  "args":["-NoProfile","-File","C:\\Users\\me\\hooks\\done.ps1"],"timeoutMs":60000,"enabled":true}]}
+// stdin payload
+{"event":"turn_ended","sessionId":"acp-1","cwd":"C:\\work\\repo","stopReason":"end_turn",
+ "turn":4,"changedFiles":["src/lib.rs"]}
+```
+
+**Acceptance tests.** `hook_runs_on_turn_end_with_payload`, `hook_timeout_kills_process`,
+`workspace_hook_requires_trust`, `payload_contains_no_secret` (scan against stored keys),
+`blocking_hook_inactive_without_permission_capability`.
+
+## 3.13 Agents editor
+
+**Current state.** None.
+
+**Prime Agent today.** "Agent" instructions come from context files: the global
+`<agentDir>/AGENTS.md` first, then the ancestor chain of the workspace, root-most first, each folder
+taking the first of `AGENTS.md`, `AGENTS.MD`, `CLAUDE.md`, `CLAUDE.MD`
+(`pa-core/src/resources/mod.rs:15-60`). `SYSTEM.md` in `<agentDir>` or `<cwd>/.prime/agent/`
+replaces or appends the system prompt (`pa-core/src/prompts/system_prompt.rs:84`, tests in
+`resources/mod.rs:380-390`). Prime Agent has no named agent profiles; subagents take a prompt and
+an optional `model` in `rlm.spawn`. The harness also keeps `subagent` refinement entries
+(`pa-core/src/refinement/mod.rs:10`).
+
+**Backend work.**
+
+1. Resolve and list exactly the files the engine will load for a workspace, in the engine's order,
+   with which one wins in each folder, so the editor never edits a file the engine ignores.
+2. Edit with atomic write (`write_atomic`, `src/providers.rs:300`) and an on-disk backup of the
+   previous version; show "applies to new sessions".
+3. Read-only listing of harness `subagent` entries (format owned by Prime Agent; do not write them
+   until Prime Agent documents the format, decision D7).
+
+**Contracts.** `pub struct ContextFileInfo { pub path: PathBuf, pub scope: Scope, pub kind:
+ContextKind /* Agents | Claude | System */, pub active: bool, pub shadowed_by: Option<PathBuf> }`.
+
+**Acceptance tests.** `resolution_order_matches_engine` (fixture tree with AGENTS.md and
+CLAUDE.md in the same folder: AGENTS.md wins), `global_first_then_root_to_leaf`,
+`edit_is_atomic_with_backup`.
+
+## 3.14 Memory
+
+**Current state.** None.
+
+**Prime Agent today.** Memory is part of the continual "harness": refinement entries of kinds
+`prompt, memory, skill, subagent, factory` stored under `<agentDir>/harness` (global) and a local
+harness dir, with `refinement_history.jsonl` (`pa-core/src/refinement/mod.rs:9-40`). Entries are
+created by refinement runs (`auto_refine`, `harness_refinements` settings; daemon `refine`
+command). None of this is on ACP.
+
+**Backend work.**
+
+1. A read-only Memory page from the harness files: list `memory` entries (title, content, scope,
+   updated), and the refinement history.
+2. Delete/edit only after decision D7 (the harness format is Prime Agent's; writing it from the app
+   risks corrupting state). Prefer upstream U8 (`_harness/list|update|delete` over ACP).
+3. Toggle `auto_refine.enabled` through the settings store (section 3.16), which is a safe key.
+
+**Contracts.** `pub struct MemoryEntry { pub id: String, pub title: String, pub content: String,
+pub scope: Scope, pub updated_at: Option<SystemTime> }`.
+
+**Acceptance tests.** `reads_memory_entries_from_fixture_harness`, `unknown_kinds_ignored`,
+`no_write_without_capability`.
+
+## 3.15 Checkpoints
+
+**Current state.** None.
+
+**Prime Agent today.** The session tree, `fork`, `navigate_tree`, `restore_actions` and
+`restore_next_turn` exist as daemon commands (`pa-daemon/src/protocol.rs`), not on ACP. They
+restore conversation state, not the user's files.
+
+**Backend work.** A shadow Git store owned by the app, independent of the user's repository:
+
+1. Location: `%LOCALAPPDATA%\Prime Agent Desktop\checkpoints\<workspace-hash>.git` (bare), with
+   `core.worktree` pointed at the workspace only for the duration of a command, and the workspace's
+   `.gitignore` plus the always-skip list from `src/mention.rs:40` applied. Never touches the user's
+   `.git`, index or stash.
+2. Snapshot at turn start and turn end (and before an Undo). A snapshot is a commit of the full
+   tree; unchanged files cost nothing. Large files (> 10 MB) are recorded as skipped.
+3. Restore a checkpoint: preview the file list, then write files back with the same "still
+   matches" rule as Undo. Restoring files does not rewind the conversation; rewinding the
+   conversation needs U5.
+4. Retention: keep the last 50 turns per workspace or 2 GB, whichever first; prune with `git gc`.
+5. Implementation: shell out to `git.exe` (already required by Review) or `gix`; decision D5.
+
+**Contracts.**
+
+```rust
+pub struct Checkpoint { pub id: CheckpointId /* commit sha */, pub session_id: String,
+    pub turn: u32, pub phase: Phase /* TurnStart | TurnEnd | BeforeUndo */, pub at: SystemTime,
+    pub skipped: Vec<String> }
+pub fn snapshot(ws: &Path, label: CheckpointLabel) -> io::Result<Checkpoint>;
+pub fn diff(a: &CheckpointId, b: &CheckpointId) -> io::Result<Vec<FileChange>>;
+pub fn restore(ws: &Path, to: &CheckpointId, only: Option<&[String]>) -> io::Result<UndoResult>;
+```
+
+**Acceptance tests.** `snapshot_ignores_gitignored`, `user_repo_untouched` (compare `.git`
+before/after), `restore_round_trip_binary_and_crlf`, `large_file_skipped_and_reported`,
+`retention_prunes_oldest`, `works_in_non_git_folder`, `paths_with_unicode_and_spaces`.
