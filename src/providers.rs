@@ -24,6 +24,7 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     brands,
+    model_catalog::{self, Model},
     secret::{KeyStore, Secret},
 };
 
@@ -187,6 +188,10 @@ pub struct ProviderSettings {
     /// Model ids: the custom endpoint's list, or the last list a connection test returned.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<String>,
+    /// Models the user switched away from their default (`model_catalog::default_enabled`):
+    /// `true` turns one on, `false` off.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub toggles: BTreeMap<String, bool>,
 }
 
 /// The model new sessions switch to once Prime Agent offers it.
@@ -254,20 +259,40 @@ impl ProvidersFile {
             .map(|url| url.trim().trim_end_matches('/').to_owned())
     }
 
-    /// Models to offer in the default-model picker, in order, without repeats.
+    /// Models to offer in the default-model picker, in order, without repeats or the ones the
+    /// user switched off.
     pub fn models(&self, spec: &ProviderSpec) -> Vec<String> {
+        let settings = self.settings(spec.id);
         let mut out: Vec<String> = Vec::new();
-        for id in spec
-            .suggested
-            .iter()
-            .map(|id| (*id).to_owned())
-            .chain(self.settings(spec.id).models)
-        {
-            if !id.is_empty() && !out.contains(&id) {
+        for id in spec.suggested.iter().map(|id| (*id).to_owned()).chain(settings.models.iter().cloned()) {
+            if !id.is_empty() && !out.contains(&id) && settings.toggles.get(&id) != Some(&false) {
                 out.push(id);
             }
         }
         out
+    }
+
+    /// Whether `model` is switched on for `provider` (the user's choice, else its default).
+    pub fn model_enabled(&self, provider: &str, model: &Model) -> bool {
+        self.providers
+            .get(provider)
+            .and_then(|settings| settings.toggles.get(&model.id).copied())
+            .unwrap_or_else(|| model_catalog::default_enabled(model))
+    }
+
+    /// Switches `model` on or off; a choice equal to the default is not stored.
+    pub fn set_model_enabled(&mut self, provider: &str, model: &Model, on: bool) {
+        let toggles = &mut self.settings_mut(provider).toggles;
+        if on == model_catalog::default_enabled(model) {
+            toggles.remove(&model.id);
+        } else {
+            toggles.insert(model.id.clone(), on);
+        }
+    }
+
+    /// The user switched this model off (the composer's model menu leaves it out).
+    pub fn model_switched_off(&self, provider: &str, model: &str) -> bool {
+        self.providers.get(provider).is_some_and(|settings| settings.toggles.get(model) == Some(&false))
     }
 
     /// Remembers the models a test listed (the custom endpoint keeps its own typed list).
@@ -757,5 +782,27 @@ mod tests {
         let mut file = ProvidersFile::default();
         file.remember_models("openrouter", (0..1000).map(|i| format!("m{i}")).collect());
         assert_eq!(file.settings("openrouter").models.len(), MODEL_CAP);
+    }
+
+    #[test]
+    fn model_toggles_store_only_departures_from_the_default() {
+        let models = model_catalog::parse(r#"{"data":[{"id":"gpt-4.1"},{"id":"whisper-1"}]}"#).unwrap();
+        let (chat, audio) = (&models[0], &models[1]);
+        let mut file = ProvidersFile::default();
+        assert!(file.model_enabled("openai", chat) && !file.model_enabled("openai", audio));
+        file.set_model_enabled("openai", chat, false);
+        file.set_model_enabled("openai", audio, true);
+        assert!(!file.model_enabled("openai", chat) && file.model_enabled("openai", audio));
+        assert!(file.model_switched_off("openai", "gpt-4.1"));
+        assert!(!file.model_switched_off("openai", "whisper-1"));
+        // Switched off models leave the default-model picker.
+        file.remember_models("openai", vec!["gpt-4.1".into(), "gpt-5".into()]);
+        assert_eq!(file.models(spec("openai").unwrap()), ["gpt-5"]);
+        // Back to the default: nothing stored.
+        file.set_model_enabled("openai", chat, true);
+        file.set_model_enabled("openai", audio, false);
+        assert!(file.settings("openai").toggles.is_empty());
+        let text = serde_json::to_string(&file).unwrap();
+        assert!(!text.contains("toggles"), "{text}");
     }
 }

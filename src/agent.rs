@@ -180,6 +180,12 @@ impl Drop for Engine {
     }
 }
 
+/// The Prime Agent executable the app starts (`PRIME_AGENT_PATH`, else `prime-agent.exe` beside
+/// the app, else the bare name, looked up on PATH): Settings > Connection shows it.
+pub fn executable_path() -> PathBuf {
+    executable()
+}
+
 fn executable() -> PathBuf {
     if let Some(path) = env::var_os("PRIME_AGENT_PATH").filter(|path| !path.is_empty()) {
         return path.into();

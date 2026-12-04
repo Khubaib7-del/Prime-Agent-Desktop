@@ -263,7 +263,8 @@ pub fn by_name(id: &str) -> Category {
         Category::Embedding
     } else if any(&["moderation", "guard"]) {
         Category::Moderation
-    } else if any(&["rerank"]) {
+    } else if any(&["rerank", "subq-snap"]) {
+        // (SubQ Snap is SubQ's Decisions API, not Chat Completions: docs.subq.ai.)
         Category::Other
     } else if any(&["dall-e", "gpt-image", "imagen", "flux", "stable-diffusion", "sdxl", "image-gen", "-image"]) {
         Category::Image
@@ -459,7 +460,9 @@ mod tests {
         );
         assert_eq!(find(&models, "subq-savant-1.4").name.as_deref(), Some("SubQ Savant 1.4"));
         assert_eq!(find(&models, "subq-savant-latest").category, Category::Reasoning);
-        assert_eq!(find(&models, "subq-snap-1.2").category, Category::Chat);
+        let snap = find(&models, "subq-snap-1.2");
+        assert_eq!(snap.category, Category::Other);
+        assert!(!default_enabled(snap));
     }
 
     #[test]

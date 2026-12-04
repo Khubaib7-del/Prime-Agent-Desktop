@@ -20,6 +20,7 @@ mod motion;
 mod palette;
 mod pane_tabs;
 mod provider_test;
+mod prefs;
 mod providers;
 mod secret;
 mod secret_input;
