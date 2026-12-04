@@ -1,10 +1,12 @@
 name: release
 # Pushing a tag vX.Y.Z builds the Windows packages and publishes them as a GitHub Release.
 # Run it by hand (workflow_dispatch) on any branch to build the same packages as workflow
-# artifacts only; publishing also needs publish=true and a tag ref.
+# artifacts only; publishing also needs publish=true and a tag ref. Pushes to ci/release-*
+# branches build the packages without publishing, to try changes to this workflow.
 on:
   push:
     tags: ["v*"]
+    branches: ["ci/release-*"]
   workflow_dispatch:
     inputs:
       publish:
