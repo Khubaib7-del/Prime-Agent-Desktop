@@ -456,16 +456,19 @@ pub struct Subagent { pub id: String, pub session_name: Option<String>, pub stat
 **Current state.** None. A message typed while a turn runs is dropped (`src/agent.rs:327`).
 
 **Prime Agent today.** Steering: `_session/steering {sessionId, prompt:[{type:"text",text}],
-messageId}`, admitted only while the turn is busy, deduplicated by `messageId`, conflicting text
-for the same id rejected (`daemon.rs:1632-1712`, test at `2635-2725`). Side chat: the daemon can
+messageId}`, admitted only while the turn is busy (and not cancelled), deduplicated by `messageId`,
+conflicting text for the same id rejected (`daemon.rs:1632-1712`, test at `2635-2725`). Side chat: the daemon can
 `start_side_question`/`abort_side_question` and streams a side answer with no effect on the main
 transcript (`pa-core/src/session_engine/side_question.rs`), but ACP has no method for it (F4).
 
 **Backend work.**
 
-1. `SessionHandle::steer(message_id, text)`: generate a UUID `messageId`; on an "idle" answer
-   (`_meta.steering.idleBehavior: "promptRequired"` in the test), send it as a normal
-   `session/prompt` instead. Retries reuse the same id.
+1. `SessionHandle::steer(message_id, text)`: generate a UUID `messageId` and send
+   `_session/steering` with `_meta.steering.idleBehavior: "promptRequired"`. The receipt is
+   `{"outcome":"injected"}` (delivered into the running turn) or
+   `{"outcome":"promptRequired","reason":"noRunningTurn"}` (the turn ended first): then send the
+   same text as a normal `session/prompt`. Retries reuse the same id; the same id with different
+   text is `-32602` (`daemon.rs:1665-1711`).
 2. Steering is text only (the extension rejects non-text blocks): attachments in a steer are
    refused before sending with a clear message.
 3. Side chat: implement against U4 when `initialize._meta` advertises `sideQuestion.supported`.
@@ -481,3 +484,218 @@ transcript (`pa-core/src/session_engine/side_question.rs`), but ACP has no metho
 **Acceptance tests.** `steer_while_busy_is_accepted`, `steer_when_idle_falls_back_to_prompt`,
 `steer_retry_reuses_message_id`, `steer_with_image_refused_locally`,
 `side_chat_hidden_without_capability`.
+
+## 3.6 Files
+
+**Current state.** The Files tab (`TabKind::Files`, `src/pane_tabs.rs:28-29`) lists the workspace
+from the mention index (`src/mention.rs:67-160`: `git ls-files` so `.gitignore` applies, else a
+walk honouring `.gitignore`, capped at 50,000 entries and a 4 s budget, skipping `.git`,
+`node_modules`, `target`, `.venv`). Indexes are cached per root and rebuilt when stale
+(`src/shell.rs:1500-1510`). Clicking a file mentions it in the composer. Mentions are sent as
+embedded `resource` blocks up to 256 KB each and 1 MB per prompt (`src/mention.rs:34-38`).
+
+**Prime Agent today.** Nothing file-related is exposed to the client beyond `locations[]` on tool
+calls. The agent reads and writes files itself (F2.2: no `fs/*` client calls).
+
+**Backend work.**
+
+1. `pad-core::workspace::files`: the index (moved), plus a file watcher (`notify` crate,
+   `ReadDirectoryChangesW`) that applies create/delete/rename incrementally and debounces 200 ms.
+2. "Touched by the agent": every `ToolLocation.path` seen in the session, with the last tool kind
+   (read/edit/delete/move), so the tab can badge files the agent read or changed. Source: tool
+   frames only.
+3. Preview: read-only UTF-8 text up to 1 MB with a binary check (NUL in the first 8 KB); images by
+   extension; anything else shows size and "Open externally" (`ShellExecuteW`).
+4. All paths are canonicalised and must stay under the workspace root (reject `..` and symlink
+   escapes) before any read.
+
+**Contracts.**
+
+```rust
+pub struct FileEntry { pub rel_path: String, pub is_dir: bool, pub size: Option<u64>,
+                       pub agent_touch: Option<ToolKind> }
+pub enum FileEvent { Added(String), Removed(String), Renamed { from: String, to: String }, Reindexed }
+pub enum Preview { Text { text: String, truncated: bool }, Image { path: PathBuf }, Binary { size: u64 } }
+```
+
+**Acceptance tests.** `index_respects_gitignore` (temp git repo), `watcher_sees_create_and_rename`
+(Windows temp dir, 2 s budget), `preview_rejects_path_escape`, `binary_detection`,
+`agent_touch_from_tool_locations`.
+
+## 3.7 Terminal
+
+**Current state.** Listed but not available (`TabKind::Terminal`, `src/pane_tabs.rs:94-101`
+returns false for it; "the pane never shows a stand-in terminal").
+
+**Prime Agent today.** The agent runs commands inside its worker (`bash`, Python cells). It does not
+use ACP `terminal/*`. The daemon has persistent shells and kernel bash listing/tailing
+(`list_persistent_shells`, `tail_persistent_shell`, `list_kernel_bash`, `tail_kernel_bash` in
+`pa-daemon/src/protocol.rs`) that ACP does not expose.
+
+**Backend work.**
+
+1. A **user terminal**: ConPTY through `portable-pty`, one per tab, starting in the session's
+   workspace with the user's default shell (`%COMSPEC%`, or `pwsh.exe` when present; a setting).
+   Output to the UI as raw bytes; a VT parser (`vte`/`alacritty_terminal`) lives in the UI layer or
+   a `pad-core::terminal::screen` model. Resize, kill on tab close, kill all on exit.
+2. The user terminal never gets provider keys in its environment.
+3. **Agent command output** stays in tool rows (execute kind). Mirroring the agent's own shells into
+   the Terminal tab requires U6 (persistent shell tail over ACP); until then the tab is for the
+   user only and says so.
+4. Optional later: implement ACP client `terminal/*` if Prime Agent ever advertises it.
+
+**Contracts.**
+
+```rust
+pub struct TerminalId(u32);
+pub fn spawn(cwd: &Path, shell: ShellChoice, size: PtySize) -> io::Result<(TerminalId, Receiver<Vec<u8>>)>;
+pub fn write(id: TerminalId, bytes: &[u8]) -> io::Result<()>;
+pub fn resize(id: TerminalId, size: PtySize) -> io::Result<()>;
+pub fn kill(id: TerminalId);
+```
+
+**Acceptance tests (Windows only).** `conpty_echo` (spawn `cmd.exe /c echo hi`, read `hi`),
+`resize_does_not_panic`, `kill_reaps_child` (process gone within 2 s), `env_has_no_provider_keys`.
+
+## 3.8 Review and Undo (diffs)
+
+**Current state.** The Review tab reads Git status (staged, unstaged, untracked) and per-file
+diffs with `git.exe` (`src/workspace.rs:92-260`, diffs capped at 96 KB, `DIFF_LIMIT` line 16;
+`git_executable` line 185). It refreshes when the tab is visible (`src/shell.rs:966-980`). No
+undo.
+
+**Prime Agent today.** Edits arrive as `edit`-kind tool calls with `locations`; Python-cell changes
+only as `diffCount` (F3). No ACP `diff` content. The daemon has `restore_actions` /
+`restore_next_turn` and session tree navigation internally, none on ACP.
+
+**Backend work.**
+
+1. Per-turn change sets from the app's own checkpoints (section 3.15): at turn start snapshot, at
+   turn end snapshot, diff the two. This attributes changes to a turn without trusting the agent's
+   report and covers Python-cell edits.
+2. **Undo a turn** = restore the files changed between the two snapshots to their pre-turn
+   content, only if each file still matches its post-turn content; otherwise list conflicts and
+   change nothing. Undo is itself recorded so it can be redone.
+3. Per-file and per-hunk revert in the working tree (`git apply -R` of the selected hunk on a temp
+   patch, or a pure-Rust patch apply), with the same "still matches" check.
+4. Keep the Git working-tree view as is for repositories; for non-Git folders, use checkpoints only.
+
+**Contracts.**
+
+```rust
+pub struct TurnChanges { pub turn: u32, pub before: CheckpointId, pub after: CheckpointId,
+                         pub files: Vec<FileChange> }
+pub struct FileChange { pub path: String, pub status: ChangeKind /* Added|Modified|Deleted|Renamed */,
+                        pub additions: u32, pub deletions: u32, pub binary: bool }
+pub enum UndoResult { Applied { files: Vec<String> }, Conflicts { files: Vec<String> } }
+```
+
+**Acceptance tests.** `turn_changes_include_python_cell_edits` (fake engine turn that writes a file
+outside any tool frame), `undo_restores_pre_turn_bytes`, `undo_refuses_on_later_user_edit`,
+`hunk_revert_round_trip`, `non_git_folder_supported`, CRLF preserved byte for byte.
+
+## 3.9 Browser tabs
+
+**Current state.** Listed, not available (`TabKind::Browser`, `src/pane_tabs.rs:32`, `94-101`).
+
+**Prime Agent today.** Web access happens inside the worker (`fetch`, web search settings
+`web_search_provider` in `pa-core/src/settings/types.rs`). Tool frames carry the URL in
+`rawInput`; no browser control is exposed.
+
+**Backend work.** Decide first (open decision D4). The pure-Rust-friendly default:
+
+1. v1 "Browser" = the list of URLs the agent fetched this session (from `fetch`/web tool
+   `rawInput.url` and `locations`), each opening in the user's default browser
+   (`ShellExecuteW`), plus a user address bar that also opens externally. No embedded engine.
+2. Embedded pages (v2) would need WebView2 through `wry`/`webview2-com`. That pulls a system
+   component (Edge WebView2 runtime) and a non-GPUI child window; only with Khubaib's approval.
+
+**Contracts.** `pub struct VisitedUrl { pub url: Url, pub first_seen_turn: u32, pub tool_call_id: String }`.
+
+**Acceptance tests.** `urls_collected_from_fetch_tools`, `non_http_urls_ignored` (`file:`,
+`javascript:`), `open_external_uses_shell_execute` (mocked opener).
+
+## 3.10 Skills
+
+**Current state.** None in the app.
+
+**Prime Agent today.** Skills follow the Agent Skills layout: a folder with `SKILL.md`
+(frontmatter `name` <= 64 chars, `description` <= 1024 chars; `pa-core/src/skills/mod.rs:13-16`),
+optionally a Python package (`pyproject.toml`). Discovery: `<agentDir>/skills/`,
+`<cwd>/.prime/agent/skills/`, packages, and the `skills` list in `settings.json`
+(`pa-core/src/resources/mod.rs` tests at 443-620); bundled skills controlled by
+`enable_builtin_skills` / `bundled_skills`. Prompt templates live in `prompts/`. Skill state is
+read when a session starts (`reload` is a daemon command, not on ACP).
+
+**Backend work.**
+
+1. A skills store that lists global and project skills by scanning those folders with the same
+   rules (`SKILL.md` root stops recursion; `.gitignore`-style ignores), parses frontmatter, and
+   reports the same validation errors the engine would (name/description length, name must match
+   folder).
+2. Create, edit, enable/disable (via the `skills` list or moving into a `disabled/` folder:
+   decision D6), import from a folder or Git URL (clone into `<agentDir>/skills/<name>`).
+3. Changes apply to **new** sessions; the UI says so. Hot reload needs U7.
+
+**Contracts.**
+
+```rust
+pub struct SkillInfo { pub name: String, pub description: String, pub scope: Scope /* Global|Project */,
+    pub path: PathBuf, pub python: bool, pub enabled: bool, pub diagnostics: Vec<String> }
+```
+
+**Acceptance tests.** `discovers_global_and_project_skills`, `frontmatter_limits_match_engine`,
+`name_mismatch_reported`, `create_skill_writes_valid_skill_md`, `import_rejects_path_escape`.
+
+## 3.11 MCP servers and plugins manager (with plan limits)
+
+**Current state.** `session/new` always sends `"mcpServers": []` (`src/agent.rs:414-415`). Brand
+art for MCP exists (`src/brands.rs:52-63`); nothing else.
+
+**Prime Agent today.** ACP accepts HTTP MCP servers per session (`mcpCapabilities.http: true`,
+resolved in `daemon.rs:1308`, `1574-1585`, `acp/mcp.rs`) and pushes changes with the internal
+`replace_acp_mcp_servers` command. Globally configured servers live in `settings.json`
+`mcp_servers` with catalog sources (`mcp_catalog_sources`) and OAuth/static-token connection
+records (`pa-core/src/mcp/`, daemon `get_mcp_connections`, `set_mcp_static_token`,
+`remove_mcp_connection`). Packages (`packages`) are installed by the engine's package manager
+(`pa-core/src/packages/`: git and npm sources).
+
+**Backend work.**
+
+1. Registry in `%LOCALAPPDATA%\Prime Agent Desktop\mcp.json` (non-secret): name, URL, transport
+   (HTTP only for per-session ACP injection), enabled, scope (all sessions or one workspace).
+   Tokens go to Credential Manager as `Prime Agent Desktop/mcp/<name>` and are sent only in the
+   `headers` of the `mcpServers` entry at `session/new`/`session/load`.
+2. Read-only view of the engine's own `settings.json` `mcp_servers` so the user sees both, labelled
+   "configured in Prime Agent".
+3. stdio servers: ACP `mcpServers` also allows `{name, command, args, env}`, but Prime Agent
+   advertises only `http`; do not send stdio entries until it advertises stdio.
+4. Health check: `initialize` + `tools/list` against the server from the app (HTTP, 10 s), showing
+   tool count; this is the app's own measurement.
+5. **Plan limits (numbers undecided).** A `Limits` provider with no hard-coded numbers:
+   `max_enabled_mcp_servers`, `max_enabled_plugins`, `max_skills` as `Option<u32>` (None =
+   unlimited), loaded from a signed or bundled `limits.json` by plan (decision D2). Enforcement is
+   in the backend (enable call returns `LimitReached { limit, current }`), never only in the UI.
+   Until numbers exist, ship with all `None` and the tests use injected limits.
+
+**Contracts.**
+
+```json
+// session/new params with app-managed servers
+{"cwd":"C:\\work\\repo","mcpServers":[
+  {"type":"http","name":"github","url":"https://api.githubcopilot.com/mcp/",
+   "headers":[{"name":"Authorization","value":"Bearer <from Credential Manager>"}]}]}
+```
+
+```rust
+pub struct McpServer { pub name: String, pub url: Url, pub enabled: bool, pub scope: McpScope,
+                       pub has_token: bool, pub last_check: Option<McpHealth> }
+pub struct Limits { pub plan: String, pub max_enabled_mcp_servers: Option<u32>,
+                    pub max_enabled_plugins: Option<u32>, pub max_skills: Option<u32> }
+pub enum EnableError { LimitReached { limit: u32, current: u32 }, Invalid(String) }
+```
+
+**Acceptance tests.** `session_new_carries_enabled_servers_only`,
+`token_only_in_headers_never_on_disk` (scan `%LOCALAPPDATA%` tree), `limit_enforced_in_backend`
+(injected limit 2, third enable fails), `no_limits_means_unlimited`, `stdio_not_sent_without_capability`,
+`health_check_against_local_mock_server`.
