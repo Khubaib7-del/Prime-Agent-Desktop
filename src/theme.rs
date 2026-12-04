@@ -139,9 +139,9 @@ impl Palette {
 
     /// This palette with `accent` (Settings › Appearance) in place of the theme's own.
     pub fn with_accent(mut self, accent: crate::prefs::Accent) -> Self {
-        if let Some((hex, dark_text)) = accent.rgb() {
+        if let Some(hex) = accent.hex() {
             self.accent = gpui::rgb(hex).into();
-            self.on_accent = gpui::rgb(if dark_text { 0x161616 } else { 0xffffff }).into();
+            self.on_accent = gpui::rgb(if accent.dark_text() { 0x161616 } else { 0xffffff }).into();
         }
         self
     }

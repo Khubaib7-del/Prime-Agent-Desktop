@@ -16,7 +16,7 @@ use gpui::{Div, Hsla, Styled, div, px};
 use crate::theme::Palette;
 
 /// Gap between a popover and its target.
-pub const GAP: f32 = 6.;
+pub const GAP: f32 = 8.;
 /// Least distance a popover keeps from the window edges.
 pub const MARGIN: f32 = 8.;
 
@@ -106,7 +106,7 @@ mod tests {
         // Composer at the bottom of an 800 px window.
         let room = place(600., 720., 800., 300.);
         assert_eq!(room, Room { above: true, max_h: 300. });
-        assert_eq!(edge_y(room, 600., 720.), 594.);
+        assert_eq!(edge_y(room, 600., 720.), 592.);
     }
 
     #[test]
@@ -115,15 +115,15 @@ mod tests {
         let room = place(150., 260., 700., 300.);
         assert!(!room.above);
         assert_eq!(room.max_h, 300.);
-        assert_eq!(edge_y(room, 150., 260.), 266.);
+        assert_eq!(edge_y(room, 150., 260.), 268.);
     }
 
     #[test]
     fn caps_height_on_the_roomier_side_when_neither_fits() {
         let room = place(200., 330., 520., 400.);
-        // 186 px above, 176 below: above wins and the popover scrolls inside 186 px.
+        // 184 px above, 174 below: above wins and the popover scrolls inside 184 px.
         assert!(room.above);
-        assert_eq!(room.max_h, 186.);
+        assert_eq!(room.max_h, 184.);
         // The capped popover ends GAP above the composer: it never overlaps it.
         assert!(edge_y(room, 200., 330.) - room.max_h >= MARGIN);
         assert!(edge_y(room, 200., 330.) <= 200.);

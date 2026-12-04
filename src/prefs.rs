@@ -52,8 +52,8 @@ impl ThemeChoice {
 }
 
 /// The accent colour: the send button, primary buttons and the selected marks. `Mono` is
-/// Prime's own monochrome (Oxyn's accent token in the Prime themes); the rest are fixed hues that
-/// read on both themes.
+/// Prime's own monochrome (Oxyn's accent token in the Prime themes); the hues are Oxyn's accent
+/// list (`oxyn_core::kit::themefid::accents`), without its grey Graphite, which Mono replaces.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Accent {
@@ -62,12 +62,24 @@ pub enum Accent {
     Blue,
     Violet,
     Green,
-    Amber,
     Rose,
+    Orange,
 }
 
 impl Accent {
-    pub const ALL: [Accent; 6] = [Accent::Mono, Accent::Blue, Accent::Violet, Accent::Green, Accent::Amber, Accent::Rose];
+    pub const ALL: [Accent; 6] = [Accent::Mono, Accent::Blue, Accent::Violet, Accent::Green, Accent::Rose, Accent::Orange];
+
+    /// Oxyn's key for the hue (`mono` is the app's own).
+    pub fn key(self) -> &'static str {
+        match self {
+            Accent::Mono => "mono",
+            Accent::Blue => "blue",
+            Accent::Violet => "violet",
+            Accent::Green => "green",
+            Accent::Rose => "rose",
+            Accent::Orange => "orange",
+        }
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -75,21 +87,31 @@ impl Accent {
             Accent::Blue => "Blue",
             Accent::Violet => "Violet",
             Accent::Green => "Green",
-            Accent::Amber => "Amber",
             Accent::Rose => "Rose",
+            Accent::Orange => "Orange",
         }
     }
 
-    /// The hue as 0xRRGGBB and whether text on it is dark; `None` for `Mono` (the theme's own).
-    pub fn rgb(self) -> Option<(u32, bool)> {
-        match self {
-            Accent::Mono => None,
-            Accent::Blue => Some((0x3b82f6, false)),
-            Accent::Violet => Some((0x8b5cf6, false)),
-            Accent::Green => Some((0x16a34a, false)),
-            Accent::Amber => Some((0xf59e0b, true)),
-            Accent::Rose => Some((0xf43f5e, false)),
+    /// The hue as 0xRRGGBB from Oxyn's accent list; `None` for `Mono` (the theme's own).
+    pub fn hex(self) -> Option<u32> {
+        if self == Accent::Mono {
+            return None;
         }
+        oxyn_core::kit::themefid::accents()
+            .into_iter()
+            .find(|accent| accent.key == self.key())
+            .and_then(|accent| u32::from_str_radix(accent.hex, 16).ok())
+    }
+
+    /// Whether text on the hue reads better dark (relative luminance above 0.35).
+    pub fn dark_text(self) -> bool {
+        self.hex().is_some_and(|hex| {
+            let channel = |shift: u32| {
+                let c = ((hex >> shift) & 0xff) as f32 / 255.;
+                if c <= 0.039_28 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0) > 0.35
+        })
     }
 }
 
@@ -151,12 +173,13 @@ mod tests {
     }
 
     #[test]
-    fn accents_are_distinct_and_mono_keeps_the_theme() {
+    fn accents_come_from_oxyn_and_mono_keeps_the_theme() {
         assert_eq!(Accent::default(), Accent::Mono);
-        assert_eq!(Accent::Mono.rgb(), None);
-        let hues: std::collections::HashSet<u32> = Accent::ALL.iter().filter_map(|a| a.rgb()).map(|(c, _)| c).collect();
-        assert_eq!(hues.len(), Accent::ALL.len() - 1);
-        assert_eq!(Accent::Amber.rgb().map(|(_, dark_text)| dark_text), Some(true));
+        assert_eq!(Accent::Mono.hex(), None);
+        let hues: std::collections::HashSet<u32> = Accent::ALL.iter().filter_map(|a| a.hex()).collect();
+        assert_eq!(hues.len(), Accent::ALL.len() - 1, "every hue resolves in Oxyn's list");
+        assert_eq!(Accent::Blue.hex(), Some(0x3b82f6));
+        assert!(Accent::Green.dark_text() && !Accent::Blue.dark_text() && !Accent::Violet.dark_text());
     }
 
     #[test]
