@@ -27,12 +27,18 @@ jobs:
       - name: Screenshot (idle shell, no Prime Agent binary)
         run: pwsh -File scripts/ci-screenshot.ps1
         shell: pwsh
+      - name: Screenshot (command palette open)
+        run: pwsh -File scripts/ci-screenshot.ps1 -Open palette -Out screenshot-palette.png
+        shell: pwsh
+      - name: Screenshot (@ popover over this repository)
+        run: pwsh -File scripts/ci-screenshot.ps1 -Open mention:sh -Out screenshot-mention.png
+        shell: pwsh
       - name: Upload screenshot
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: screenshot
-          path: screenshot.png
+          path: screenshot*.png
           if-no-files-found: warn
       - name: Test
         run: cargo test --locked

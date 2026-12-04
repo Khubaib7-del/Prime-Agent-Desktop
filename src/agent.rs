@@ -3,7 +3,11 @@ use std::{
     io::{self, BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::mpsc::{self, Sender},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Sender},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -112,21 +116,29 @@ enum Message {
     Closed,
 }
 
-pub struct Agent(Sender<Message>);
+pub struct Agent(Sender<Message>, Arc<AtomicBool>);
 
 impl Agent {
     pub fn start(cwd: PathBuf, resume: Option<String>) -> io::Result<(Self, Receiver<Event>)> {
         let (commands, inbox) = mpsc::channel();
         let (events, view) = async_channel::unbounded();
         let reader_commands = commands.clone();
+        let embeds = Arc::new(AtomicBool::new(false));
+        let reader_embeds = embeds.clone();
         thread::Builder::new()
             .name("prime-agent-acp".into())
             .spawn(move || {
-                if let Err(error) = run(&cwd, resume, &reader_commands, inbox, &events) {
+                if let Err(error) = run(&cwd, resume, &reader_commands, inbox, &events, &reader_embeds) {
                     let _ = events.send_blocking(Event::Disconnected(error.to_string()));
                 }
             })?;
-        Ok((Self(commands), view))
+        Ok((Self(commands, embeds), view))
+    }
+
+    /// The agent advertised `promptCapabilities.embeddedContext` (false until `initialize`
+    /// answers): mentioned files may be embedded as `resource` blocks rather than linked.
+    pub fn embeds_context(&self) -> bool {
+        self.1.load(Ordering::Relaxed)
     }
 
     pub fn prompt(&self, content: Vec<Value>) -> bool {
@@ -192,6 +204,7 @@ fn run(
     commands: &Sender<Message>,
     inbox: mpsc::Receiver<Message>,
     events: &async_channel::Sender<Event>,
+    embeds: &AtomicBool,
 ) -> io::Result<()> {
     let mut command = Command::new(executable());
     command
@@ -374,6 +387,10 @@ fn run(
                         }
                         let capabilities = &frame["result"]["agentCapabilities"];
                         prompt_capabilities = capabilities["promptCapabilities"].clone();
+                        embeds.store(
+                            prompt_capabilities["embeddedContext"].as_bool() == Some(true),
+                            Ordering::Relaxed,
+                        );
                         let mut request = json!({"jsonrpc":"2.0","id":2,"method":"session/new",
                             "params":{"cwd":cwd,"mcpServers":[]}});
                         if let Some(resume) = &resume {

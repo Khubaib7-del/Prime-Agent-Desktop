@@ -28,6 +28,17 @@ This is a preview. It is not packaged or released yet.
   new line, ↑ to recall earlier prompts. Attach files with the `+` menu, Ctrl+Shift+A or by
   dropping them on the composer (UTF-8 text and supported images, as the agent's prompt
   capabilities allow). The send button turns into Stop while a turn runs (Esc also stops).
+- **Command palette** (Ctrl+K). Fuzzy search over the commands the app can run right now (new
+  session, open folder, attach, mention, sidebar and panel toggles, review, subagents, reveal
+  folder, theme, stop) and your other sessions. ↑↓ move, Tab jumps between groups, Enter runs,
+  Esc closes. IME-capable query field; fades in and out (instant under reduced motion).
+- **`@` mentions.** Type `@` (or use the `@` button) to pick a file or folder from the session's
+  folder: the list comes from Git (`git ls-files`, so `.gitignore` applies; a plain walk that
+  reads `.gitignore` files otherwise), built in the background and capped at 50,000 entries.
+  ↑↓ move, Enter inserts, Tab opens a folder, Esc closes. Picked paths become chips; Backspace
+  removes a whole chip. On send, each mentioned file goes to Prime Agent as an ACP embedded
+  `resource` (UTF-8 text up to 256 KB, 1 MB per prompt) and anything else, folders included, as a
+  `resource_link`.
 - **Model and effort.** The picker lists the `model` and `thought_level` options Prime Agent
   advertises in `session/new` and changes them with `session/set_config_option`.
 - **Agent trail.** Thinking (expandable to the thought text), tool calls with an icon per ACP kind
@@ -48,7 +59,7 @@ This is a preview. It is not packaged or released yet.
   flies (wings folding about the body in bursts of beats, bobbing on simple physics), and running
   work shows the ◇◈◆ pulse from Prime Agent's terminal UI (see [docs/brand.md](docs/brand.md)).
 
-Not built yet: the command palette, `@` mentions, Terminal and Files tabs, result cards with
+Not built yet: Terminal and Files tabs, result cards with
 Review / Undo, settings, provider setup and packaging. See the roadmap below.
 
 ## Requirements
@@ -93,7 +104,8 @@ compiles a large dependency tree.
 `.github/workflows/windows.yml` runs on every push and pull request on `windows-latest`: it
 checks out Oxyn at the pinned revision, overlays Pro with the `OXYN_PRO_TOKEN` secret (required on
 pushes), builds with `cargo build --locked`, launches the app without Prime Agent and uploads a
-screenshot of the window as the `screenshot` artifact, runs `cargo test --locked`, and uploads the
+screenshot of the window, then again with the command palette and the `@` popover open
+(`PRIME_DESKTOP_OPEN=palette` / `mention:<query>`), as the `screenshot` artifact, runs `cargo test --locked`, and uploads the
 debug exe.
 
 ## Project layout
@@ -125,8 +137,8 @@ scripts/           Oxyn fetch, CI screenshot
 ## Roadmap
 
 - **M1, Oxyn foundation and shell** (in progress). GPUI at Oxyn's revision, Oxyn parts, the
-  MiniMax-grade layout, icons, streaming trail, brand. Remaining: Ctrl+K command palette, `@`
-  popover, Terminal and Files tabs, file and edit result cards with Review / Undo, a diff viewer in
+  MiniMax-grade layout, icons, streaming trail, brand, Ctrl+K command palette, `@` mentions.
+  Remaining: Terminal and Files tabs, file and edit result cards with Review / Undo, a diff viewer in
   Review, side-by-side comparison screenshots. Plan: [docs/plan/M1-oxyn-minimax-shell.md](docs/plan/M1-oxyn-minimax-shell.md).
 - **M2, settings and providers.** Full-window settings; a provider list (SubQ Savant first, then
   any OpenAI-compatible endpoint) with keys in Windows Credential Manager, written to Prime Agent's
