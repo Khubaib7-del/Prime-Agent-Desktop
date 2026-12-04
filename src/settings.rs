@@ -12,17 +12,18 @@ use std::collections::HashMap;
 
 use gpui::{
     App, Context, Div, ElementId, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
-    Render, SharedString, Window, div, prelude::*, px,
+    Render, Window, div, prelude::*, px,
 };
 use oxyn_core::primitives::button::{ButtonSize, ButtonVariant};
 use oxyn_gpui::{ButtonEl, ImeEvent, ImeInput};
 
 use crate::{
-    assets::{icon, prime_mark},
+    assets::icon,
+    brands,
     clock,
     provider_test::{self, Outcome},
     providers::{
-        self, CUSTOM, DefaultModel, KeyState, Logo, PROVIDERS, ProviderSpec, ProvidersFile, SUBQ, Sync,
+        self, CUSTOM, DefaultModel, KeyState, PROVIDERS, ProviderSpec, ProvidersFile, SUBQ, Sync,
     },
     secret::{self, KeyStore},
     secret_input::{SecretEvent, SecretInput},
@@ -392,6 +393,8 @@ impl SettingsView {
             )
     }
 
+    /// The provider's official logo, 20 px, on the row's neutral 36 px well (a plain surface
+    /// behind the mark with clear space around it; the mark itself is never recoloured).
     fn logo(&self, spec: &ProviderSpec) -> Div {
         let p = self.palette;
         let tile = div()
@@ -402,14 +405,9 @@ impl SettingsView {
             .justify_center()
             .rounded(px(10.))
             .bg(p.card);
-        match spec.logo {
-            Logo::Brand(id) => match oxyn_gpui::brand_icon(id, 18., p.fg, true) {
-                Some(mark) => tile.child(mark),
-                None => tile.child(monogram(p, spec.name)),
-            },
-            Logo::Prime => tile.child(prime_mark(12., p.fg)),
-            Logo::Monogram(letters) => tile.child(monogram(p, letters)),
-            Logo::Icon(name) => tile.child(icon(name, 18., p.fg)),
+        match brands::logo(spec.logo, 20., p) {
+            Some(mark) => tile.child(mark),
+            None => tile.child(icon("plug", 18., p.fg)),
         }
     }
 
@@ -748,14 +746,6 @@ impl SettingsView {
                 .child(line("SubQ and custom", format!("{models_json} (the key's variable name only)"))),
         )
     }
-}
-
-fn monogram(p: Palette, letters: &str) -> Div {
-    div()
-        .text_size(px(12.))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(p.fg)
-        .child(SharedString::from(letters.to_owned()))
 }
 
 fn card(p: Palette) -> Div {

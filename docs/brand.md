@@ -73,3 +73,9 @@ Studied in the prime-agent repo: `crates/pa-tui/src/onboarding.rs`, `crates/pa-t
 
 Not ported: the onboarding flow itself (Prime Intellect login, trace opt-in); the desktop has no
 first-run flow yet.
+
+## Third-party logos
+
+Other companies' marks (model providers, IDEs, GitHub, MCP) are not part of this brand. They live
+in `assets/brands/` in their owners' official colours, with sources and the trademark note in
+`assets/brands/README.md`, and are drawn through `src/brands.rs`.
