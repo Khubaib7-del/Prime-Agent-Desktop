@@ -23,6 +23,11 @@ serde = { version = "1", features = ["derive"] }
 base64 = "0.22"
 url = "2"
 
+[dev-dependencies]
+# Already in the tree through gpui (same version, same features), so tests can check that every
+# brand logo parses the way GPUI's SVG renderer will parse it.
+usvg = { version = "0.46.0", default-features = false }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"] }
 # Provider API keys live in Windows Credential Manager (generic credentials), nowhere else.

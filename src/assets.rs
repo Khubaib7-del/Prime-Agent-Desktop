@@ -1,6 +1,7 @@
 //! App assets: Hugeicons stroke-rounded icons (MIT), the Prime Agent butterfly, the working
 //! pulse diamonds and the window chrome (caption glyphs, glass grain), all embedded, with Oxyn's
-//! brand marks behind them so `brand/<id>.svg` keeps resolving for model logos.
+//! brand marks behind them so `brand/<id>.svg` keeps resolving for model logos. Third-party
+//! colour logos (`brands/…`) are served by `crate::brands`.
 
 use std::borrow::Cow;
 
@@ -107,6 +108,9 @@ impl AssetSource for Assets {
         if let Some((_, bytes)) = BRAND.iter().find(|(p, _)| *p == path) {
             return Ok(Some(Cow::Borrowed(*bytes)));
         }
+        if path.starts_with("brands/") {
+            return Ok(crate::brands::load(path));
+        }
         if let Some(name) = path
             .strip_prefix("icons/")
             .and_then(|p| p.strip_suffix(".svg"))
@@ -126,6 +130,7 @@ impl AssetSource for Assets {
             .filter(|p| p.starts_with(path))
             .collect();
         all.extend(BRAND.iter().map(|(p, _)| SharedString::from(*p)).filter(|p| p.starts_with(path)));
+        all.extend(crate::brands::paths().map(SharedString::from).filter(|p| p.starts_with(path)));
         all.extend(BrandAssets.list(path)?);
         Ok(all)
     }

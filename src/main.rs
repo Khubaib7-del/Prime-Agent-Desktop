@@ -4,6 +4,7 @@ use gpui::{App, AppContext as _, Bounds, KeyBinding, TitlebarOptions, WindowBoun
 
 mod agent;
 mod assets;
+mod brands;
 mod caption;
 mod clock;
 mod config;

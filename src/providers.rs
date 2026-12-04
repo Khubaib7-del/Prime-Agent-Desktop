@@ -22,20 +22,10 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::secret::{KeyStore, Secret};
-
-/// How a provider's logo is drawn.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Logo {
-    /// An Oxyn brand mark by id.
-    Brand(&'static str),
-    /// The Prime Agent butterfly.
-    Prime,
-    /// Letters on a tile (no mark ships for it).
-    Monogram(&'static str),
-    /// An app icon.
-    Icon(&'static str),
-}
+use crate::{
+    brands,
+    secret::{KeyStore, Secret},
+};
 
 /// How "Test connection" talks to a provider.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,7 +55,8 @@ pub struct ProviderSpec {
     pub test: TestStyle,
     /// Defined by the app in `models.json` (not built into Prime Agent).
     pub models_json: bool,
-    pub logo: Logo,
+    /// Its brand logo (`crate::brands`), drawn in the brand's own colours.
+    pub logo: &'static str,
     /// Where to create a key.
     pub keys_url: &'static str,
     /// Models offered before a connection test has listed the real ones.
@@ -87,7 +78,7 @@ pub static PROVIDERS: &[ProviderSpec] = &[
         base_url: SUBQ_BASE_URL,
         test: TestStyle::Subq,
         models_json: true,
-        logo: Logo::Monogram("SQ"),
+        logo: brands::SUBQ,
         keys_url: "https://console.subq.ai",
         suggested: &["subq-savant-latest", "subq-savant-1.4"],
     },
@@ -99,7 +90,7 @@ pub static PROVIDERS: &[ProviderSpec] = &[
         base_url: "https://api.pinference.ai/api/v1",
         test: TestStyle::OpenAiModels,
         models_json: false,
-        logo: Logo::Prime,
+        logo: brands::PRIME_INTELLECT,
         keys_url: "https://app.primeintellect.ai",
         suggested: &[],
     },
@@ -111,7 +102,7 @@ pub static PROVIDERS: &[ProviderSpec] = &[
         base_url: "https://api.openai.com/v1",
         test: TestStyle::OpenAiModels,
         models_json: false,
-        logo: Logo::Brand("openai"),
+        logo: brands::OPENAI,
         keys_url: "https://platform.openai.com/api-keys",
         suggested: &[],
     },
@@ -123,7 +114,7 @@ pub static PROVIDERS: &[ProviderSpec] = &[
         base_url: "https://api.anthropic.com/v1",
         test: TestStyle::Anthropic,
         models_json: false,
-        logo: Logo::Brand("anthropic"),
+        logo: brands::ANTHROPIC,
         keys_url: "https://console.anthropic.com/settings/keys",
         suggested: &[],
     },
@@ -135,7 +126,7 @@ pub static PROVIDERS: &[ProviderSpec] = &[
         base_url: "https://openrouter.ai/api/v1",
         test: TestStyle::OpenRouter,
         models_json: false,
-        logo: Logo::Monogram("OR"),
+        logo: brands::OPENROUTER,
         keys_url: "https://openrouter.ai/settings/keys",
         suggested: &[],
     },
@@ -147,7 +138,7 @@ pub static PROVIDERS: &[ProviderSpec] = &[
         base_url: "",
         test: TestStyle::OpenAiModels,
         models_json: true,
-        logo: Logo::Icon("plug"),
+        logo: brands::CUSTOM_ENDPOINT,
         keys_url: "",
         suggested: &[],
     },
