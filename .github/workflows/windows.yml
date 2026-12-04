@@ -33,6 +33,9 @@ jobs:
       - name: Screenshot (@ popover over this repository)
         run: pwsh -File scripts/ci-screenshot.ps1 -Open mention:sh -Out screenshot-mention.png
         shell: pwsh
+      - name: Screenshot (Settings > Providers)
+        run: pwsh -File scripts/ci-screenshot.ps1 -Open settings:providers -Out screenshot-providers.png
+        shell: pwsh
       - name: Upload screenshot
         if: always()
         uses: actions/upload-artifact@v4

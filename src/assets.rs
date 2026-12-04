@@ -18,6 +18,7 @@ macro_rules! icons {
 icons!(
     "add-circle",
     "arrow-down",
+    "arrow-left",
     "arrow-up",
     "arrow-up-right",
     "at-sign",

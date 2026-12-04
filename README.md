@@ -41,6 +41,11 @@ This is a preview. It is not packaged or released yet.
   `resource_link`.
 - **Model and effort.** The picker lists the `model` and `thought_level` options Prime Agent
   advertises in `session/new` and changes them with `session/set_config_option`.
+- **Providers and API keys** (Ctrl+, or the palette). Full-window settings with SubQ, Prime
+  Inference, OpenAI, Anthropic, OpenRouter and a custom OpenAI-compatible endpoint: paste a key
+  (stored only in Windows Credential Manager, handed to Prime Agent as an environment variable),
+  test the connection for real (latency and model list), pick the model new sessions start on.
+  SubQ Savant is added to Prime Agent's `models.json` by variable name. See `docs/providers.md`.
 - **Agent trail.** Thinking (expandable to the thought text), tool calls with an icon per ACP kind
   and expandable output, consecutive steps folded into one summary line ("Thought once, read 2
   files, ran 1 command"), a live working row, and the elapsed run time. No token or speed figures

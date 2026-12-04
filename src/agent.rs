@@ -15,7 +15,10 @@ use std::{
 use async_channel::Receiver;
 use serde_json::{Value, json};
 
-use crate::config::{ConfigOption, Subagent};
+use crate::{
+    config::{ConfigOption, Subagent},
+    secret::Secret,
+};
 
 /// What the ACP connection reports to the UI. Every variant maps to a real ACP frame; nothing
 /// here is synthesised by the app.
@@ -119,7 +122,14 @@ enum Message {
 pub struct Agent(Sender<Message>, Arc<AtomicBool>);
 
 impl Agent {
-    pub fn start(cwd: PathBuf, resume: Option<String>) -> io::Result<(Self, Receiver<Event>)> {
+    /// Starts `prime-agent --mode acp` in `cwd`. `env` holds the provider keys (env var, key)
+    /// the child gets; they are set on the child only, never on this process, and are dropped
+    /// (wiped) once the child is spawned.
+    pub fn start(
+        cwd: PathBuf,
+        resume: Option<String>,
+        env: Vec<(&'static str, Secret)>,
+    ) -> io::Result<(Self, Receiver<Event>)> {
         let (commands, inbox) = mpsc::channel();
         let (events, view) = async_channel::unbounded();
         let reader_commands = commands.clone();
@@ -128,7 +138,7 @@ impl Agent {
         thread::Builder::new()
             .name("prime-agent-acp".into())
             .spawn(move || {
-                if let Err(error) = run(&cwd, resume, &reader_commands, inbox, &events, &reader_embeds) {
+                if let Err(error) = run(&cwd, resume, env, &reader_commands, inbox, &events, &reader_embeds) {
                     let _ = events.send_blocking(Event::Disconnected(error.to_string()));
                 }
             })?;
@@ -198,14 +208,8 @@ fn send(input: &mut impl Write, message: &Value) -> io::Result<()> {
     input.flush()
 }
 
-fn run(
-    cwd: &Path,
-    resume: Option<String>,
-    commands: &Sender<Message>,
-    inbox: mpsc::Receiver<Message>,
-    events: &async_channel::Sender<Event>,
-    embeds: &AtomicBool,
-) -> io::Result<()> {
+/// The child's command line and environment (no I/O; tested).
+fn command(cwd: &Path, env: &[(&'static str, Secret)]) -> Command {
     let mut command = Command::new(executable());
     command
         .args(["--mode", "acp"])
@@ -213,12 +217,32 @@ fn run(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    for (name, key) in env {
+        command.env(name, key.expose());
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000);
     }
-    let mut engine = Engine(command.spawn().map_err(|error| {
+    command
+}
+
+fn run(
+    cwd: &Path,
+    resume: Option<String>,
+    env: Vec<(&'static str, Secret)>,
+    commands: &Sender<Message>,
+    inbox: mpsc::Receiver<Message>,
+    events: &async_channel::Sender<Event>,
+    embeds: &AtomicBool,
+) -> io::Result<()> {
+    let mut command = command(cwd, &env);
+    let spawned = command.spawn();
+    // The keys now live only in the child; drop (wipe) this side's copies.
+    drop(command);
+    drop(env);
+    let mut engine = Engine(spawned.map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
             io::Error::new(
                 error.kind(),
@@ -571,6 +595,23 @@ pub fn updates(value: &Value) -> Vec<Event> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_keys_ride_the_child_env_not_its_arguments() {
+        let key = Secret::parse("sk-subq-envtest-0123456789").unwrap();
+        let command = command(Path::new("."), &[("SUBQ_API_KEY", key.clone())]);
+        let envs: Vec<_> = command.get_envs().collect();
+        assert_eq!(envs.len(), 1);
+        assert_eq!(envs[0].0, "SUBQ_API_KEY");
+        assert_eq!(envs[0].1.and_then(|v| v.to_str()), Some(key.expose()));
+        let args: Vec<_> = command.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args, ["--mode", "acp"]);
+        // The rendered command (what a debug log would show) does not carry the key.
+        let shown = format!("{:?}", command.get_args().collect::<Vec<_>>());
+        assert!(!shown.contains(key.expose()));
+        // Nothing leaks into this process's own environment.
+        assert!(std::env::var("SUBQ_API_KEY").map_or(true, |v| v != key.expose()));
+    }
 
     #[test]
     fn tool_patch_keeps_omitted_fields_distinct() {

@@ -40,7 +40,10 @@ use crate::{
     mention::{self, Mention},
     motion::{self, Reveal},
     palette::{self, CommandPalette},
+    providers,
+    secret,
     session::History,
+    settings::{self, SettingsEvent, SettingsView},
     splash, stream,
     theme::{self, Palette, radius, text},
     workspace::{Attachment, Changes, MAX_ATTACHMENTS},
@@ -141,6 +144,8 @@ pub struct Shell {
     mention_dismissed: Option<usize>,
     /// File indexes by workspace folder.
     indexes: HashMap<PathBuf, IndexState>,
+    /// The full-window settings screen while it is open.
+    settings: Option<Entity<SettingsView>>,
 }
 
 struct Session {
@@ -280,7 +285,11 @@ impl Shell {
             mention_scroll: ScrollHandle::new(),
             mention_dismissed: None,
             indexes: HashMap::new(),
+            settings: None,
         };
+        if let Some(problem) = providers::sync_at_launch(secret::store()) {
+            shell.storage_error = Some(format!("Providers · {problem}"));
+        }
         shell.connect(active, cx);
         Self::start_ticker(cx);
         Self::open_on_start(window, cx);
@@ -295,6 +304,8 @@ impl Shell {
         cx.defer_in(window, move |shell, window, cx| {
             if open == "palette" {
                 shell.open_palette(window, cx);
+            } else if open.starts_with("settings") {
+                shell.open_settings(window, cx);
             } else if let Some(query) = open.strip_prefix("mention") {
                 let text = format!("@{}", query.trim_start_matches(':'));
                 shell.draft.update(cx, |input, cx| input.insert(&text, window, cx));
@@ -347,6 +358,7 @@ impl Shell {
         match Agent::start(
             session.history.workspace.clone(),
             session.history.resume.clone(),
+            providers::agent_env(secret::store()),
         ) {
             Ok((agent, events)) => {
                 session.agent = Some(agent);
@@ -393,6 +405,21 @@ impl Shell {
                 session.history.resume = Some(id.clone());
                 session.connection = Connection::Ready;
                 session.pickers.options = options;
+                // A new session switches to the default model from Settings › Providers when
+                // Prime Agent offers it (a resumed one keeps its own).
+                if session.conversation.turns.is_empty()
+                    && let Some(default) = providers::ProvidersFile::load().ok().and_then(|f| f.default_model)
+                    && let Some(model) = session.pickers.model()
+                    && let Some(value) =
+                        providers::find_model_value(model.options.iter().map(|(v, _)| v.as_str()), &default)
+                    && value != model.current
+                    && let Some(agent) = &session.agent
+                {
+                    let (config_id, value) = (model.id.clone(), value.to_owned());
+                    if agent.set_config(config_id.clone(), value.clone()) {
+                        session.pickers.select(&config_id, &value);
+                    }
+                }
                 Event::Ready(id, Vec::new())
             }
             Event::Config(options) => {
@@ -841,6 +868,33 @@ impl Shell {
         let palette = self.palette;
         self.draft.update(cx, |input, cx| input.set_palette(palette, cx));
         self.commands_input.update(cx, |input, cx| input.set_theme(palette.theme, cx));
+        if let Some(settings) = &self.settings {
+            settings.update(cx, |view, cx| view.set_palette(palette, cx));
+        }
+        cx.notify();
+    }
+
+    // ── settings ──
+
+    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.is_some() {
+            return;
+        }
+        self.menu = None;
+        let palette = self.palette;
+        let view = cx.new(|cx| SettingsView::new(palette, window, cx));
+        cx.subscribe_in(&view, window, |shell, _, event: &SettingsEvent, window, cx| match event {
+            SettingsEvent::Close => shell.close_settings(window, cx),
+        })
+        .detach();
+        self.settings = Some(view);
+        cx.notify();
+    }
+
+    fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings = None;
+        let handle = self.draft.read(cx).focus_handle().clone();
+        window.focus(&handle, cx);
         cx.notify();
     }
 
@@ -997,6 +1051,7 @@ impl Shell {
                 cx.reveal_path(&folder);
             }
             palette::Run::ToggleTheme => self.toggle_theme(cx),
+            palette::Run::Settings => self.open_settings(window, cx),
             palette::Run::Stop => self.stop(cx),
             palette::Run::Session(index) if index < self.sessions.len() => self.select(index, window, cx),
             palette::Run::Session(_) => {}
@@ -1985,15 +2040,39 @@ impl Shell {
         let mut menu = self.menu_shell();
         for option in [session.pickers.model(), session.pickers.effort()].into_iter().flatten() {
             menu = menu.child(menu_heading(p, option.name.clone()));
+            // Models come from every provider Prime Agent has a key for: grouped by provider in
+            // the agent's order, in a list that scrolls when it is long.
+            let mut rows = div()
+                .id(ElementId::Name(format!("menu-{}", option.id).into()))
+                .flex()
+                .flex_col()
+                .gap(px(1.))
+                .when(option.category == "model", |list| list.max_h(px(360.)).overflow_y_scroll());
+            let mut last_provider: Option<String> = None;
             for (i, (value, name)) in option.options.iter().enumerate() {
                 let chosen = *value == option.current;
                 let config_id = option.id.clone();
                 let value = value.clone();
                 let (label, provider) = split_provider(name);
-                menu = menu.child(
+                if option.category == "model" && provider.is_some() && provider.map(str::to_owned) != last_provider {
+                    last_provider = provider.map(str::to_owned);
+                    if i > 0 {
+                        rows = rows.child(
+                            div()
+                                .px(px(8.))
+                                .pt(px(6.))
+                                .pb(px(2.))
+                                .text_size(px(text::FOOTNOTE))
+                                .text_color(p.subtle)
+                                .child(provider.unwrap_or_default().to_owned()),
+                        );
+                    }
+                }
+                rows = rows.child(
                     div()
                         .id(ElementId::Name(format!("{}-{i}", option.id).into()))
                         .h(px(32.))
+                        .flex_none()
                         .px(px(8.))
                         .flex()
                         .items_center()
@@ -2012,8 +2091,25 @@ impl Shell {
                         })),
                 );
             }
+            menu = menu.child(rows);
         }
-        menu
+        menu.child(div().my(px(4.)).h(px(1.)).bg(p.hairline)).child(
+            div()
+                .id("manage-providers")
+                .h(px(32.))
+                .px(px(8.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .rounded(px(8.))
+                .text_color(p.muted)
+                .hover(|row| row.bg(p.hover).text_color(p.fg))
+                .cursor_pointer()
+                .child(icon("plug", 14., p.muted))
+                .child(div().flex_1().child("Manage providers…"))
+                .child(shortcut(p, "Ctrl+,"))
+                .on_click(cx.listener(|shell, _, window, cx| shell.open_settings(window, cx))),
+        )
     }
 
     fn plus_menu(&self, cx: &Context<Self>) -> Div {
@@ -2902,6 +2998,8 @@ impl Render for Shell {
                 }
             }))
             .on_action(cx.listener(|shell, _: &ToggleTheme, _, cx| shell.toggle_theme(cx)))
+            .on_action(cx.listener(|shell, _: &settings::OpenSettings, window, cx| shell.open_settings(window, cx)))
+            .relative()
             .size_full()
             .flex()
             .bg(p.window)
@@ -2911,6 +3009,9 @@ impl Render for Shell {
             .child(main)
             .child(pane_slot(details_width, RIGHT_WIDTH, self.right_pane(cx)))
             .children(self.palette_overlay(now, cx))
+            .when_some(self.settings.clone(), |root, settings| {
+                root.child(div().absolute().top_0().left_0().size_full().child(settings))
+            })
     }
 }
 

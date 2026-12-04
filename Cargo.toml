@@ -25,6 +25,8 @@ url = "2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"] }
+# Provider API keys live in Windows Credential Manager (generic credentials), nowhere else.
+keyring = { version = "3", default-features = false, features = ["windows-native"] }
 
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3.0"
