@@ -16,9 +16,10 @@ use gpui::{
 
 use crate::theme::Palette;
 
-/// One button's hit area (MiniMax and Windows 11 use 46 x 32).
+/// One button's hit area: Windows 11's 46 px width, as tall as the app's title strip (MiniMax's
+/// buttons fill its strip, about 40 px).
 pub const BUTTON_W: f32 = 46.;
-pub const BUTTON_H: f32 = 32.;
+pub const BUTTON_H: f32 = 40.;
 /// The three buttons side by side: the room the top bar keeps free at its right end.
 pub const WIDTH: f32 = 3. * BUTTON_W;
 /// Glyph size: a 10 px line drawing, 1 px stroke.

@@ -24,6 +24,15 @@ jobs:
       - name: Build
         run: cargo build --locked 2>&1 | Tee-Object build.log
         shell: pwsh
+      # MiniMax's reference frames are a 1280 x 720 window; the runner's screen is 1024 x 768.
+      # Without the larger screen the screenshots fall back to a maximized 1024 x 768 window.
+      - name: Screen resolution for 1280 x 720 screenshots
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          Set-DisplayResolution -Width 1920 -Height 1080 -Force
+          Add-Type -AssemblyName System.Windows.Forms
+          Write-Host "Screen: $([System.Windows.Forms.Screen]::PrimaryScreen.Bounds)"
       - name: Screenshot (idle shell, no Prime Agent binary)
         run: pwsh -File scripts/ci-screenshot.ps1
         shell: pwsh
@@ -50,6 +59,23 @@ jobs:
         shell: pwsh
       - name: Screenshot (Subagents tab, replay of a recorded ACP stream)
         run: pwsh -File scripts/ci-screenshot.ps1 -Open pane:subagents+expand -Replay tests/fixtures/acp/subagents-live.jsonl -Out screenshot-subagents-replay.png
+        shell: pwsh
+      - name: Screenshot (idle shell, light theme)
+        run: pwsh -File scripts/ci-screenshot.ps1 -Theme light -Out screenshot-light.png
+        shell: pwsh
+      - name: Screenshot (every Settings page)
+        shell: pwsh
+        run: |
+          foreach ($page in "general","appearance","voice","shortcuts","personalization","browser","plugins","skills","mcp","agents","hooks","providers","usage","connection","account") {
+            pwsh -File scripts/ci-screenshot.ps1 -Open "settings:$page" -Out "screenshot-settings-$page.png"
+            if ($LASTEXITCODE -ne 0) { throw "settings:$page screenshot failed" }
+          }
+      - name: Screenshot (Settings, light theme, Appearance)
+        run: pwsh -File scripts/ci-screenshot.ps1 -Theme light -Open settings:appearance -Out screenshot-settings-appearance-light.png
+        shell: pwsh
+      # OpenRouter's model list is public: this is the real list, fetched live, no key.
+      - name: Screenshot (Settings > Providers > OpenRouter, live model list)
+        run: pwsh -File scripts/ci-screenshot.ps1 -Open settings:providers/openrouter -Wait 25 -Out screenshot-settings-openrouter.png
         shell: pwsh
       - name: Upload screenshot
         if: always()
