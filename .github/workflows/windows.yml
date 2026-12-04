@@ -45,6 +45,12 @@ jobs:
       - name: Screenshot (right pane, Files tab, wide)
         run: pwsh -File scripts/ci-screenshot.ps1 -Open pane:files+wide -Out screenshot-pane-files-wide.png
         shell: pwsh
+      - name: Screenshot (right pane, Subagents tab, empty)
+        run: pwsh -File scripts/ci-screenshot.ps1 -Open pane:subagents -Out screenshot-subagents-empty.png
+        shell: pwsh
+      - name: Screenshot (Subagents tab, replay of a recorded ACP stream)
+        run: pwsh -File scripts/ci-screenshot.ps1 -Open pane:subagents+expand -Replay tests/fixtures/acp/subagents-live.jsonl -Out screenshot-subagents-replay.png
+        shell: pwsh
       - name: Upload screenshot
         if: always()
         uses: actions/upload-artifact@v4

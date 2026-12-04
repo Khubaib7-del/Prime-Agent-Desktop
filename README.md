@@ -56,8 +56,14 @@ This is a preview. It is not packaged or released yet.
   pinned to the latest output unless you scroll up.
 - **Approvals.** `session/request_permission` shows an inline card with the options the agent sent.
 - **Right pane** (Ctrl+Alt+B). *Review*: Git's staged, unstaged and untracked files in the session
-  folder with their diffs. *Subagents*: the subagent roster Prime Agent reports in
-  `session_info_update`.
+  folder with their diffs. *Subagents*: one row per subagent Prime Agent spawns
+  (`rlm.spawn`), driven only by its ACP frames: status (a softly pulsing dot while running, then
+  done / failed / cancelled), name, elapsed time as this app observed it, the spawn task when the
+  spawning Python cell passes it as a string literal, and the newest event; a row opens to its
+  trail (status changes, messages from Prime Agent) and "Spawned in Python cell", which scrolls
+  the transcript to that cell. Prime Agent doesn't send a subagent's own tool calls, progress
+  notes or tool-call count over ACP, so the pane shows none
+  (see [docs/subagents.md](docs/subagents.md)).
 - **Theme.** Prime dark and light (Ctrl+Shift+L). Windows' "Show animations" setting turns the
   butterfly's flight and the working animations off (or set `PRIME_DESKTOP_REDUCED_MOTION=1`).
 - **Brand.** The Prime Agent butterfly in the window, taskbar and exe icon; on the empty state it
@@ -110,7 +116,9 @@ compiles a large dependency tree.
 checks out Oxyn at the pinned revision, overlays Pro with the `OXYN_PRO_TOKEN` secret (required on
 pushes), builds with `cargo build --locked`, launches the app without Prime Agent and uploads a
 screenshot of the window, then again with the command palette and the `@` popover open
-(`PRIME_DESKTOP_OPEN=palette` / `mention:<query>`), as the `screenshot` artifact, runs `cargo test --locked`, and uploads the
+(`PRIME_DESKTOP_OPEN=palette` / `mention:<query>`), Settings › Providers, the right pane's tabs
+(`pane:<tab>[+wide][+menu][+expand]`) and the Subagents tab populated by a replayed recording
+(`PRIME_DESKTOP_REPLAY=tests/fixtures/acp/subagents-live.jsonl`), as the `screenshot` artifact, runs `cargo test --locked`, and uploads the
 debug exe.
 
 ## Project layout
@@ -126,7 +134,8 @@ src/
   splash.rs        the flying butterfly's layers and the working pulse (ported from the TUI)
   flight.rs        the butterfly's wingbeat and flight physics (pure, fixed-step, tested)
   input.rs         multi-line prompt input on Oxyn's text buffer
-  config.rs        ACP config options (model, effort) and the subagent roster
+  config.rs        ACP config options (model, effort)
+  subagents.rs     the Subagents pane's state, reduced from Prime Agent's ACP frames (tested)
   session.rs       saved sessions
   workspace.rs     attachments and Git changes
   theme.rs         Prime dark and light in Oxyn token terms
@@ -135,9 +144,18 @@ src/
 assets/
   icons/           Hugeicons stroke-rounded icons (MIT)
   brand/           Prime Agent butterfly (SVG, ICO), working-pulse diamonds
-docs/              plan, reference analysis, Oxyn feedback, brand notes
+docs/              plan, reference analysis, Oxyn feedback, brand notes, subagents over ACP
 scripts/           Oxyn fetch, CI screenshot
+tests/fixtures/    recorded ACP streams (subagents) for the reducer tests and the replay
 ```
+
+### Replaying a recorded ACP stream
+
+`PRIME_DESKTOP_REPLAY=<file.jsonl>` starts the app without Prime Agent and feeds the file's
+`session/update` frames (one JSON-RPC frame per line) into the launch session through the same
+event path a live connection uses, one frame every 400 ms. It exists for CI screenshots and UI
+work: the turn is prefixed "Replay ·", the status line and the Subagents header say it is a
+replay, nothing can be sent from it and it is never saved. Normal runs never set it.
 
 ## Roadmap
 

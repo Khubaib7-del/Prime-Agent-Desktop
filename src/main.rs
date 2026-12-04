@@ -27,6 +27,7 @@ mod settings;
 mod shell;
 mod splash;
 mod stream;
+mod subagents;
 mod theme;
 mod workspace;
 
