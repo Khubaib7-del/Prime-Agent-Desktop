@@ -12,12 +12,19 @@ use std::{env, fs, io, path::PathBuf};
 use oxyn_core::primitives::layout::{Tab, Tabs};
 use serde::{Deserialize, Serialize};
 
-/// Width of the pane at its normal size.
-pub const NORMAL_WIDTH: f32 = 380.;
+/// The normal pane's narrowest and widest. Between them it takes [`NORMAL_SHARE`] of the room
+/// right of the sidebar, MiniMax's proportion (about 540 of 1040 px in the reference frames).
+pub const NORMAL_MIN: f32 = 340.;
+pub const NORMAL_MAX: f32 = 560.;
+const NORMAL_SHARE: f32 = 0.46;
 /// The wide pane never grows past this.
 pub const WIDE_MAX: f32 = 960.;
 /// Share of the room right of the sidebar the wide pane takes.
 const WIDE_SHARE: f32 = 0.6;
+/// The chat column keeps at least this much beside the pane; the pane gives way first, down to
+/// [`PANE_FLOOR`].
+pub const MAIN_MIN: f32 = 420.;
+const PANE_FLOOR: f32 = 280.;
 
 /// A kind of tab the pane can hold. Each kind opens at most once per session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -186,14 +193,31 @@ impl PaneTabs {
     /// The pane width this session wants in a window `viewport_w` px wide with a sidebar
     /// `sidebar_w` px wide.
     pub fn width(&self, viewport_w: f32, sidebar_w: f32) -> f32 {
-        if self.wide { wide_width(viewport_w, sidebar_w) } else { NORMAL_WIDTH }
+        if self.wide { wide_width(viewport_w, sidebar_w) } else { normal_width(viewport_w, sidebar_w) }
     }
 }
 
+/// What the chat column must keep: the pane never takes more than the room less [`MAIN_MIN`]
+/// (but never less than [`PANE_FLOOR`]).
+fn room_cap(viewport_w: f32, sidebar_w: f32) -> f32 {
+    (viewport_w - sidebar_w - MAIN_MIN).max(PANE_FLOOR)
+}
+
+/// The normal pane: [`NORMAL_SHARE`] of the room right of the sidebar, kept between
+/// [`NORMAL_MIN`] and [`NORMAL_MAX`], and leaving the chat column [`MAIN_MIN`].
+pub fn normal_width(viewport_w: f32, sidebar_w: f32) -> f32 {
+    ((viewport_w - sidebar_w) * NORMAL_SHARE)
+        .clamp(NORMAL_MIN, NORMAL_MAX)
+        .min(room_cap(viewport_w, sidebar_w))
+}
+
 /// The wide pane: [`WIDE_SHARE`] of the room right of the sidebar, never narrower than the
-/// normal pane nor wider than [`WIDE_MAX`], so the chat column keeps the rest.
+/// normal pane nor wider than [`WIDE_MAX`], and leaving the chat column [`MAIN_MIN`].
 pub fn wide_width(viewport_w: f32, sidebar_w: f32) -> f32 {
-    ((viewport_w - sidebar_w) * WIDE_SHARE).clamp(NORMAL_WIDTH, WIDE_MAX)
+    let normal = normal_width(viewport_w, sidebar_w);
+    ((viewport_w - sidebar_w) * WIDE_SHARE)
+        .clamp(normal, WIDE_MAX)
+        .min(room_cap(viewport_w, sidebar_w).max(normal))
 }
 
 /// The `+` menu's "Commonly used" kinds, app-wide, in pin order.
@@ -392,12 +416,24 @@ mod tests {
 
     #[test]
     fn wide_pane_takes_the_room_but_leaves_the_chat_column() {
-        assert_eq!(wide_width(1280., 260.), 612.);
+        assert_eq!(wide_width(1280., 240.), 620.);
         // Never narrower than the normal pane, never wider than the cap.
-        assert_eq!(wide_width(820., 260.), NORMAL_WIDTH);
+        assert_eq!(wide_width(820., 240.), normal_width(820., 240.));
         assert_eq!(wide_width(3840., 0.), WIDE_MAX);
         let wide = PaneTabs { wide: true, ..PaneTabs::default() };
         assert_eq!(wide.width(1280., 0.), 768.);
-        assert_eq!(PaneTabs::default().width(1280., 0.), NORMAL_WIDTH);
+    }
+
+    #[test]
+    fn normal_pane_sits_beside_the_chat_like_minimax() {
+        // MiniMax's 1280 px window: about 480 px of pane beside a 560 px chat column.
+        assert_eq!(normal_width(1280., 240.), 1040. * 0.46);
+        assert_eq!(PaneTabs::default().width(1280., 240.), normal_width(1280., 240.));
+        assert_eq!(normal_width(3840., 0.), NORMAL_MAX);
+        // The CI screen (1024 px): the share still fits beside a MAIN_MIN chat column.
+        assert_eq!(normal_width(1024., 240.), (1024. - 240.) * 0.46);
+        assert!(1024. - 240. - normal_width(1024., 240.) >= MAIN_MIN);
+        // The smallest window: the pane gives way to the chat column, down to the floor.
+        assert_eq!(normal_width(820., 240.), PANE_FLOOR);
     }
 }

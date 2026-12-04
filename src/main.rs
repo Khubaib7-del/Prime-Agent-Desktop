@@ -15,6 +15,7 @@ mod glass;
 mod input;
 mod markdown;
 mod mention;
+mod model_catalog;
 mod motion;
 mod palette;
 mod pane_tabs;
