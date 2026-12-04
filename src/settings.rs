@@ -1,52 +1,241 @@
-//! Full-window settings (Ctrl+, or the palette), laid out like MiniMax Code's: a page list on the
-//! left under "Return to app", a centred column of grouped rounded cards with a search field on
-//! the right. One page today, Providers: every provider Prime Agent can run on with its logo, key
-//! status (Credential Manager, the environment, or not set), Add key / Replace / Remove, a real
-//! Test connection (latency and model list) and the model new sessions switch to.
+//! Full-window settings (Ctrl+,, the sidebar's Settings entry, or the palette), laid out like
+//! MiniMax Code's: "Return to app", a search field and the page list on the left in MiniMax's
+//! three groups, and a centred column of grouped rounded cards on the right.
+//!
+//! Every MiniMax page is here. Pages backed by something real in the app are wired (General,
+//! Appearance, Keyboard shortcuts, Providers, Connection); the rest say plainly that they are
+//! coming and show nothing pretend.
+//!
+//! Providers: every provider Prime Agent can run on with its official logo and key status. A
+//! click opens the provider: Add key / Replace / Remove (Windows Credential Manager), a real
+//! Test connection, the default model, and the provider's whole model list fetched from its own
+//! API, grouped by category, searchable, each model switched on or off.
 //!
 //! Buttons are Oxyn's `ButtonEl`, text fields Oxyn's `ImeInput`; the key field is the app's
 //! masked `SecretInput` (Oxyn has no masked input). Oxyn's settings screens are sample-data
 //! screens and cannot be fed provider rows (docs/oxyn-feedback.md).
 
-use std::collections::HashMap;
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+};
 
 use gpui::{
-    App, Context, Div, ElementId, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
-    Render, Window, div, prelude::*, px,
+    AnyElement, App, Context, Div, ElementId, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, Render,
+    Stateful, Window, div, prelude::*, px,
 };
 use oxyn_core::primitives::button::{ButtonSize, ButtonVariant};
 use oxyn_gpui::{ButtonEl, ImeEvent, ImeInput};
 
 use crate::{
+    agent,
     assets::icon,
-    brands,
-    clock,
+    brands, clock, crash,
+    model_catalog::{self, Catalog, Category, Model, Source},
+    motion,
+    prefs::ThemeChoice,
     provider_test::{self, Outcome},
     providers::{
-        self, CUSTOM, DefaultModel, KeyState, PROVIDERS, ProviderSpec, ProvidersFile, SUBQ, Sync,
+        self, CUSTOM, DefaultModel, KeyState, PROVIDERS, ProviderSpec, ProvidersFile, SUBQ, Sync, TestStyle,
     },
-    secret::{self, KeyStore},
+    secret::{self, KeyStore, Secret},
     secret_input::{SecretEvent, SecretInput},
-    theme::{Palette, radius, text},
+    theme::{MONO, Palette, radius, text},
 };
 
 gpui::actions!(settings, [OpenSettings, CloseSettings]);
 
 pub const CONTEXT: &str = "Settings";
 const COLUMN: f32 = 720.;
-const NAV_WIDTH: f32 = 232.;
+const NAV_WIDTH: f32 = 240.;
 
 /// What the settings screen tells the shell.
 pub enum SettingsEvent {
     Close,
+    /// Appearance: the theme the user picked.
+    Theme(ThemeChoice),
 }
 
 impl EventEmitter<SettingsEvent> for SettingsView {}
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// MiniMax's settings pages, in its order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Page {
+    General,
+    Appearance,
+    Voice,
+    Shortcuts,
+    Personalization,
+    Browser,
+    Plugins,
+    Skills,
+    Mcp,
+    Agents,
+    Hooks,
     Providers,
+    Usage,
+    Connection,
+    Account,
 }
+
+impl Page {
+    pub const GROUPS: [(&'static str, &'static [Page]); 3] = [
+        (
+            "Preferences",
+            &[Page::General, Page::Appearance, Page::Voice, Page::Shortcuts, Page::Personalization, Page::Browser],
+        ),
+        ("Plugins", &[Page::Plugins, Page::Skills, Page::Mcp, Page::Agents, Page::Hooks]),
+        ("Management", &[Page::Providers, Page::Usage, Page::Connection, Page::Account]),
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Page::General => "General",
+            Page::Appearance => "Appearance",
+            Page::Voice => "Voice",
+            Page::Shortcuts => "Keyboard shortcuts",
+            Page::Personalization => "Personalization",
+            Page::Browser => "Browser",
+            Page::Plugins => "Plugins",
+            Page::Skills => "Skills",
+            Page::Mcp => "MCP",
+            Page::Agents => "Agents",
+            Page::Hooks => "Hooks",
+            Page::Providers => "Providers",
+            Page::Usage => "Usage",
+            Page::Connection => "Connection",
+            Page::Account => "Account",
+        }
+    }
+
+    /// Its name in `PRIME_DESKTOP_OPEN=settings:<key>` (CI screenshots).
+    pub fn key(self) -> &'static str {
+        match self {
+            Page::General => "general",
+            Page::Appearance => "appearance",
+            Page::Voice => "voice",
+            Page::Shortcuts => "shortcuts",
+            Page::Personalization => "personalization",
+            Page::Browser => "browser",
+            Page::Plugins => "plugins",
+            Page::Skills => "skills",
+            Page::Mcp => "mcp",
+            Page::Agents => "agents",
+            Page::Hooks => "hooks",
+            Page::Providers => "providers",
+            Page::Usage => "usage",
+            Page::Connection => "connection",
+            Page::Account => "account",
+        }
+    }
+
+    pub fn all() -> impl Iterator<Item = Page> {
+        Page::GROUPS.iter().flat_map(|(_, pages)| pages.iter().copied())
+    }
+
+    pub fn from_key(key: &str) -> Option<Page> {
+        let key = key.trim().to_ascii_lowercase();
+        Page::all().find(|page| page.key() == key)
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            Page::General => "settings",
+            Page::Appearance => "sun",
+            Page::Voice => "mic",
+            Page::Shortcuts => "command",
+            Page::Personalization => "sparkles",
+            Page::Browser => "globe",
+            Page::Plugins => "plug",
+            Page::Skills => "brain",
+            Page::Mcp => "network",
+            Page::Agents => "bot",
+            Page::Hooks => "wrench",
+            Page::Providers => "cpu",
+            Page::Usage => "gauge",
+            Page::Connection => "terminal",
+            Page::Account => "user",
+        }
+    }
+
+    /// One line under the page title.
+    fn blurb(self) -> &'static str {
+        match self {
+            Page::General => "The app itself: language, motion, where it keeps its files, and its version.",
+            Page::Appearance => "Theme and how the app looks.",
+            Page::Voice => "Talk to Prime Agent instead of typing.",
+            Page::Shortcuts => "Every keyboard shortcut the app answers.",
+            Page::Personalization => "What Prime Agent should know about you, and what it remembers.",
+            Page::Browser => "A browser Prime Agent can drive and the pages it opens.",
+            Page::Plugins => "Add-ons that give Prime Agent new tools.",
+            Page::Skills => "Reusable instructions Prime Agent can load for a task.",
+            Page::Mcp => "Model Context Protocol servers Prime Agent can call.",
+            Page::Agents => "The subagents Prime Agent can hand work to, their models and prompts.",
+            Page::Hooks => "Commands that run when Prime Agent does something.",
+            Page::Providers => {
+                "Add a key to run Prime Agent on that provider's models. Keys never leave this machine except in requests to the provider."
+            }
+            Page::Usage => "Tokens and spend across sessions.",
+            Page::Connection => "How the app reaches Prime Agent.",
+            Page::Account => "Who is signed in.",
+        }
+    }
+
+    /// What a page that is not built yet will hold (MiniMax's rows for it). Empty for built pages.
+    fn planned(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Page::Voice => &[
+                ("Voice input", "Dictate a message with the composer's microphone."),
+                ("Input device", "Which microphone to use."),
+                ("Language", "The language you speak."),
+            ],
+            Page::Personalization => &[
+                ("About you", "A short note Prime Agent reads at the start of every session."),
+                ("Memory", "Let Prime Agent remember things across sessions, and review what it keeps."),
+            ],
+            Page::Browser => &[
+                ("Browser for Prime Agent", "Let Prime Agent open and read pages in a browser it controls."),
+                ("Links", "Where web links and local previews open."),
+                ("Browser data", "Import or clear cookies the agent's browser uses."),
+            ],
+            Page::Plugins => &[("Plugins", "Install, update and switch off plugins.")],
+            Page::Skills => &[
+                ("Skills", "Built-in and personal skills, each with a switch."),
+                ("Market", "Find skills others have shared."),
+            ],
+            Page::Mcp => &[("MCP servers", "Add a server by command or URL, see its tools, switch it off.")],
+            Page::Agents => &[
+                ("Agents", "Explore, Worker, Verifier and your own."),
+                ("Model and prompt", "Each agent's model and system prompt."),
+            ],
+            Page::Hooks => &[("Hooks", "Run a command on an event (before a tool runs, after a turn), with a matcher.")],
+            Page::Usage => &[
+                ("Token usage", "Input, output and cached tokens per day and per session."),
+                ("Spend", "What those tokens cost at each provider's prices."),
+            ],
+            Page::Account => &[(
+                "Account",
+                "The desktop app has no Prime account today: provider keys stay in this PC's Credential Manager.",
+            )],
+            _ => &[],
+        }
+    }
+}
+
+/// The app's keyboard shortcuts as bound in src/main.rs (Settings > Keyboard shortcuts).
+pub const SHORTCUTS: &[(&str, &str)] = &[
+    ("New session", "Ctrl+N"),
+    ("Open folder", "Ctrl+O"),
+    ("Attach files", "Ctrl+Shift+A"),
+    ("Command palette and search", "Ctrl+K"),
+    ("Settings", "Ctrl+,"),
+    ("Show or hide the sidebar", "Ctrl+B"),
+    ("Show or hide the right panel", "Ctrl+Alt+B"),
+    ("Files tab", "Ctrl+P"),
+    ("Review tab", "Ctrl+Shift+G"),
+    ("Light or dark theme", "Ctrl+Shift+L"),
+    ("Stop the run, close a menu or Settings", "Esc"),
+];
 
 enum TestState {
     Running,
@@ -62,7 +251,10 @@ struct Notice {
 pub struct SettingsView {
     focus: FocusHandle,
     palette: Palette,
+    theme: ThemeChoice,
     page: Page,
+    /// The provider whose page is open (Providers).
+    selected: Option<&'static str>,
     store: &'static dyn KeyStore,
     file: ProvidersFile,
     file_error: Option<String>,
@@ -70,7 +262,9 @@ pub struct SettingsView {
     /// The row whose key field is open.
     editing: Option<&'static str>,
     key_input: Entity<SecretInput>,
+    nav_search: Entity<ImeInput>,
     search: Entity<ImeInput>,
+    model_search: Entity<ImeInput>,
     custom_url: Entity<ImeInput>,
     custom_models: Entity<ImeInput>,
     tests: HashMap<&'static str, TestState>,
@@ -79,10 +273,23 @@ pub struct SettingsView {
     notices: HashMap<&'static str, Notice>,
     /// `models.json` state worth telling (a foreign entry, a write error).
     sync_note: Option<(bool, String)>,
+    /// Each provider's last fetched model list.
+    catalogs: HashMap<&'static str, Catalog>,
+    fetching: HashSet<&'static str>,
+    fetch_errors: HashMap<&'static str, String>,
+    /// Category groups opened or closed against their default (chat-capable ones start open).
+    flipped: HashSet<(&'static str, Category)>,
 }
 
 impl SettingsView {
-    pub fn new(palette: Palette, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        palette: Palette,
+        theme: ThemeChoice,
+        page: Page,
+        provider: Option<&'static str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let key_input = cx.new(|cx| SecretInput::new(cx, "Paste the API key", palette));
         cx.subscribe_in(&key_input, window, |view, _, event: &SecretEvent, window, cx| match event {
             SecretEvent::Submit => {
@@ -100,13 +307,17 @@ impl SettingsView {
                 input
             })
         };
+        let nav_search = text_field("Search settings", cx);
         let search = text_field("Search providers", cx);
-        cx.subscribe(&search, |_, _, event: &ImeEvent, cx| {
-            if *event == ImeEvent::Changed {
-                cx.notify();
-            }
-        })
-        .detach();
+        let model_search = text_field("Search models", cx);
+        for input in [&nav_search, &search, &model_search] {
+            cx.subscribe(input, |_, _, event: &ImeEvent, cx| {
+                if *event == ImeEvent::Changed {
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
         let custom_url = text_field("https://host:port/v1", cx);
         let custom_models = text_field("model-a, model-b", cx);
         let (file, file_error) = match ProvidersFile::load() {
@@ -118,36 +329,64 @@ impl SettingsView {
         let models = settings.models.join(", ");
         custom_url.update(cx, |input, cx| input.set_text(&url, cx));
         custom_models.update(cx, |input, cx| input.set_text(&models, cx));
+        let catalogs = PROVIDERS
+            .iter()
+            .filter_map(|spec| Catalog::load(spec.id).map(|catalog| (spec.id, catalog)))
+            .collect();
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let mut view = Self {
             focus,
             palette,
-            page: Page::Providers,
+            theme,
+            page,
+            selected: None,
             store: secret::store(),
             file,
             file_error,
             states: HashMap::new(),
             editing: None,
             key_input,
+            nav_search,
             search,
+            model_search,
             custom_url,
             custom_models,
             tests: HashMap::new(),
             model_list: None,
             notices: HashMap::new(),
             sync_note: None,
+            catalogs,
+            fetching: HashSet::new(),
+            fetch_errors: HashMap::new(),
+            flipped: HashSet::new(),
         };
         view.refresh_states();
+        if let Some(id) = provider.and_then(providers::spec).map(|spec| spec.id) {
+            view.page = Page::Providers;
+            view.open_provider(id, cx);
+        }
         view
     }
 
     pub fn set_palette(&mut self, palette: Palette, cx: &mut Context<Self>) {
         self.palette = palette;
         self.key_input.update(cx, |input, cx| input.set_palette(palette, cx));
-        for input in [&self.search, &self.custom_url, &self.custom_models] {
+        for input in [&self.nav_search, &self.search, &self.model_search, &self.custom_url, &self.custom_models] {
             input.update(cx, |input, cx| input.set_theme(palette.theme, cx));
         }
+        cx.notify();
+    }
+
+    pub fn set_theme_choice(&mut self, theme: ThemeChoice, cx: &mut Context<Self>) {
+        self.theme = theme;
+        cx.notify();
+    }
+
+    fn go(&mut self, page: Page, cx: &mut Context<Self>) {
+        self.page = page;
+        self.selected = None;
+        self.model_list = None;
         cx.notify();
     }
 
@@ -196,6 +435,15 @@ impl SettingsView {
         }
     }
 
+    /// The key a request to `spec` carries: Credential Manager, else the app's environment.
+    fn key_for(&self, spec: &ProviderSpec) -> Result<Option<Secret>, String> {
+        match self.store.get(spec.id) {
+            Ok(Some(key)) => Ok(Some(key)),
+            Ok(None) => Ok(std::env::var(spec.env).ok().and_then(|raw| Secret::parse(&raw).ok())),
+            Err(error) => Err(format!("Could not read the key: {error}")),
+        }
+    }
+
     // ── key editing ──
 
     fn open_editor(&mut self, id: &'static str, window: &mut Window, cx: &mut Context<Self>) {
@@ -240,6 +488,7 @@ impl SettingsView {
         );
         self.close_editor(window, cx);
         self.test(id, cx);
+        self.fetch_models(id, cx);
     }
 
     fn remove_key(&mut self, id: &'static str, cx: &mut Context<Self>) {
@@ -297,18 +546,15 @@ impl SettingsView {
             cx.notify();
             return;
         };
-        let key = match self.store.get(id) {
+        let key = match self.key_for(spec) {
             Ok(Some(key)) => key,
-            Ok(None) => match std::env::var(spec.env).ok().and_then(|raw| secret::Secret::parse(&raw).ok()) {
-                Some(key) => key,
-                None => {
-                    self.notices.insert(id, Notice { ok: false, text: "Add a key to test the connection.".into() });
-                    cx.notify();
-                    return;
-                }
-            },
+            Ok(None) => {
+                self.notices.insert(id, Notice { ok: false, text: "Add a key to test the connection.".into() });
+                cx.notify();
+                return;
+            }
             Err(error) => {
-                self.notices.insert(id, Notice { ok: false, text: format!("Could not read the key: {error}") });
+                self.notices.insert(id, Notice { ok: false, text: error });
                 cx.notify();
                 return;
             }
@@ -322,7 +568,8 @@ impl SettingsView {
                 .spawn(async move { provider_test::test(spec, &base_url, &key) })
                 .await;
             let _ = view.update(cx, |view, cx| {
-                if outcome.ok && !outcome.models.is_empty() {
+                // A fetched model list already decides the default-model choices.
+                if outcome.ok && !outcome.models.is_empty() && !view.catalogs.contains_key(id) {
                     view.file.remember_models(id, outcome.models.clone());
                     view.save_file();
                 }
@@ -340,56 +587,1044 @@ impl SettingsView {
         cx.notify();
     }
 
-    // ── drawing ──
+    // ── model lists ──
 
+    /// Lists without a key are public (OpenRouter, SubQ) or the user's own server.
+    fn lists_without_key(spec: &ProviderSpec) -> bool {
+        matches!(spec.test, TestStyle::OpenRouter | TestStyle::Subq) || spec.id == CUSTOM
+    }
+
+    fn open_provider(&mut self, id: &'static str, cx: &mut Context<Self>) {
+        self.selected = Some(id);
+        self.model_list = None;
+        self.model_search.update(cx, |input, cx| input.set_text("", cx));
+        let Some(spec) = providers::spec(id) else { return };
+        let has_key = matches!(self.key_for(spec), Ok(Some(_)));
+        if !self.catalogs.contains_key(id) && (has_key || Self::lists_without_key(spec)) && self.file.base_url(spec).is_some() {
+            self.fetch_models(id, cx);
+        }
+        cx.notify();
+    }
+
+    fn fetch_models(&mut self, id: &'static str, cx: &mut Context<Self>) {
+        let Some(spec) = providers::spec(id) else { return };
+        if self.fetching.contains(id) {
+            return;
+        }
+        let Some(base_url) = self.file.base_url(spec) else {
+            self.fetch_errors.insert(id, "Set the endpoint's base URL first.".into());
+            cx.notify();
+            return;
+        };
+        let key = match self.key_for(spec) {
+            Ok(key) => key,
+            Err(error) => {
+                self.fetch_errors.insert(id, error);
+                cx.notify();
+                return;
+            }
+        };
+        if key.is_none() && !Self::lists_without_key(spec) {
+            self.fetch_errors.insert(id, format!("Add a key to fetch {}'s model list.", spec.name));
+            cx.notify();
+            return;
+        }
+        self.fetching.insert(id);
+        self.fetch_errors.remove(id);
+        cx.notify();
+        cx.spawn(async move |view, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { provider_test::list_models(spec, &base_url, key.as_ref()) })
+                .await;
+            let _ = view.update(cx, |view, cx| {
+                view.fetching.remove(id);
+                match result {
+                    Ok(models) => {
+                        let catalog = Catalog { fetched_at: model_catalog::now_s(), models };
+                        if let Err(error) = catalog.save(id) {
+                            view.fetch_errors.insert(id, format!("Fetched, but the list could not be kept for next time: {error}"));
+                        }
+                        view.catalogs.insert(id, catalog);
+                        view.remember_enabled(id);
+                    }
+                    Err(error) => {
+                        view.fetch_errors.insert(id, error);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The default-model picker offers the switched-on chat models of the fetched list.
+    fn remember_enabled(&mut self, id: &'static str) {
+        let Some(catalog) = self.catalogs.get(id) else { return };
+        let ids: Vec<String> = catalog
+            .models
+            .iter()
+            .filter(|model| model.category.chat_capable() && self.file.model_enabled(id, model))
+            .map(|model| model.id.clone())
+            .collect();
+        self.file.remember_models(id, ids);
+        self.save_file();
+    }
+
+    fn toggle_model(&mut self, id: &'static str, model: &Model, cx: &mut Context<Self>) {
+        let on = !self.file.model_enabled(id, model);
+        self.file.set_model_enabled(id, model, on);
+        if !on && self.file.default_model.as_ref().is_some_and(|d| d.provider == id && d.model == model.id) {
+            self.file.default_model = None;
+        }
+        self.remember_enabled(id);
+        cx.notify();
+    }
+
+    /// Switches a whole category on or off.
+    fn set_group(&mut self, id: &'static str, category: Category, on: bool, cx: &mut Context<Self>) {
+        let Some(catalog) = self.catalogs.get(id) else { return };
+        let members: Vec<Model> = catalog.models.iter().filter(|m| m.category == category).cloned().collect();
+        for model in &members {
+            self.file.set_model_enabled(id, model, on);
+        }
+        if !on
+            && self
+                .file
+                .default_model
+                .as_ref()
+                .is_some_and(|d| d.provider == id && members.iter().any(|m| m.id == d.model))
+        {
+            self.file.default_model = None;
+        }
+        self.remember_enabled(id);
+        cx.notify();
+    }
+
+    fn group_open(&self, id: &'static str, category: Category) -> bool {
+        category.chat_capable() != self.flipped.contains(&(id, category))
+    }
+}
+
+// ── drawing ──
+
+impl SettingsView {
     fn nav(&self, cx: &Context<Self>) -> Div {
         let p = self.palette;
+        let query = self.nav_search.read(cx).text().trim().to_lowercase();
+        let mut groups = div().flex().flex_col().gap(px(1.));
+        for (group, pages) in Page::GROUPS {
+            let shown: Vec<Page> = pages
+                .iter()
+                .copied()
+                .filter(|page| {
+                    query.is_empty()
+                        || page.label().to_lowercase().contains(&query)
+                        || group.to_lowercase().contains(&query)
+                        || page.blurb().to_lowercase().contains(&query)
+                })
+                .collect();
+            if shown.is_empty() {
+                continue;
+            }
+            groups = groups.child(
+                div()
+                    .px(px(10.))
+                    .pt(px(12.))
+                    .pb(px(4.))
+                    .text_size(px(text::FOOTNOTE))
+                    .text_color(p.subtle)
+                    .child(group),
+            );
+            for page in shown {
+                let active = self.page == page;
+                groups = groups.child(
+                    div()
+                        .id(ElementId::Name(format!("page-{}", page.key()).into()))
+                        .h(px(32.))
+                        .px(px(10.))
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(10.))
+                        .rounded(px(radius::ROW))
+                        .text_color(if active { p.fg } else { p.muted })
+                        .when(active, |row| row.bg(p.raised))
+                        .when(!active, |row| row.hover(|row| row.bg(p.hover).text_color(p.fg)))
+                        .cursor_pointer()
+                        .child(icon(page.icon(), 16., if active { p.fg } else { p.muted }))
+                        .child(div().flex_1().min_w_0().truncate().child(page.label()))
+                        .on_click(cx.listener(move |view, _, _, cx| view.go(page, cx))),
+                );
+            }
+        }
         div()
             .w(px(NAV_WIDTH))
             .flex_none()
             .h_full()
             .flex()
             .flex_col()
-            .gap(px(2.))
+            .bg(p.window)
             .px(px(10.))
-            .pt(px(14.))
+            .pb(px(10.))
             .child(
                 div()
                     .id("return-to-app")
                     .h(px(34.))
                     .px(px(10.))
-                    .mb(px(14.))
                     .flex()
+                    .flex_none()
                     .items_center()
                     .gap(px(10.))
                     .rounded(px(radius::ROW))
                     .text_color(p.muted)
                     .hover(|row| row.bg(p.hover).text_color(p.fg))
                     .cursor_pointer()
-                    .child(icon("arrow-left", 17., p.muted))
+                    .child(icon("arrow-left", 16., p.muted))
                     .child("Return to app")
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::Close))),
             )
+            .child(div().pt(px(8.)).pb(px(4.)).child(self.nav_search.clone()))
+            .child(div().id("settings-nav").flex_1().min_h_0().overflow_y_scroll().child(groups))
             .child(
                 div()
                     .px(px(10.))
-                    .pb(px(6.))
+                    .pt(px(8.))
                     .text_size(px(text::FOOTNOTE))
                     .text_color(p.subtle)
-                    .child("Settings"),
+                    .child(concat!("Prime Agent Desktop ", env!("CARGO_PKG_VERSION"))),
+            )
+    }
+
+    fn page_title(&self, title: &'static str, blurb: &'static str) -> Div {
+        let p = self.palette;
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .pb(px(6.))
+            .child(div().text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).child(title))
+            .child(div().text_size(px(text::UI)).text_color(p.muted).child(blurb))
+    }
+
+    fn section(&self, label: &'static str) -> Div {
+        div()
+            .pt(px(10.))
+            .text_size(px(text::FOOTNOTE))
+            .text_color(self.palette.subtle)
+            .child(label)
+    }
+
+    fn page_body(&self, window: &Window, cx: &Context<Self>) -> Div {
+        let column = div().w_full().max_w(px(COLUMN)).flex().flex_col().gap(px(14.));
+        match self.page {
+            Page::Providers => match self.selected.and_then(providers::spec) {
+                Some(spec) => column.child(self.provider_page(spec, window, cx)),
+                None => column
+                    .child(self.page_title("Providers", Page::Providers.blurb()))
+                    .child(self.providers_list(cx)),
+            },
+            Page::General => column.child(self.page_title("General", Page::General.blurb())).child(self.general_page(cx)),
+            Page::Appearance => {
+                column.child(self.page_title("Appearance", Page::Appearance.blurb())).child(self.appearance_page(cx))
+            }
+            Page::Shortcuts => {
+                column.child(self.page_title("Keyboard shortcuts", Page::Shortcuts.blurb())).child(self.shortcuts_page())
+            }
+            Page::Connection => {
+                column.child(self.page_title("Connection", Page::Connection.blurb())).child(self.connection_page(cx))
+            }
+            page => column.child(self.page_title(page.label(), page.blurb())).child(self.coming_soon(page)),
+        }
+    }
+
+    // ── pages that are not built yet ──
+
+    fn coming_soon(&self, page: Page) -> Div {
+        let p = self.palette;
+        let mut list = card(p);
+        for (i, (title, detail)) in page.planned().iter().enumerate() {
+            list = list.child(setting_row(p, i == 0, *title, (*detail).to_owned(), badge(p, "Coming soon").into_any_element()));
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .child(
+                div()
+                    .px(px(14.))
+                    .py(px(10.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .rounded(px(radius::ROW))
+                    .border_1()
+                    .border_color(p.hairline)
+                    .text_size(px(text::SMALL))
+                    .text_color(p.muted)
+                    .child(icon("clock", 14., p.muted))
+                    .child("Not in the desktop app yet. Nothing on this page is active, and nothing here is saved."),
+            )
+            .child(list)
+    }
+
+    // ── General ──
+
+    fn general_page(&self, cx: &Context<Self>) -> Div {
+        let p = self.palette;
+        let data_dir = ProvidersFile::path().ok().and_then(|path| path.parent().map(Path::to_path_buf));
+        let log = crash::log_path();
+        let reveal = |id: &'static str, path: Option<PathBuf>, cx: &Context<Self>| -> AnyElement {
+            match path {
+                Some(path) => self
+                    .button(id.into(), "Show in Explorer", ButtonVariant::Secondary)
+                    .on_click(cx.listener(move |_, _, _, cx| cx.reveal_path(&path)))
+                    .into_any_element(),
+                None => badge(p, "Unavailable").into_any_element(),
+            }
+        };
+        let log_shown = log.exists().then(|| log.clone());
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .child(
+                card(p)
+                    .child(setting_row(
+                        p,
+                        true,
+                        "Language",
+                        "The app's language. English is the only one today.".into(),
+                        value_text(p, "English").into_any_element(),
+                    ))
+                    .child(setting_row(
+                        p,
+                        false,
+                        "Reduce motion",
+                        "Follows Windows' \"Show animations in Windows\" (or PRIME_DESKTOP_REDUCED_MOTION=1). Read at start-up.".into(),
+                        value_text(p, if motion::reduced() { "On" } else { "Off" }).into_any_element(),
+                    )),
+            )
+            .child(self.section("Files"))
+            .child(
+                card(p)
+                    .child(setting_row(
+                        p,
+                        true,
+                        "App data",
+                        data_dir
+                            .as_ref()
+                            .map(|dir| dir.display().to_string())
+                            .unwrap_or_else(|| "%LOCALAPPDATA%\\Prime Agent Desktop".into()),
+                        reveal("reveal-data", data_dir.clone(), cx),
+                    ))
+                    .child(setting_row(
+                        p,
+                        false,
+                        "Start-up and crash log",
+                        if log_shown.is_some() {
+                            log.display().to_string()
+                        } else {
+                            format!("{} (nothing logged yet)", log.display())
+                        },
+                        reveal("reveal-log", log_shown, cx),
+                    )),
+            )
+            .child(self.section("About"))
+            .child(
+                card(p)
+                    .child(setting_row(
+                        p,
+                        true,
+                        "Version",
+                        "Prime Agent Desktop, a native Windows app for Prime Agent.".into(),
+                        value_text(p, env!("CARGO_PKG_VERSION")).into_any_element(),
+                    ))
+                    .child(setting_row(
+                        p,
+                        false,
+                        "Updates",
+                        "Checking for and installing new versions from inside the app.".into(),
+                        badge(p, "Coming soon").into_any_element(),
+                    )),
+            )
+    }
+
+    // ── Appearance ──
+
+    fn theme_tile(&self, choice: ThemeChoice, cx: &Context<Self>) -> Stateful<Div> {
+        let p = self.palette;
+        let selected = self.theme == choice;
+        let pane = |window: u32, surface: u32, bar: u32| {
+            div()
+                .flex_1()
+                .h_full()
+                .flex()
+                .bg(gpui::rgb(window))
+                .child(div().w(px(22.)).h_full().p(px(4.)).flex().flex_col().gap(px(3.)).children(
+                    (0..3).map(move |_| div().h(px(4.)).w_full().rounded(px(2.)).bg(gpui::rgb(bar))),
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .bg(gpui::rgb(surface))
+                        .p(px(6.))
+                        .flex()
+                        .flex_col()
+                        .justify_end()
+                        .child(div().h(px(12.)).w_full().rounded(px(4.)).bg(gpui::rgb(bar))),
+                )
+        };
+        let preview = match choice {
+            ThemeChoice::Light => div().size_full().flex().child(pane(0xf9f9f9, 0xfdfdfd, 0xe4e4e4)),
+            ThemeChoice::Dark => div().size_full().flex().child(pane(0x161616, 0x1a1a1a, 0x2e2e2e)),
+            ThemeChoice::System => div()
+                .size_full()
+                .flex()
+                .child(pane(0xf9f9f9, 0xfdfdfd, 0xe4e4e4))
+                .child(pane(0x161616, 0x1a1a1a, 0x2e2e2e)),
+        };
+        div()
+            .id(ElementId::Name(format!("theme-{}", choice.label()).into()))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(8.))
+            .cursor_pointer()
+            .child(
+                div()
+                    .w(px(128.))
+                    .h(px(80.))
+                    .rounded(px(10.))
+                    .border_2()
+                    .border_color(if selected { p.fg } else { p.border })
+                    .overflow_hidden()
+                    .child(preview),
             )
             .child(
                 div()
-                    .id("page-providers")
-                    .h(px(32.))
-                    .px(px(10.))
+                    .text_size(px(text::SMALL))
+                    .text_color(if selected { p.fg } else { p.muted })
+                    .child(match choice {
+                        ThemeChoice::Light => "Light mode",
+                        ThemeChoice::Dark => "Dark mode",
+                        ThemeChoice::System => "System",
+                    }),
+            )
+            .on_click(cx.listener(move |view, _, _, cx| {
+                view.theme = choice;
+                cx.emit(SettingsEvent::Theme(choice));
+                cx.notify();
+            }))
+    }
+
+    fn appearance_page(&self, cx: &Context<Self>) -> Div {
+        let p = self.palette;
+        let tiles = div()
+            .flex()
+            .gap(px(14.))
+            .children(ThemeChoice::ALL.iter().map(|&choice| self.theme_tile(choice, cx)));
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .child(self.section("Theme"))
+            .child(
+                card(p).child(
+                    div()
+                        .px(px(16.))
+                        .py(px(14.))
+                        .flex()
+                        .items_center()
+                        .gap(px(16.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.))
+                                .child(div().text_color(p.fg).child("Light / dark mode"))
+                                .child(
+                                    div()
+                                        .text_size(px(text::SMALL))
+                                        .text_color(p.subtle)
+                                        .child("System follows Windows' app mode and changes with it. Ctrl+Shift+L switches light and dark."),
+                                ),
+                        )
+                        .child(tiles),
+                ),
+            )
+            .child(self.section("Look"))
+            .child(
+                card(p)
+                    .child(setting_row(p, true, "Theme palette", "Colour schemes beyond Prime's monochrome light and dark.".into(), badge(p, "Coming soon").into_any_element()))
+                    .child(setting_row(p, false, "Wallpaper", "An image behind the conversation.".into(), badge(p, "Coming soon").into_any_element()))
+                    .child(setting_row(p, false, "UI font", "The app uses Windows' UI font.".into(), badge(p, "Coming soon").into_any_element()))
+                    .child(setting_row(p, false, "Code font", format!("Code and diffs use {MONO}."), badge(p, "Coming soon").into_any_element()))
+                    .child(setting_row(p, false, "Conversation width", "How wide the conversation column runs.".into(), badge(p, "Coming soon").into_any_element())),
+            )
+    }
+
+    // ── Keyboard shortcuts ──
+
+    fn shortcuts_page(&self) -> Div {
+        let p = self.palette;
+        let mut list = card(p);
+        for (i, (action, keys)) in SHORTCUTS.iter().enumerate() {
+            list = list.child(
+                div()
+                    .h(px(44.))
+                    .px(px(16.))
+                    .flex()
+                    .items_center()
+                    .when(i > 0, |row| row.border_t_1().border_color(p.hairline))
+                    .child(div().flex_1().min_w_0().text_color(p.fg).child(*action))
+                    .child(keycaps(p, *keys)),
+            );
+        }
+        list
+    }
+
+    // ── Connection ──
+
+    fn connection_page(&self, cx: &Context<Self>) -> Div {
+        let p = self.palette;
+        let exe = agent::executable_path();
+        let found = locate(&exe);
+        let agent_dir = providers::agent_dir();
+        let models_json = providers::models_json_path();
+        let status = match &found {
+            Some(path) => format!("Found · {}", path.display()),
+            None => format!("Not found: {}. Install Prime Agent on PATH or set PRIME_AGENT_PATH.", exe.display()),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .child(
+                card(p)
+                    .child(setting_row(
+                        p,
+                        true,
+                        "Prime Agent",
+                        status,
+                        match found.clone() {
+                            Some(path) => self
+                                .button("reveal-agent".into(), "Show in Explorer", ButtonVariant::Secondary)
+                                .on_click(cx.listener(move |_, _, _, cx| cx.reveal_path(&path)))
+                                .into_any_element(),
+                            None => status_pill(p, p.danger, "Missing").into_any_element(),
+                        },
+                    ))
+                    .child(setting_row(
+                        p,
+                        false,
+                        "Protocol",
+                        "Each session starts `prime-agent --mode acp` in its folder and talks Agent Client Protocol over stdio.".into(),
+                        value_text(p, "ACP").into_any_element(),
+                    ))
+                    .child(setting_row(
+                        p,
+                        false,
+                        "Agent folder",
+                        agent_dir
+                            .as_ref()
+                            .map(|dir| dir.display().to_string())
+                            .unwrap_or_else(|| "~/.prime/agent could not be located".into()),
+                        match agent_dir.clone().filter(|dir| dir.exists()) {
+                            Some(dir) => self
+                                .button("reveal-agent-dir".into(), "Show in Explorer", ButtonVariant::Secondary)
+                                .on_click(cx.listener(move |_, _, _, cx| cx.reveal_path(&dir)))
+                                .into_any_element(),
+                            None => badge(p, "Not created yet").into_any_element(),
+                        },
+                    ))
+                    .child(setting_row(
+                        p,
+                        false,
+                        "Models file",
+                        models_json
+                            .map(|path| format!("{} (SubQ and the custom endpoint)", path.display()))
+                            .unwrap_or_else(|| "~/.prime/agent/models.json".into()),
+                        div().into_any_element(),
+                    )),
+            )
+            .child(self.section("Remote"))
+            .child(card(p).child(setting_row(
+                p,
+                true,
+                "Remote and cloud sessions",
+                "Run sessions on another machine and follow them here.".into(),
+                badge(p, "Coming soon").into_any_element(),
+            )))
+    }
+}
+
+/// `path` if it is a file, or the file a bare name finds on PATH.
+fn locate(path: &Path) -> Option<PathBuf> {
+    if path.is_file() {
+        return Some(path.to_path_buf());
+    }
+    if path.components().count() != 1 {
+        return None;
+    }
+    let paths = std::env::var_os("PATH")?;
+    std::env::split_paths(&paths).map(|dir| dir.join(path)).find(|candidate| candidate.is_file())
+}
+
+fn card(p: Palette) -> Div {
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .rounded(px(radius::CARD))
+        .bg(p.raised)
+        .border_1()
+        .border_color(p.hairline)
+}
+
+/// A settings row: title and muted description on the left, the control on the right.
+fn setting_row(p: Palette, first: bool, title: &'static str, detail: String, control: AnyElement) -> Div {
+    div()
+        .min_h(px(56.))
+        .px(px(16.))
+        .py(px(10.))
+        .flex()
+        .items_center()
+        .gap(px(16.))
+        .when(!first, |row| row.border_t_1().border_color(p.hairline))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .child(div().text_color(p.fg).child(title))
+                .child(div().text_size(px(text::SMALL)).text_color(p.subtle).child(detail)),
+        )
+        .child(div().flex_none().child(control))
+}
+
+fn badge(p: Palette, label: &'static str) -> Div {
+    div()
+        .h(px(22.))
+        .px(px(9.))
+        .flex()
+        .items_center()
+        .rounded_full()
+        .border_1()
+        .border_color(p.border)
+        .text_size(px(text::FOOTNOTE))
+        .text_color(p.muted)
+        .child(label)
+}
+
+fn value_text(p: Palette, value: &'static str) -> Div {
+    div().text_size(px(text::SMALL)).text_color(p.muted).child(value)
+}
+
+fn status_pill(p: Palette, dot: gpui::Hsla, label: &'static str) -> Div {
+    div()
+        .h(px(22.))
+        .px(px(8.))
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .rounded_full()
+        .bg(p.card)
+        .text_size(px(text::FOOTNOTE))
+        .text_color(p.muted)
+        .child(div().size(px(6.)).rounded_full().bg(dot))
+        .child(label)
+}
+
+/// `Ctrl+Shift+L` as hairline keycaps.
+fn keycaps(p: Palette, keys: &'static str) -> Div {
+    div().flex().items_center().gap(px(4.)).children(keys.split('+').filter(|k| !k.is_empty()).map(move |key| {
+        div()
+            .min_w(px(22.))
+            .h(px(22.))
+            .px(px(6.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(5.))
+            .border_1()
+            .border_color(p.border)
+            .bg(p.surface)
+            .text_size(px(text::FOOTNOTE))
+            .text_color(p.muted)
+            .child(key)
+    }))
+}
+
+/// An on / off switch, 30 x 18.
+fn switch(p: Palette, id: ElementId, on: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .w(px(30.))
+        .h(px(18.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .px(px(2.))
+        .rounded_full()
+        .border_1()
+        .border_color(if on { p.fg } else { p.border })
+        .bg(if on { p.fg } else { p.hover })
+        .when(on, |s| s.justify_end())
+        .cursor_pointer()
+        .child(div().size(px(12.)).rounded_full().bg(if on { p.surface } else { p.muted }))
+}
+
+/// `131072` → `131K`, `4000000` → `4M`.
+pub fn context_label(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        let m = tokens as f64 / 1_000_000.;
+        if (m - m.round()).abs() < 0.05 { format!("{}M", m.round() as u64) } else { format!("{m:.1}M") }
+    } else if tokens >= 1000 {
+        format!("{}K", tokens / 1000)
+    } else {
+        tokens.to_string()
+    }
+}
+
+impl SettingsView {
+    // ── Providers ──
+
+    fn providers_list(&self, cx: &Context<Self>) -> Div {
+        let p = self.palette;
+        let query = self.search.read(cx).text().to_owned();
+        let shown: Vec<&'static ProviderSpec> = PROVIDERS.iter().filter(|spec| matches(spec, &query)).collect();
+        let mut list = card(p);
+        for (i, spec) in shown.iter().copied().enumerate() {
+            let id = spec.id;
+            let models = self.catalogs.get(id).map(|catalog| {
+                let on = catalog.models.iter().filter(|m| self.file.model_enabled(id, m)).count();
+                format!("{} models · {on} on", catalog.models.len())
+            });
+            let detail = match (spec.id, self.file.base_url(spec)) {
+                (CUSTOM, None) => spec.blurb.to_owned(),
+                (_, Some(url)) => url,
+                (_, None) => spec.blurb.to_owned(),
+            };
+            list = list.child(
+                div()
+                    .id(ElementId::Name(format!("provider-{id}").into()))
+                    .px(px(16.))
+                    .py(px(12.))
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .when(i > 0, |row| row.border_t_1().border_color(p.hairline))
+                    .when(i == 0, |row| row.rounded_t(px(radius::CARD)))
+                    .when(i + 1 == shown.len(), |row| row.rounded_b(px(radius::CARD)))
+                    .hover(|row| row.bg(p.hover))
+                    .cursor_pointer()
+                    .child(self.logo(spec))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(div().font_weight(FontWeight::MEDIUM).text_color(p.fg).child(spec.name))
+                                    .child(self.status(spec)),
+                            )
+                            .child(div().text_size(px(text::SMALL)).text_color(p.subtle).truncate().child(detail)),
+                    )
+                    .when_some(models, |row, models| {
+                        row.child(div().flex_none().text_size(px(text::FOOTNOTE)).text_color(p.subtle).child(models))
+                    })
+                    .child(icon("chevron-right", 16., p.subtle))
+                    .on_click(cx.listener(move |view, _, _, cx| view.open_provider(id, cx))),
+            );
+        }
+        if shown.is_empty() {
+            list = list.child(
+                div()
+                    .p(px(16.))
+                    .text_size(px(text::SMALL))
+                    .text_color(p.subtle)
+                    .child(format!("No provider matches \"{}\".", query.trim())),
+            );
+        }
+        let notes = [self.file_error.clone().map(|e| (false, e)), self.sync_note.clone()];
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .child(div().pt(px(4.)).child(self.search.clone()))
+            .children(notes.into_iter().flatten().map(|(ok, text)| {
+                div()
+                    .text_size(px(text::SMALL))
+                    .text_color(if ok { p.muted } else { p.warning })
+                    .child(text)
+            }))
+            .child(list)
+            .child(self.section("Storage"))
+            .child(self.storage_card())
+    }
+
+    fn provider_page(&self, spec: &'static ProviderSpec, window: &Window, cx: &Context<Self>) -> Div {
+        let p = self.palette;
+        let _ = window;
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .child(
+                div()
+                    .id("back-to-providers")
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(text::SMALL))
+                    .text_color(p.muted)
+                    .hover(|row| row.text_color(p.fg))
+                    .cursor_pointer()
+                    .child(icon("arrow-left", 14., p.muted))
+                    .child("Providers")
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.selected = None;
+                        view.model_list = None;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(self.logo(spec))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(div().text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).child(spec.name))
+                            .child(div().text_size(px(text::SMALL)).text_color(p.muted).child(spec.blurb)),
+                    ),
+            )
+            .child(card(p).child(self.row(spec, true, cx)))
+            .child(self.models_section(spec, cx))
+    }
+
+    fn models_section(&self, spec: &'static ProviderSpec, cx: &Context<Self>) -> Div {
+        let p = self.palette;
+        let id = spec.id;
+        let fetching = self.fetching.contains(id);
+        let catalog = self.catalogs.get(id);
+        let query = self.model_search.read(cx).text().to_owned();
+        let mut refresh = self.button(format!("refresh-{id}"), "Refresh list", ButtonVariant::Secondary);
+        refresh = if fetching {
+            refresh.loading(None, clock::now())
+        } else {
+            refresh.on_click(cx.listener(move |view, _, _, cx| view.fetch_models(id, cx)))
+        };
+        let summary = match catalog {
+            Some(catalog) => {
+                let on = catalog.models.iter().filter(|m| self.file.model_enabled(id, m)).count();
+                format!(
+                    "{} models from {} · {on} on · fetched {}",
+                    catalog.models.len(),
+                    spec.name,
+                    model_catalog::age(catalog.fetched_at, model_catalog::now_s())
+                )
+            }
+            None if fetching => format!("Fetching {}'s model list…", spec.name),
+            None => "Not fetched yet.".to_owned(),
+        };
+        let mut section = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                div()
+                    .pt(px(10.))
                     .flex()
                     .items_center()
                     .gap(px(10.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child("Models"))
+                            .child(div().text_size(px(text::SMALL)).text_color(p.subtle).child(summary)),
+                    )
+                    .child(refresh),
+            );
+        if let Some(error) = self.fetch_errors.get(id) {
+            section = section.child(
+                div()
+                    .px(px(14.))
+                    .py(px(10.))
+                    .flex()
+                    .items_start()
+                    .gap(px(8.))
                     .rounded(px(radius::ROW))
-                    .when(self.page == Page::Providers, |row| row.bg(p.raised).text_color(p.fg))
-                    .child(icon("plug", 17., p.muted))
-                    .child("Providers"),
+                    .border_1()
+                    .border_color(p.danger)
+                    .text_size(px(text::SMALL))
+                    .text_color(p.danger)
+                    .child(icon("circle-alert", 14., p.danger))
+                    .child(div().flex_1().min_w_0().child(error.clone())),
+            );
+        }
+        let Some(catalog) = catalog else {
+            if !fetching && !self.fetch_errors.contains_key(id) {
+                let hint = if Self::lists_without_key(spec) {
+                    format!("Refresh to list every model {} offers.", spec.name)
+                } else {
+                    format!("Add a key and the app lists every model {} offers on that key.", spec.name)
+                };
+                section = section.child(div().text_size(px(text::SMALL)).text_color(p.muted).child(hint));
+            }
+            return section;
+        };
+        if catalog.models.is_empty() {
+            return section.child(
+                div()
+                    .text_size(px(text::SMALL))
+                    .text_color(p.muted)
+                    .child(format!("{} answered with an empty model list.", spec.name)),
+            );
+        }
+        section = section.child(self.model_search.clone());
+        let shown: Vec<&Model> = catalog.models.iter().filter(|m| model_catalog::matches(m, &query)).collect();
+        if shown.is_empty() {
+            return section.child(
+                div()
+                    .text_size(px(text::SMALL))
+                    .text_color(p.subtle)
+                    .child(format!("No model matches \"{}\".", query.trim())),
+            );
+        }
+        let searching = !query.trim().is_empty();
+        for (category, members) in model_catalog::group(shown) {
+            let open = searching || self.group_open(id, category);
+            let on = members.iter().filter(|m| self.file.model_enabled(id, m)).count();
+            let guessed = members.iter().filter(|m| m.source == Source::Name).count();
+            let provenance = if guessed == 0 {
+                "from the API".to_owned()
+            } else if guessed == members.len() {
+                "guessed from model names".to_owned()
+            } else {
+                format!("{guessed} guessed from names")
+            };
+            let all_on = on == members.len();
+            let header = div()
+                .id(ElementId::Name(format!("group-{id}-{category:?}").into()))
+                .h(px(44.))
+                .px(px(14.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .cursor_pointer()
+                .child(icon(if open { "chevron-down" } else { "chevron-right" }, 14., p.muted))
+                .child(div().font_weight(FontWeight::MEDIUM).text_color(p.fg).child(category.label()))
+                .child(
+                    div()
+                        .text_size(px(text::FOOTNOTE))
+                        .text_color(p.subtle)
+                        .child(format!("{} · {on} on · {provenance}", members.len())),
+                )
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .id(ElementId::Name(format!("group-all-{id}-{category:?}").into()))
+                        .px(px(8.))
+                        .h(px(24.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(6.))
+                        .text_size(px(text::FOOTNOTE))
+                        .text_color(p.muted)
+                        .hover(|b| b.bg(p.hover).text_color(p.fg))
+                        .child(if all_on { "Turn all off" } else { "Turn all on" })
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            cx.stop_propagation();
+                            view.set_group(id, category, !all_on, cx);
+                        })),
+                )
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    if !view.flipped.remove(&(id, category)) {
+                        view.flipped.insert((id, category));
+                    }
+                    cx.notify();
+                }));
+            let mut group = card(p).child(header);
+            if open {
+                for model in members {
+                    group = group.child(self.model_line(id, model, cx));
+                }
+            }
+            section = section.child(group);
+        }
+        section.child(
+            div()
+                .text_size(px(text::FOOTNOTE))
+                .text_color(p.subtle)
+                .child("Switched-off models stay out of the composer's model menu and the default-model list. Categories come from the provider's metadata where it gives any, otherwise from the model's name."),
+        )
+    }
+
+    fn model_line(&self, id: &'static str, model: &Model, cx: &Context<Self>) -> Div {
+        let p = self.palette;
+        let on = self.file.model_enabled(id, model);
+        let owned = model.clone();
+        div()
+            .min_h(px(44.))
+            .px(px(14.))
+            .py(px(6.))
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .border_t_1()
+            .border_color(p.hairline)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .child(div().truncate().text_color(if on { p.fg } else { p.muted }).child(model.label().to_owned()))
+                    .when(model.name.is_some(), |col| {
+                        col.child(
+                            div()
+                                .truncate()
+                                .font_family(MONO)
+                                .text_size(px(text::FOOTNOTE))
+                                .text_color(p.subtle)
+                                .child(model.id.clone()),
+                        )
+                    }),
+            )
+            .when_some(model.context, |row, tokens| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(text::FOOTNOTE))
+                        .text_color(p.subtle)
+                        .child(format!("{} context", context_label(tokens))),
+                )
+            })
+            .child(
+                switch(p, ElementId::Name(format!("toggle-{id}-{}", model.id).into()), on)
+                    .on_click(cx.listener(move |view, _, _, cx| view.toggle_model(id, &owned, cx))),
             )
     }
 
@@ -748,17 +1983,6 @@ impl SettingsView {
     }
 }
 
-fn card(p: Palette) -> Div {
-    div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .rounded(px(radius::CARD))
-        .bg(p.raised)
-        .border_1()
-        .border_color(p.hairline)
-}
-
 fn model_row(p: Palette, id: String, label: &str, chosen: bool, quiet: bool) -> gpui::Stateful<Div> {
     div()
         .id(ElementId::Name(id.into()))
@@ -786,6 +2010,7 @@ pub fn matches(spec: &ProviderSpec, query: &str) -> bool {
             .any(|field| field.to_lowercase().contains(&query))
 }
 
+
 impl Focusable for SettingsView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
@@ -795,42 +2020,10 @@ impl Focusable for SettingsView {
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
-        if self.tests.values().any(|t| matches!(t, TestState::Running)) {
+        if self.tests.values().any(|t| matches!(t, TestState::Running)) || !self.fetching.is_empty() {
             window.request_animation_frame();
         }
-        let query = self.search.read(cx).text().to_owned();
-        let shown: Vec<&'static ProviderSpec> = PROVIDERS.iter().filter(|spec| matches(spec, &query)).collect();
-        let mut list = card(p);
-        for (i, spec) in shown.iter().enumerate() {
-            list = list.child(self.row(spec, i == 0, cx));
-        }
-        if shown.is_empty() {
-            list = list.child(
-                div().p(px(16.)).text_size(px(text::SMALL)).text_color(p.subtle).child(format!("No provider matches \"{}\".", query.trim())),
-            );
-        }
-        let notes = [self.file_error.clone().map(|e| (false, e)), self.sync_note.clone()];
-        let column = div()
-            .w_full()
-            .max_w(px(COLUMN))
-            .flex()
-            .flex_col()
-            .gap(px(14.))
-            .child(div().text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).child("Providers"))
-            .child(div().text_size(px(text::UI)).text_color(p.muted).child(
-                "Add a key to run Prime Agent on that provider's models. Keys never leave this machine except in requests to the provider.",
-            ))
-            .child(div().pt(px(4.)).child(self.search.clone()))
-            .children(notes.into_iter().flatten().map(|(ok, text)| {
-                div()
-                    .text_size(px(text::SMALL))
-                    .text_color(if ok { p.muted } else { p.warning })
-                    .child(text)
-            }))
-            .child(list)
-            .child(div().pt(px(8.)).text_size(px(text::FOOTNOTE)).text_color(p.subtle).child("Storage"))
-            .child(self.storage_card())
-            .child(div().h(px(40.)));
+        let body = self.page_body(window, cx);
         div()
             .id("settings")
             .key_context(CONTEXT)
@@ -850,13 +2043,13 @@ impl Render for SettingsView {
                     .h_full()
                     .overflow_y_scroll()
                     .bg(p.surface)
-                    .rounded_tl(px(12.))
                     .flex()
                     .flex_col()
                     .items_center()
                     .px(px(32.))
-                    .pt(px(40.))
-                    .child(column),
+                    .pt(px(28.))
+                    .pb(px(40.))
+                    .child(body),
             )
     }
 }
@@ -874,5 +2067,47 @@ mod tests {
         assert!(matches(subq, "SUBQ_API"));
         assert!(!matches(subq, "anthropic"));
         assert!(matches(providers::spec(CUSTOM).unwrap(), "openai-compatible"));
+    }
+
+    #[test]
+    fn every_minimax_page_is_listed_once_and_opens_by_key() {
+        let pages: Vec<Page> = Page::all().collect();
+        assert_eq!(pages.len(), 15);
+        for page in &pages {
+            assert_eq!(Page::from_key(page.key()), Some(*page));
+            assert_eq!(pages.iter().filter(|p| *p == page).count(), 1);
+            assert!(crate::assets::has_icon(page.icon()), "{:?}", page);
+        }
+        assert_eq!(Page::from_key(" Providers "), Some(Page::Providers));
+        assert_eq!(Page::from_key("nope"), None);
+        // Built pages say nothing is planned; the rest list what is coming.
+        for page in [Page::General, Page::Appearance, Page::Shortcuts, Page::Providers, Page::Connection] {
+            assert!(page.planned().is_empty(), "{:?}", page);
+        }
+        for page in pages.iter().filter(|p| !matches!(p, Page::General | Page::Appearance | Page::Shortcuts | Page::Providers | Page::Connection)) {
+            assert!(!page.planned().is_empty(), "{:?}", page);
+        }
+    }
+
+    #[test]
+    fn shortcuts_page_lists_real_keys() {
+        assert!(SHORTCUTS.iter().any(|(_, keys)| *keys == "Ctrl+,"));
+        assert!(SHORTCUTS.iter().all(|(action, keys)| !action.is_empty() && !keys.is_empty()));
+    }
+
+    #[test]
+    fn context_lengths_read_short() {
+        assert_eq!(context_label(131_072), "131K");
+        assert_eq!(context_label(4_000_000), "4M");
+        assert_eq!(context_label(1_048_576), "1M");
+        assert_eq!(context_label(2_500_000), "2.5M");
+        assert_eq!(context_label(512), "512");
+    }
+
+    #[test]
+    fn locate_finds_files_and_refuses_missing_paths() {
+        assert!(locate(Path::new("definitely-not-a-prime-agent-binary.exe")).is_none());
+        let here = std::env::current_exe().unwrap();
+        assert_eq!(locate(&here), Some(here.clone()));
     }
 }
