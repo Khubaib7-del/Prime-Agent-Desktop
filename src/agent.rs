@@ -180,6 +180,12 @@ impl Drop for Engine {
     }
 }
 
+/// The Prime Agent executable the app starts (see [`executable`] for the lookup order);
+/// Settings > Connection shows it.
+pub fn executable_path() -> PathBuf {
+    executable()
+}
+
 /// The Prime Agent executable, first match wins:
 /// 1. `PRIME_AGENT_PATH` (an explicit override, for development and CI);
 /// 2. `prime-agent.exe` beside `prime-agent-desktop.exe`;

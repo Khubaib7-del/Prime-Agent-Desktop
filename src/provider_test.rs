@@ -15,9 +15,13 @@ use std::{
 use serde_json::Value;
 
 use crate::{
+    model_catalog::{self, Model},
     providers::{ProviderSpec, SUBQ, TestStyle},
     secret::{Secret, redact},
 };
+
+/// Most pages read from a paged model list (Anthropic pages at up to 1000 models).
+const MAX_PAGES: usize = 20;
 
 /// Whole-request limit per call.
 const TIMEOUT_S: u64 = 30;
@@ -319,6 +323,54 @@ pub fn test(spec: &ProviderSpec, base_url: &str, key: &Secret) -> Outcome {
     judge(spec, &borrowed, &secrets)
 }
 
+/// The request for one page of the provider's whole model list (`after`: Anthropic's paging
+/// cursor). OpenRouter's and SubQ's lists are public; the key goes along when there is one.
+pub fn list_request(spec: &ProviderSpec, base_url: &str, key: Option<&Secret>, after: Option<&str>) -> Request {
+    match spec.test {
+        TestStyle::Anthropic => {
+            let mut url = format!("{base_url}/models?limit=1000");
+            if let Some(after) = after {
+                url.push_str("&after_id=");
+                url.push_str(after);
+            }
+            let mut headers: Vec<String> = key.map(|k| format!("x-api-key: {}", k.expose())).into_iter().collect();
+            headers.push("anthropic-version: 2023-06-01".into());
+            Request::get(Role::List, url, headers)
+        }
+        _ => Request::get(
+            Role::List,
+            format!("{base_url}/models"),
+            key.map(|k| format!("Authorization: Bearer {}", k.expose())).into_iter().collect(),
+        ),
+    }
+}
+
+/// Fetches the provider's full model list (blocking; call it off the UI thread). Every model
+/// comes from the provider's answer; a failure is the provider's or curl's own error, redacted.
+pub fn list_models(spec: &ProviderSpec, base_url: &str, key: Option<&Secret>) -> Result<Vec<Model>, String> {
+    let secrets: Vec<&Secret> = key.into_iter().collect();
+    let mut models: Vec<Model> = Vec::new();
+    let mut after: Option<String> = None;
+    for _ in 0..MAX_PAGES {
+        let request = list_request(spec, base_url, key, after.as_deref());
+        let (status, _, body) = run(&request, &secrets)
+            .map_err(|error| format!("Could not reach {}: {error}", host(&request.url)))?;
+        if !(200..300).contains(&status) {
+            return Err(failure(status, &body, &secrets));
+        }
+        for model in model_catalog::parse(&body)? {
+            if !models.iter().any(|seen| seen.id == model.id) {
+                models.push(model);
+            }
+        }
+        match model_catalog::next_page(&body) {
+            Some(next) if spec.test == TestStyle::Anthropic && after.as_deref() != Some(next.as_str()) => after = Some(next),
+            _ => break,
+        }
+    }
+    Ok(models)
+}
+
 fn host(url: &str) -> String {
     url::Url::parse(url)
         .ok()
@@ -373,6 +425,20 @@ mod tests {
         assert!(probe.contains(SUBQ_PROBE_MODEL));
         // No temperature (Savant rejects anything but 1).
         assert!(!probe.contains("temperature"));
+    }
+
+    #[test]
+    fn model_list_requests_page_anthropic_and_carry_the_key_only_when_there_is_one() {
+        let k = key();
+        let first = list_request(spec("anthropic").unwrap(), "https://api.anthropic.com/v1", Some(&k), None);
+        assert_eq!(first.url, "https://api.anthropic.com/v1/models?limit=1000");
+        assert_eq!(first.headers[0], "x-api-key: sk-test-SECRET-0123456789");
+        let next = list_request(spec("anthropic").unwrap(), "https://api.anthropic.com/v1", Some(&k), Some("claude-3-5-haiku-20241022"));
+        assert_eq!(next.url, "https://api.anthropic.com/v1/models?limit=1000&after_id=claude-3-5-haiku-20241022");
+        let open = list_request(spec("openrouter").unwrap(), "https://openrouter.ai/api/v1", None, None);
+        assert_eq!((open.url.as_str(), open.headers.len()), ("https://openrouter.ai/api/v1/models", 0));
+        let subq = list_request(spec(SUBQ).unwrap(), "https://api.subq.ai/v1", Some(&k), None);
+        assert_eq!(subq.config().unwrap(), "url = \"https://api.subq.ai/v1/models\"\nheader = \"Authorization: Bearer sk-test-SECRET-0123456789\"\n");
     }
 
     #[test]

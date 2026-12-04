@@ -70,11 +70,20 @@ your PC". Choose **More info → Run anyway**.
   `resource_link`.
 - **Model and effort.** The picker lists the `model` and `thought_level` options Prime Agent
   advertises in `session/new` and changes them with `session/set_config_option`.
-- **Providers and API keys** (Ctrl+, or the palette). Full-window settings with SubQ, Prime
-  Inference, OpenAI, Anthropic, OpenRouter and a custom OpenAI-compatible endpoint: paste a key
-  (stored only in Windows Credential Manager, handed to Prime Agent as an environment variable),
-  test the connection for real (latency and model list), pick the model new sessions start on.
-  SubQ Savant is added to Prime Agent's `models.json` by variable name. See `docs/providers.md`.
+- **Settings** (Ctrl+, or the sidebar's Settings entry). Full-window, MiniMax's pages in its three
+  groups with a settings search: General (language, motion, app data and crash log, version),
+  Appearance (Light / Dark / System theme, saved in `app.json`; System follows Windows' app
+  mode live), Keyboard shortcuts, Providers and Connection (where Prime Agent is found, the agent
+  folder, models.json) are wired; Voice, Personalization, Browser, Plugins, Skills, MCP, Agents,
+  Hooks, Usage and Account say plainly that they are coming and show nothing pretend.
+- **Providers and models.** SubQ, Prime Inference, OpenAI, Anthropic, OpenRouter and a custom
+  OpenAI-compatible endpoint, each with its official logo. Open one to paste a key (stored only in
+  Windows Credential Manager, handed to Prime Agent as an environment variable), test the
+  connection for real, pick the model new sessions start on, and see the provider's whole model
+  list as its own `/models` API returns it, grouped by category (from the API's metadata where it
+  gives any, otherwise guessed from the name and labelled so), searchable, with a switch per
+  model and per category. Switched-off models leave the composer's model menu. SubQ Savant is
+  added to Prime Agent's `models.json` by variable name. See `docs/providers.md`.
 - **Agent trail.** Thinking (expandable to the thought text), tool calls with an icon per ACP kind
   and expandable output, consecutive steps folded into one summary line ("Thought once, read 2
   files, ran 1 command"), a live working row, and the elapsed run time. No token or speed figures
@@ -93,13 +102,19 @@ your PC". Choose **More info → Run anyway**.
   the transcript to that cell. Prime Agent doesn't send a subagent's own tool calls, progress
   notes or tool-call count over ACP, so the pane shows none
   (see [docs/subagents.md](docs/subagents.md)).
-- **Theme.** Prime dark and light (Ctrl+Shift+L). Windows' "Show animations" setting turns the
+- **Layout.** MiniMax's: one title strip across the window (mark, sidebar toggle and search over
+  the sidebar, the caption buttons at the far right), the conversation and the right pane side by
+  side under it with the header and the pane's tabs on one row; opening the pane narrows the
+  chat, nothing overlays it. Popovers, menus and tooltips are flat surfaces in a 1 px border, no
+  drop shadows.
+- **Theme.** Prime dark and light (Ctrl+Shift+L, or Settings › Appearance, which also offers System). Windows' "Show animations" setting turns the
   butterfly's flight and the working animations off (or set `PRIME_DESKTOP_REDUCED_MOTION=1`).
 - **Brand.** The Prime Agent butterfly in the window, taskbar and exe icon; on the empty state it
   flies (wings folding about the body in bursts of beats, bobbing on simple physics), and running
   work shows the ◇◈◆ pulse from Prime Agent's terminal UI (see [docs/brand.md](docs/brand.md)).
 
-Not built yet: the Terminal tab and result cards with Review / Undo. See the roadmap below.
+Not built yet: the Terminal tab, result cards with Review / Undo and the "coming soon" Settings
+pages. See the roadmap below.
 
 ## Requirements
 
@@ -150,9 +165,15 @@ compiles a large dependency tree.
 
 `.github/workflows/windows.yml` runs on every push and pull request on `windows-latest`: it
 checks out Oxyn at the pinned revision, overlays Pro with the `OXYN_PRO_TOKEN` secret (required on
-pushes), builds with `cargo build --locked`, launches the app without Prime Agent and uploads
-screenshots as the `screenshot` artifact, runs `cargo test --locked`, then builds the release exe
-and packages it with the bundled engine (`packaging/package.ps1`). It checks that the bundled
+pushes), builds with `cargo build --locked`, launches the app without Prime Agent and uploads a
+screenshot of the window (a 1280 x 720 window, MiniMax's reference size, when the runner's screen
+can be raised to 1920 x 1080; maximized otherwise), then again in the light theme
+(`PRIME_DESKTOP_THEME=light`), with the command palette and the `@` popover open
+(`PRIME_DESKTOP_OPEN=palette` / `mention:<query>`), every Settings page (`settings:<page>`),
+OpenRouter's live public model list (`settings:providers/openrouter`), the right pane's tabs
+(`pane:<tab>[+wide][+menu][+expand]`) and the Subagents tab populated by a replayed recording
+(`PRIME_DESKTOP_REPLAY=tests/fixtures/acp/subagents-live.jsonl`), as the `screenshot` artifact,
+runs `cargo test --locked`, then builds the release exe and packages it with the bundled engine (`packaging/package.ps1`). It checks that the bundled
 engine answers ACP `initialize` (`scripts/acp-smoke.ps1`) and uploads `prime-agent-desktop` (the
 app folder with the engine) and `prime-agent-desktop-setup` (the installer) as artifacts.
 
@@ -184,6 +205,13 @@ src/
   flight.rs        the butterfly's wingbeat and flight physics (pure, fixed-step, tested)
   input.rs         multi-line prompt input on Oxyn's text buffer
   config.rs        ACP config options (model, effort)
+  settings.rs      full-window Settings: MiniMax's pages, Providers with each provider's models
+  providers.rs     the provider catalog, providers.json (keys never), models.json entries
+  provider_test.rs Test connection and the model-list requests (system curl, key on stdin)
+  model_catalog.rs a provider's /models answer parsed and grouped by category (tested)
+  prefs.rs         app.json: the theme choice
+  caption.rs       the window's own minimise / maximise / close
+  glass.rs         popover surface (flat, 1 px border) and placement
   subagents.rs     the Subagents pane's state, reduced from Prime Agent's ACP frames (tested)
   session.rs       saved sessions
   workspace.rs     attachments and Git changes
@@ -196,7 +224,8 @@ assets/
 docs/              plan, reference analysis, Oxyn feedback, brand notes, subagents over ACP
 packaging/         release packaging (bundled engine, Inno Setup installer, notices)
 scripts/           Oxyn fetch, CI screenshot, ACP smoke test
-tests/fixtures/    recorded ACP streams (subagents) for the reducer tests and the replay
+tests/fixtures/    recorded ACP streams (subagents) for the reducer tests and the replay;
+                   providers' /models answers (models/) for the catalog tests
 ```
 
 ### Replaying a recorded ACP stream

@@ -16,7 +16,7 @@ use gpui::{
     AnyElement, AnyView, App, Bounds, ClickEvent, Context, Div, ElementId, Entity, ExternalPaths,
     FocusHandle, Focusable, FollowMode, FontWeight, HighlightStyle, IntoElement, ListAlignment,
     ListOffset, ListState, PathPromptOptions, Pixels, Render, ScrollHandle, SharedString, Stateful, StyledText,
-    UniformListScrollHandle, WeakEntity, Window, anchored, canvas, deferred, div, list, prelude::*, px,
+    UniformListScrollHandle, WeakEntity, Window, WindowAppearance, anchored, canvas, deferred, div, list, prelude::*, px,
     uniform_list,
 };
 use oxyn_core::{
@@ -41,10 +41,11 @@ use crate::{
     motion::{self, Reveal},
     palette::{self, CommandPalette},
     pane_tabs::{self, PaneTabs, Pins, TabKind},
-    providers,
+    prefs::{Prefs, ThemeChoice},
+    providers::{self, ProvidersFile},
     secret,
     session::History,
-    settings::{self, SettingsEvent, SettingsView},
+    settings::{self, Page, SettingsEvent, SettingsView},
     splash, stream,
     subagents::{EntryKind, Phase, Subagent},
     theme::{self, Palette, radius, text},
@@ -74,11 +75,14 @@ gpui::actions!(
 
 const PANE_OPEN: Duration = Duration::from_millis(320);
 const PANE_CLOSE: Duration = Duration::from_millis(240);
-const SIDEBAR_WIDTH: f32 = 260.;
-const RIGHT_WIDTH: f32 = pane_tabs::NORMAL_WIDTH;
-/// The right pane's top strip under the window's caption buttons, and its tab row.
-const PANE_CAPTION_H: f32 = caption::BUTTON_H;
-const PANE_TABS_H: f32 = 40.;
+/// MiniMax's sidebar (about 240 px in its 1280 px window).
+const SIDEBAR_WIDTH: f32 = 240.;
+/// The window's top strip, as tall as the caption buttons at its right end. Over the sidebar it
+/// carries the mark, the sidebar toggle and search; over the conversation and the right pane it
+/// is empty drag space, so nothing ever sits under the caption buttons.
+const TITLE_H: f32 = caption::BUTTON_H;
+/// The conversation's header and the right pane's tab row: one row, side by side.
+const HEADER_H: f32 = 44.;
 /// Rows the Files tab lists (the index holds up to `mention::MAX_ENTRIES`).
 const FILE_ROW_H: f32 = 28.;
 const COLUMN: f32 = 768.;
@@ -141,7 +145,6 @@ impl Render for TabDrag {
             .bg(p.raised)
             .border_1()
             .border_color(p.border)
-            .shadow_md()
             .opacity(0.92)
             .text_size(px(text::UI))
             .text_color(p.fg)
@@ -210,6 +213,11 @@ pub struct Shell {
     indexes: HashMap<PathBuf, IndexState>,
     /// The full-window settings screen while it is open.
     settings: Option<Entity<SettingsView>>,
+    /// app.json: the theme choice.
+    prefs: Prefs,
+    /// providers.json as last read: which models the user switched off (the model menu leaves
+    /// them out). Re-read when Settings closes.
+    providers_file: ProvidersFile,
     /// The composer's window bounds as last painted: the `@`, model and `+` popovers open
     /// beside it (src/glass.rs) instead of over it.
     composer_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -305,7 +313,15 @@ impl Session {
 
 impl Shell {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let palette = Palette::dark();
+        let prefs = Prefs::load();
+        let palette = palette_for(prefs.theme, window);
+        // "System" follows Windows' app mode while the app runs.
+        cx.observe_window_appearance(window, |shell, window, cx| {
+            if shell.prefs.theme == ThemeChoice::System {
+                shell.apply_palette(palette_for(ThemeChoice::System, window), cx);
+            }
+        })
+        .detach();
         let draft = cx.new(|cx| PromptInput::new(cx, PLACEHOLDER_NEW, palette));
         let handle = draft.read(cx).focus_handle().clone();
         window.focus(&handle, cx);
@@ -328,7 +344,7 @@ impl Shell {
             focus: cx.focus_handle(),
             palette,
             sidebar: Pane::new(SIDEBAR_WIDTH, true),
-            details: Pane::new(RIGHT_WIDTH, false),
+            details: Pane::new(pane_tabs::NORMAL_MIN, false),
             details_wide: false,
             pins: Pins::load(),
             pins_editing: false,
@@ -364,6 +380,8 @@ impl Shell {
             mention_dismissed: None,
             indexes: HashMap::new(),
             settings: None,
+            prefs,
+            providers_file: ProvidersFile::load().unwrap_or_default(),
             composer_bounds: Rc::default(),
         };
         if let Some(problem) = providers::sync_at_launch(secret::store()) {
@@ -462,8 +480,13 @@ impl Shell {
         cx.defer_in(window, move |shell, window, cx| {
             if open == "palette" {
                 shell.open_palette(window, cx);
-            } else if open.starts_with("settings") {
-                shell.open_settings(window, cx);
+            } else if let Some(rest) = open.strip_prefix("settings") {
+                // settings[:<page>[/<provider>]]
+                let rest = rest.trim_start_matches(':');
+                let (page, provider) = rest.split_once('/').unwrap_or((rest, ""));
+                let page = Page::from_key(page).unwrap_or(Page::General);
+                let provider = providers::spec(provider).map(|spec| spec.id);
+                shell.open_settings_at(page, provider, window, cx);
             } else if let Some(spec) = open.strip_prefix("pane") {
                 shell.open_on_start_pane(spec.trim_start_matches(':'), cx);
             } else if let Some(query) = open.strip_prefix("mention") {
@@ -1115,17 +1138,40 @@ impl Shell {
         cx.notify();
     }
 
+    /// Ctrl+Shift+L and the palette: light or dark, the opposite of what shows now.
     fn toggle_theme(&mut self, cx: &mut Context<Self>) {
-        self.palette = if self.palette.dark {
-            Palette::light()
+        let (choice, palette) = if self.palette.dark {
+            (ThemeChoice::Light, Palette::light())
         } else {
-            Palette::dark()
+            (ThemeChoice::Dark, Palette::dark())
         };
-        let palette = self.palette;
+        self.save_theme(choice);
+        self.apply_palette(palette, cx);
+    }
+
+    /// Settings > Appearance.
+    fn set_theme(&mut self, choice: ThemeChoice, window: &Window, cx: &mut Context<Self>) {
+        self.save_theme(choice);
+        self.apply_palette(palette_for(choice, window), cx);
+    }
+
+    fn save_theme(&mut self, choice: ThemeChoice) {
+        self.prefs.theme = choice;
+        if let Err(error) = self.prefs.save() {
+            self.storage_error = Some(format!("Preferences · {error}"));
+        }
+    }
+
+    fn apply_palette(&mut self, palette: Palette, cx: &mut Context<Self>) {
+        self.palette = palette;
         self.draft.update(cx, |input, cx| input.set_palette(palette, cx));
         self.commands_input.update(cx, |input, cx| input.set_theme(palette.theme, cx));
+        let choice = self.prefs.theme;
         if let Some(settings) = &self.settings {
-            settings.update(cx, |view, cx| view.set_palette(palette, cx));
+            settings.update(cx, |view, cx| {
+                view.set_palette(palette, cx);
+                view.set_theme_choice(choice, cx);
+            });
         }
         cx.notify();
     }
@@ -1133,14 +1179,21 @@ impl Shell {
     // ── settings ──
 
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings_at(Page::General, None, window, cx);
+    }
+
+    /// Opens Settings on `page` (and, on Providers, on one provider's page).
+    fn open_settings_at(&mut self, page: Page, provider: Option<&'static str>, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings.is_some() {
             return;
         }
         self.menu = None;
         let palette = self.palette;
-        let view = cx.new(|cx| SettingsView::new(palette, window, cx));
+        let theme = self.prefs.theme;
+        let view = cx.new(|cx| SettingsView::new(palette, theme, page, provider, window, cx));
         cx.subscribe_in(&view, window, |shell, _, event: &SettingsEvent, window, cx| match event {
             SettingsEvent::Close => shell.close_settings(window, cx),
+            SettingsEvent::Theme(choice) => shell.set_theme(*choice, window, cx),
         })
         .detach();
         self.settings = Some(view);
@@ -1149,6 +1202,7 @@ impl Shell {
 
     fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings = None;
+        self.providers_file = ProvidersFile::load().unwrap_or_default();
         let handle = self.draft.read(cx).focus_handle().clone();
         window.focus(&handle, cx);
         cx.notify();
@@ -1302,7 +1356,7 @@ impl Shell {
                 cx.reveal_path(&folder);
             }
             palette::Run::ToggleTheme => self.toggle_theme(cx),
-            palette::Run::Settings => self.open_settings(window, cx),
+            palette::Run::Settings => self.open_settings_at(Page::Providers, None, window, cx),
             palette::Run::Stop => self.stop(cx),
             palette::Run::Session(index) if index < self.sessions.len() => self.select(index, window, cx),
             palette::Run::Session(_) => {}
@@ -1884,37 +1938,27 @@ impl Shell {
             .flex_col()
             .bg(p.window)
             .px(px(10.))
-            .pb(px(10.))
             .child(
+                // MiniMax's top-left cluster: mark, sidebar toggle, search, in the title strip.
                 div()
-                    .h(px(48.))
+                    .h(px(TITLE_H))
+                    .flex_none()
                     .flex()
                     .items_center()
-                    .gap(px(8.))
-                    .px(px(6.))
-                    .child(prime_mark(15., p.fg))
+                    .gap(px(2.))
                     .child(
                         div()
-                            .flex_1()
+                            .w(px(30.))
                             .h_full()
                             .flex()
                             .items_center()
-                            .text_size(px(14.))
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .justify_center()
                             .window_control_area(gpui::WindowControlArea::Drag)
-                            .child("Prime Agent"),
+                            .child(prime_mark(15., p.fg)),
                     )
-                    .child(icon_button(
-                        "sidebar-hide",
-                        p,
-                        "panel-left",
-                        "Hide sidebar",
-                        Some("Ctrl+B"),
-                        cx.listener(|shell, _, _, cx| {
-                            shell.sidebar.toggle(std::time::Instant::now());
-                            cx.notify();
-                        }),
-                    )),
+                    .child(self.sidebar_toggle(true, cx))
+                    .child(self.search_button(cx))
+                    .child(div().flex_1().h_full().window_control_area(gpui::WindowControlArea::Drag)),
             )
             .child(
                 nav_row("new-session", p, "add-circle", "New session".into(), false)
@@ -1957,61 +2001,94 @@ impl Shell {
                 )
             })
             .child(
+                // MiniMax's account footer: here the way into Settings (there is no account).
                 div()
-                    .h(px(40.))
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .px(px(4.))
+                    .flex_none()
+                    .py(px(8.))
+                    .border_t_1()
+                    .border_color(p.hairline)
                     .child(
-                        div()
-                            .flex_1()
-                            .px(px(6.))
-                            .text_size(px(text::FOOTNOTE))
-                            .text_color(p.subtle)
-                            .child(concat!("Prime Agent Desktop ", env!("CARGO_PKG_VERSION"))),
-                    )
-                    .child(icon_button(
-                        "theme",
-                        p,
-                        if p.dark { "sun" } else { "moon" },
-                        if p.dark { "Light theme" } else { "Dark theme" },
-                        None,
-                        cx.listener(|shell, _, _, cx| shell.toggle_theme(cx)),
-                    )),
+                        nav_row("open-settings", p, "settings", "Settings".into(), self.settings.is_some())
+                            .child(shortcut(p, "Ctrl+,"))
+                            .on_click(cx.listener(|shell, _, window, cx| shell.open_settings(window, cx))),
+                    ),
             )
     }
 
-    fn header(&self, sidebar_open: bool, cx: &Context<Self>) -> Div {
+    fn sidebar_toggle(&self, open: bool, cx: &Context<Self>) -> Stateful<Div> {
+        icon_button(
+            if open { "sidebar-hide" } else { "sidebar-show" },
+            self.palette,
+            "panel-left",
+            if open { "Hide sidebar" } else { "Show sidebar" },
+            Some("Ctrl+B"),
+            cx.listener(|shell, _, _, cx| {
+                shell.sidebar.toggle(std::time::Instant::now());
+                cx.notify();
+            }),
+        )
+    }
+
+    fn search_button(&self, cx: &Context<Self>) -> Stateful<Div> {
+        icon_button(
+            "search",
+            self.palette,
+            "search",
+            "Search and commands",
+            Some("Ctrl+K"),
+            cx.listener(|shell, _, window, cx| {
+                if !shell.palette_live() {
+                    shell.open_palette(window, cx);
+                }
+            }),
+        )
+    }
+
+    /// The window's top strip: over the conversation and the right pane it is drag space with the
+    /// caption buttons at its right end; with the sidebar hidden it carries the sidebar's mark,
+    /// toggle and search. Settings draws it too (`settings` true: just the mark).
+    fn title_strip(&self, settings: bool, window: &Window, cx: &Context<Self>) -> Div {
+        let p = self.palette;
+        let cluster = settings || !self.sidebar.open;
+        div()
+            .h(px(TITLE_H))
+            .flex_none()
+            .w_full()
+            .flex()
+            .items_center()
+            .when(cluster, |bar| {
+                bar.pl(px(10.)).gap(px(2.)).child(
+                    div()
+                        .w(px(30.))
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .window_control_area(gpui::WindowControlArea::Drag)
+                        .child(prime_mark(15., p.fg)),
+                )
+            })
+            .when(!settings && !self.sidebar.open, |bar| {
+                bar.child(self.sidebar_toggle(false, cx)).child(self.search_button(cx))
+            })
+            .child(div().flex_1().h_full().window_control_area(gpui::WindowControlArea::Drag))
+            .when(caption::custom(), |bar| bar.child(caption::controls(window, p)))
+    }
+
+    /// The conversation's header, under the title strip and level with the right pane's tabs:
+    /// the session title and folder, then show-in-Explorer and the pane toggle.
+    fn header(&self, cx: &Context<Self>) -> Div {
         let p = self.palette;
         let session = self.session();
         let has_turns = !session.conversation.turns.is_empty();
-        // The caption buttons sit over the window's top-right corner: keep their width free
-        // while the right pane (which then carries them) is closed or sliding.
-        let (details_width, _) = self.details.width(std::time::Instant::now());
-        let reserve = if caption::custom() { (caption::WIDTH - details_width).max(0.) } else { 0. };
         div()
-            .h(px(48.))
+            .h(px(HEADER_H))
             .flex_none()
             .flex()
             .items_center()
             .gap(px(6.))
-            .pl(px(12.))
-            .pr(px(12. + reserve))
-            .when(!sidebar_open, |bar| {
-                bar.child(icon_button(
-                    "sidebar-show",
-                    p,
-                    "panel-left",
-                    "Show sidebar",
-                    Some("Ctrl+B"),
-                    cx.listener(|shell, _, _, cx| {
-                        shell.sidebar.toggle(std::time::Instant::now());
-                        cx.notify();
-                    }),
-                ))
-                .child(prime_mark(13., p.fg))
-            })
+            .pl(px(16.))
+            .pr(px(10.))
             .child(
                 div()
                     .flex_1()
@@ -2044,7 +2121,7 @@ impl Shell {
             .child(icon_button(
                 "reveal",
                 p,
-                "external-link",
+                "folder-open",
                 "Show folder in Explorer",
                 None,
                 cx.listener(|shell, _, _, cx| {
@@ -2367,6 +2444,14 @@ impl Shell {
             let mut last_provider: Option<String> = None;
             for (i, (value, name)) in option.options.iter().enumerate() {
                 let chosen = *value == option.current;
+                // Models switched off in Settings > Providers stay out (unless one is current).
+                if option.category == "model"
+                    && !chosen
+                    && providers::parse_model_value(value)
+                        .is_some_and(|(provider, model)| self.providers_file.model_switched_off(&provider, &model))
+                {
+                    continue;
+                }
                 let config_id = option.id.clone();
                 let value = value.clone();
                 let (label, provider) = split_provider(name);
@@ -2428,7 +2513,7 @@ impl Shell {
                 .child(icon("plug", 14., p.muted))
                 .child(div().flex_1().child("Manage providers…"))
                 .child(shortcut(p, "Ctrl+,"))
-                .on_click(cx.listener(|shell, _, window, cx| shell.open_settings(window, cx))),
+                .on_click(cx.listener(|shell, _, window, cx| shell.open_settings_at(Page::Providers, None, window, cx))),
         )
     }
 
@@ -2958,24 +3043,16 @@ impl Shell {
             Some(_) => div().into_any_element(),
             None => pane_note(p, "add-circle", "No tabs open. Open one with +.").into_any_element(),
         };
-        let custom = caption::custom();
+        // Its own column beside the conversation (MiniMax): same surface, a hairline between,
+        // the tab row level with the conversation's header, under the window's title strip.
         div()
             .size_full()
             .flex()
             .flex_col()
-            .bg(p.window)
-            // Windows: the caption buttons sit in this strip, above the tab row, so the tabs
-            // never run under them; its empty space moves the window like the top bar.
-            .when(custom, |pane| {
-                pane.child(
-                    div()
-                        .h(px(PANE_CAPTION_H))
-                        .flex_none()
-                        .w_full()
-                        .window_control_area(gpui::WindowControlArea::Drag),
-                )
-            })
-            .child(self.tab_row(if custom { PANE_TABS_H } else { 48. }, window, cx))
+            .bg(p.surface)
+            .border_l_1()
+            .border_color(p.hairline)
+            .child(self.tab_row(HEADER_H, window, cx))
             .child(div().flex_1().min_h_0().child(body))
     }
 
@@ -3883,8 +3960,7 @@ impl Render for Shell {
             .flex()
             .flex_col()
             .bg(p.surface)
-            .when(sidebar_width > 1., |m| m.rounded_tl(px(12.)))
-            .child(self.header(sidebar_width > 1., cx))
+            .child(self.header(cx))
             .child(if empty {
                 div().flex_1().min_h_0().child(self.empty_state(window, cx))
             } else {
@@ -3913,7 +3989,6 @@ impl Render for Shell {
                                     .bg(p.raised)
                                     .border_1()
                                     .border_color(p.border)
-                                    .shadow_md()
                                     .cursor_pointer()
                                     .child(icon("arrow-down", 16., p.fg))
                                     .on_click(cx.listener(|shell, _, _, cx| {
@@ -3946,6 +4021,31 @@ impl Render for Shell {
                         ),
                 )
             });
+        // Right of the sidebar: the title strip (caption buttons at its end), then the
+        // conversation and the right pane side by side. Nothing is laid over anything.
+        let pane = pane_slot(details_width, self.details.inner_width(now), self.right_pane(window, cx));
+        let content = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(p.surface)
+            .child(self.title_strip(false, window, cx))
+            .child(div().flex_1().min_h_0().flex().child(main).child(pane));
+        // Settings covers the window with its own title strip and caption buttons.
+        let settings_screen = self.settings.clone().map(|settings| {
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .flex()
+                .flex_col()
+                .bg(p.window)
+                .child(self.title_strip(true, window, cx))
+                .child(div().flex_1().min_h_0().child(settings))
+        });
         div()
             .id("prime-desktop")
             .key_context("PrimeDesktop")
@@ -3990,21 +4090,19 @@ impl Render for Shell {
             .text_color(p.fg)
             .text_size(px(text::UI))
             .child(pane_slot(sidebar_width, SIDEBAR_WIDTH, self.sidebar(cx)))
-            .child(main)
-            .child(pane_slot(details_width, self.details.inner_width(now), self.right_pane(window, cx)))
+            .child(content)
             .children(self.palette_overlay(now, cx))
-            .when_some(self.settings.clone(), |root, settings| {
-                root.child(div().absolute().top_0().left_0().size_full().child(settings))
-            })
-            // Windows: the app's own minimise / maximise / close, top-right over whichever bar
-            // is there (header or right pane), drawn last so they stay reachable.
-            .when(caption::custom(), |root| {
-                root.child(div().absolute().top_0().right_0().child(caption::controls(window, p)))
-            })
+            .children(settings_screen)
     }
 }
 
 // ── small parts ──
+
+/// The palette a theme choice draws with in `window` (System reads Windows' app mode).
+fn palette_for(choice: ThemeChoice, window: &Window) -> Palette {
+    let system_dark = matches!(window.appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark);
+    if choice.is_dark(system_dark) { Palette::dark() } else { Palette::light() }
+}
 
 fn relative_px(fraction: f32) -> gpui::DefiniteLength {
     gpui::relative(fraction)
@@ -4291,23 +4389,15 @@ fn shortcut(p: Palette, keys: &'static str) -> AnyElement {
 }
 
 struct Tooltip {
-    #[cfg_attr(oxyn_pro, allow(dead_code))]
     palette: Palette,
     label: &'static str,
     keys: Option<&'static str>,
 }
 
 impl Render for Tooltip {
+    /// The app's own tooltip in every build: Oxyn Pro's `TooltipEl` draws a drop shadow
+    /// (`shadow_lg`, no way to turn it off; docs/oxyn-feedback.md), and popovers here have none.
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        #[cfg(oxyn_pro)]
-        {
-            let mut tip = oxyn_gpui::TooltipEl::new(self.label);
-            if let Some(keys) = self.keys {
-                tip = tip.shortcut(keys);
-            }
-            div().child(tip)
-        }
-        #[cfg(not(oxyn_pro))]
         {
             let p = self.palette;
             div()

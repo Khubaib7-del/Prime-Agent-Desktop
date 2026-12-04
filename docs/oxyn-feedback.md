@@ -204,3 +204,28 @@ still uses `TimerText` for each child's elapsed time.
   `ActivityFeedEl` is a notification feed (an "Activity" heading, "Mark all read", day groups,
   unread dots), not an event list for one agent. **Ask:** a plain event-list element with
   `(mark, text, trailing)` rows and theme support.
+
+## Found while matching MiniMax's layout and settings (2026-12-04)
+
+- **Drop shadows can't be turned off.** Pro's `TooltipEl` (`primitives/pro.rs`, `shadow_lg`), the
+  shared `menu_rows` surface, the composer's popover (`composer.rs`) and several kit screens
+  (`chatfid`, `chatscr`, `apps`, `arcscr`) hard-code `shadow_lg`. The app now draws its own
+  tooltip in every build and every popover as a flat surface in a 1 px border, because the user
+  wants no shadows at all. **Ask:** an `elevation` token (or `.shadow(false)`) on overlay parts,
+  and a theme-level "flat overlays" switch that `SurfaceOverlay` parts honour.
+- **No settings primitives.** MiniMax's settings are rows (title, muted description, control on
+  the right) inside grouped rounded cards, with a grouped page list and a settings search. Oxyn's
+  settings screens are sample-data screens; the app builds rows, cards, the page list, a switch,
+  keycaps and theme preview tiles itself (`src/settings.rs`). **Ask:** `SettingsRow`,
+  `SettingsCard`, `SettingsNav { groups, search }`, `Switch`, and an appearance `ThemeTile`, all
+  themeable.
+- **No model-catalog model.** Hosts that let a user browse a provider's models need the same
+  pieces: a parsed model with display name, context window and a category (chat, reasoning,
+  vision, code, embedding, image, audio, video, moderation), where the category came from
+  (API metadata vs. a name guess), grouping, search, per-model enable state. The app has its own
+  (`src/model_catalog.rs`). **Ask:** an `oxyn_core::models` module with that shape and a
+  `ModelListEl` (grouped, collapsible, per-row switch, "guessed" marker).
+- **No window title-strip part.** The app draws the strip across the window (mark, sidebar
+  toggle, search; drag space; caption buttons at the right end) and keeps the conversation header
+  and the right pane's tab row on one row under it. **Ask:** a `TitleStrip` with leading / trailing
+  slots and the Windows caption buttons built in.
