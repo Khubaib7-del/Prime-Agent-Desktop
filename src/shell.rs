@@ -436,12 +436,17 @@ impl Shell {
                 cx.background_executor()
                     .timer(Duration::from_millis(REPLAY_STEP_MS))
                     .await;
+                // Stopping the replayed turn ends the replay.
                 let applied = shell.update(cx, |shell, cx| {
+                    if !shell.sessions[index].conversation.busy {
+                        return false;
+                    }
                     for event in agent::updates(&update) {
                         shell.agent_event(index, event, cx);
                     }
+                    true
                 });
-                if applied.is_err() {
+                if !matches!(applied, Ok(true)) {
                     break;
                 }
             }
@@ -797,7 +802,9 @@ impl Shell {
         if !session.conversation.busy || session.conversation.stopping {
             return;
         }
-        if session.agent.as_ref().is_some_and(Agent::cancel) {
+        if session.replay.is_some() {
+            self.agent_event(self.active, Event::Disconnected("Replay stopped.".into()), cx);
+        } else if session.agent.as_ref().is_some_and(Agent::cancel) {
             session.conversation.stopping = true;
             cx.notify();
         } else {
@@ -3557,7 +3564,8 @@ impl Shell {
                                 p.subtle,
                             )),
                     )
-                    .when_some(agent.task.clone(), |col, task| {
+                    // Open rows show the task and the trail in full below instead.
+                    .when_some(agent.task.clone().filter(|_| !expanded), |col, task| {
                         col.child(
                             div()
                                 .truncate()
@@ -3566,7 +3574,7 @@ impl Shell {
                                 .child(task.lines().next().unwrap_or_default().to_owned()),
                         )
                     })
-                    .when_some(agent.last_activity().map(str::to_owned), |col, line| {
+                    .when_some(agent.last_activity().map(str::to_owned).filter(|_| !expanded), |col, line| {
                         col.child(
                             div()
                                 .truncate()
