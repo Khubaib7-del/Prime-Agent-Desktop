@@ -14,7 +14,36 @@ executable and talks to it over the [Agent Client Protocol](https://agentclientp
 on stdio. Everything the window shows about a run comes from ACP events; the app never invents
 agent activity.
 
-This is a preview. It is not packaged or released yet.
+<p align="center">
+  <a href="https://github.com/Khubaib7-del/Prime-Agent-Desktop/releases/latest/download/PrimeAgentDesktop-Setup-x64.exe"><img src="https://img.shields.io/badge/Download%20for%20Windows-installer%20(x64)-000000?style=for-the-badge&logo=windows&logoColor=white" alt="Download for Windows"></a>
+  <br>
+  <a href="https://github.com/Khubaib7-del/Prime-Agent-Desktop/releases/latest">All downloads and release notes</a> ·
+  <a href="https://github.com/Khubaib7-del/Prime-Agent-Desktop/releases/latest/download/PrimeAgentDesktop-windows-x64.zip">Portable zip</a>
+</p>
+
+## Download
+
+Get the latest release for Windows 10 or 11 (x64):
+
+- **Installer:** [`PrimeAgentDesktop-Setup-x64.exe`](https://github.com/Khubaib7-del/Prime-Agent-Desktop/releases/latest/download/PrimeAgentDesktop-Setup-x64.exe)
+  installs for your user (no admin prompt), with a Start-menu shortcut and an uninstaller in
+  Settings › Apps.
+- **Portable:** [`PrimeAgentDesktop-windows-x64.zip`](https://github.com/Khubaib7-del/Prime-Agent-Desktop/releases/latest/download/PrimeAgentDesktop-windows-x64.zip):
+  unzip anywhere and run `prime-agent-desktop.exe`.
+- `SHA256SUMS.txt` on the [release page](https://github.com/Khubaib7-del/Prime-Agent-Desktop/releases/latest)
+  has the checksums.
+
+The links always point at the newest release:
+`https://github.com/Khubaib7-del/Prime-Agent-Desktop/releases/latest/download/<file>`.
+
+**Prime Agent is included.** Both downloads bundle the Prime Agent engine (Prime Intellect's
+official Windows build, MIT licence) and [uv](https://github.com/astral-sh/uv), which Prime Agent
+uses to set up its Python kernel, so there is nothing else to install. Add a provider key in
+Settings › Providers (Ctrl+,) and open a folder (Ctrl+O). The first session needs the internet
+once while Prime Agent sets up its kernel.
+
+**Windows SmartScreen.** The exe is not code-signed yet, so Windows may say "Windows protected
+your PC". Choose **More info → Run anyway**.
 
 ![Prime Agent Desktop on Windows, empty session](docs/screenshots/empty-state.png)
 
@@ -84,18 +113,26 @@ This is a preview. It is not packaged or released yet.
   flies (wings folding about the body in bursts of beats, bobbing on simple physics), and running
   work shows the ◇◈◆ pulse from Prime Agent's terminal UI (see [docs/brand.md](docs/brand.md)).
 
-Not built yet: the Terminal tab, result cards with Review / Undo, the "coming soon" Settings pages
-and packaging. See the roadmap below.
+Not built yet: the Terminal tab, result cards with Review / Undo and the "coming soon" Settings
+pages. See the roadmap below.
 
 ## Requirements
 
 - Windows 10 or 11 (x64).
-- The Prime Agent executable. The app looks for it in this order: the `PRIME_AGENT_PATH`
-  environment variable, `prime-agent.exe` next to `prime-agent-desktop.exe`, then `prime-agent`
-  on `PATH`. Model-backed answers need a provider configured in Prime Agent itself.
+- The Prime Agent engine, bundled with the release downloads. The app looks for it in this order,
+  first match wins:
+  1. the `PRIME_AGENT_PATH` environment variable (an explicit override, for development);
+  2. `prime-agent.exe` next to `prime-agent-desktop.exe`;
+  3. the bundled engine, `prime-agent\prime-agent.exe` next to `prime-agent-desktop.exe`;
+  4. a separate Prime Agent install from Prime Intellect's installer
+     (`irm https://app.primeintellect.ai/prime-agent/install.ps1 | iex`), found at
+     `%USERPROFILE%\.local\share\prime-agent\prime-agent.exe`;
+  5. `prime-agent.exe` on `PATH`.
 
-Without Prime Agent the window still opens; the composer reports that the executable was not
-found.
+  When you have no `uv` of your own, the bundled `uv\` folder is added to Prime Agent's `PATH`.
+  Model-backed answers need a provider key (Settings › Providers).
+
+Without any engine the window still opens and the composer says how to get one.
 
 ## Building from source
 
@@ -135,8 +172,24 @@ can be raised to 1920 x 1080; maximized otherwise), then again in the light them
 (`PRIME_DESKTOP_OPEN=palette` / `mention:<query>`), every Settings page (`settings:<page>`),
 OpenRouter's live public model list (`settings:providers/openrouter`), the right pane's tabs
 (`pane:<tab>[+wide][+menu][+expand]`) and the Subagents tab populated by a replayed recording
-(`PRIME_DESKTOP_REPLAY=tests/fixtures/acp/subagents-live.jsonl`), as the `screenshot` artifact, runs `cargo test --locked`, and uploads the
-debug exe.
+(`PRIME_DESKTOP_REPLAY=tests/fixtures/acp/subagents-live.jsonl`), as the `screenshot` artifact,
+runs `cargo test --locked`, then builds the release exe and packages it with the bundled engine (`packaging/package.ps1`). It checks that the bundled
+engine answers ACP `initialize` (`scripts/acp-smoke.ps1`) and uploads `prime-agent-desktop` (the
+app folder with the engine) and `prime-agent-desktop-setup` (the installer) as artifacts.
+
+## Releases
+
+`.github/workflows/release.yml` runs when a `v*` tag is pushed. It builds the release exe, packages
+it with Prime Agent and uv (both pinned by version and SHA-256 in `packaging/package.ps1`), builds
+the Inno Setup installer (`packaging/prime-agent-desktop.iss`), smoke-tests the engine and the app,
+and publishes a GitHub Release with the installer, the portable zip and `SHA256SUMS.txt`. The tag
+must match `version` in `Cargo.toml`. Running it by hand (Actions › release › Run workflow) builds
+the same packages as artifacts without publishing.
+
+```powershell
+# after setting version in Cargo.toml and merging to main:
+git tag v1.0.0; git push origin v1.0.0
+```
 
 ## Project layout
 
@@ -169,7 +222,8 @@ assets/
   icons/           Hugeicons stroke-rounded icons (MIT)
   brand/           Prime Agent butterfly (SVG, ICO), working-pulse diamonds
 docs/              plan, reference analysis, Oxyn feedback, brand notes, subagents over ACP
-scripts/           Oxyn fetch, CI screenshot
+packaging/         release packaging (bundled engine, Inno Setup installer, notices)
+scripts/           Oxyn fetch, CI screenshot, ACP smoke test
 tests/fixtures/    recorded ACP streams (subagents) for the reducer tests and the replay;
                    providers' /models answers (models/) for the catalog tests
 ```
@@ -209,3 +263,6 @@ Third-party material keeps its own licence:
 - **Oxyn UI** (free set MIT, © Muhammad Ismail Qureshi and Khubaib Nazeer), fetched at build
   time and not redistributed here. Oxyn Pro is private and never committed.
 - **GPUI** from the Zed repository (Apache-2.0).
+- **Bundled in the release downloads, not in this repository:** Prime Agent's Windows build (MIT,
+  © Prime Intellect Ltd; its `LICENSE` and `THIRD-PARTY-NOTICES.txt` ship in `prime-agent\`) and
+  uv (MIT OR Apache-2.0, © Astral; licences in `uv\`). See `packaging/NOTICE.txt`.
