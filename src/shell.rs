@@ -2283,17 +2283,21 @@ impl Shell {
                 let (label, provider) = split_provider(name);
                 if option.category == "model" && provider.is_some() && provider.map(str::to_owned) != last_provider {
                     last_provider = provider.map(str::to_owned);
-                    if i > 0 {
-                        rows = rows.child(
-                            div()
-                                .px(px(8.))
-                                .pt(px(6.))
-                                .pb(px(2.))
-                                .text_size(px(text::FOOTNOTE))
-                                .text_color(p.subtle)
-                                .child(provider.unwrap_or_default().to_owned()),
-                        );
-                    }
+                    // Every provider group gets its header with the provider's official logo.
+                    let provider = provider.unwrap_or_default();
+                    rows = rows.child(
+                        div()
+                            .px(px(8.))
+                            .pt(px(if i > 0 { 6. } else { 2. }))
+                            .pb(px(2.))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_size(px(text::FOOTNOTE))
+                            .text_color(p.subtle)
+                            .children(crate::brands::provider_logo(provider, 14., p))
+                            .child(provider.to_owned()),
+                    );
                 }
                 rows = rows.child(
                     div()
@@ -3675,10 +3679,12 @@ fn group_thousands(n: u64) -> String {
     out
 }
 
-/// A model's brand mark from Oxyn's brand set when its name resolves, else a CPU outline.
+/// A model's maker logo: the official colour logo when the app ships it (`crate::brands`), else
+/// Oxyn's mark in colour (`brand_mark`) when the name resolves there, else a CPU outline.
 fn model_glyph(name: &str, p: Palette) -> AnyElement {
-    oxyn_gpui::brand_icon(name, 14., p.fg, false)
-        .map(IntoElement::into_any_element)
+    crate::brands::for_model(name)
+        .and_then(|id| crate::brands::logo(id, 14., p))
+        .or_else(|| oxyn_gpui::brand_mark(name, 14., p.fg))
         .unwrap_or_else(|| icon("cpu", 14., p.muted).into_any_element())
 }
 
