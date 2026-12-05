@@ -122,11 +122,14 @@ pub struct Prefs {
     pub accent: Accent,
     /// Settings > General > "Check for updates automatically" (src/update.rs). On by default.
     pub check_updates: bool,
+    /// Settings > Appearance > "Reduce motion" (src/motion.rs). Off by default; Windows'
+    /// "Show animations" being off reduces motion either way.
+    pub reduce_motion: bool,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Self { theme: ThemeChoice::default(), accent: Accent::default(), check_updates: true }
+        Self { theme: ThemeChoice::default(), accent: Accent::default(), check_updates: true, reduce_motion: false }
     }
 }
 
@@ -194,7 +197,7 @@ mod tests {
     fn prefs_round_trip() {
         let dir = std::env::temp_dir().join(format!("prime-prefs-{}", std::process::id()));
         let path = dir.join("app.json");
-        let prefs = Prefs { theme: ThemeChoice::System, accent: Accent::Violet, check_updates: false };
+        let prefs = Prefs { theme: ThemeChoice::System, accent: Accent::Violet, check_updates: false, reduce_motion: true };
         prefs.save_to(&path).unwrap();
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("\"system\"") && text.contains("\"violet\"") && text.contains("\"checkUpdates\": false"));
@@ -204,7 +207,7 @@ mod tests {
         fs::write(&path, r#"{"theme":"light"}"#).unwrap();
         assert_eq!(
             Prefs::load_from(&path),
-            Some(Prefs { theme: ThemeChoice::Light, accent: Accent::Mono, check_updates: true })
+            Some(Prefs { theme: ThemeChoice::Light, accent: Accent::Mono, check_updates: true, reduce_motion: false })
         );
         assert_eq!(Prefs::load_from(&dir.join("missing.json")), None);
         let _ = fs::remove_dir_all(dir);

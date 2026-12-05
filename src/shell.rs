@@ -4,7 +4,7 @@
 //! visible agent state comes from an ACP event (`crate::agent::Event`).
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::{BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
     rc::Rc,
@@ -16,7 +16,7 @@ use gpui::{
     AnyElement, AnyView, App, Bounds, ClickEvent, Context, Div, ElementId, Entity, ExternalPaths,
     FocusHandle, Focusable, FollowMode, FontWeight, HighlightStyle, IntoElement, ListAlignment,
     ListOffset, ListState, PathPromptOptions, Pixels, Render, ScrollHandle, SharedString, Stateful, StyledText,
-    MouseDownEvent, Point, UniformListScrollHandle, WeakEntity, Window, WindowAppearance, anchored, canvas, deferred, div, list, prelude::*, px,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, DispatchPhase, KeyDownEvent, Transformation, Point, UniformListScrollHandle, WeakEntity, Window, WindowAppearance, anchored, canvas, deferred, div, list, prelude::*, px,
     uniform_list,
 };
 use crate::popover::{Popovers, Triggers};
@@ -39,9 +39,11 @@ use crate::{
     conversation::{Conversation, Step, Tool, groups, summary},
     input::{PopupKey, PromptEvent, PromptInput},
     flight::{Flight, Pose},
-    glass, markdown,
+    effort, glass, markdown,
+    glide::{Glide, frames_while},
+    menu,
     mention::{self, Mention},
-    motion::{self, Reveal},
+    motion::{self, Curve, Reveal, Tween},
     palette::{self, CommandPalette},
     pane_tabs::{self, PaneTabs, Pins, TabKind},
     model_catalog::Catalog,
@@ -53,6 +55,7 @@ use crate::{
     splash, stream, strip,
     subagents::{EntryKind, Phase, Subagent},
     theme::{self, Palette, radius, text},
+    threads,
     update::{Pill, Updater},
     workspace::{Attachment, Changes, MAX_ATTACHMENTS},
 };
@@ -109,6 +112,20 @@ const PLUS_MENU_W: f32 = 264.;
 const GOOEY_START: f32 = 30.;
 /// The effort row in the model popover.
 const EFFORT_ROW_H: f32 = 36.;
+/// One stop of the effort selector's track, at most; with more stops they share
+/// `EFFORT_TRACK_MAX` so the track fits the model popover beside its label.
+const EFFORT_SEG_W: f32 = 56.;
+const EFFORT_TRACK_MAX: f32 = 200.;
+/// The context menu, its submenu and Delete's confirmation.
+const CTX_MENU_W: f32 = 232.;
+const CTX_SUB_W: f32 = 204.;
+const CTX_CONFIRM_W: f32 = 260.;
+/// Settings opens over 200 ms and closes over 150 ms.
+const SETTINGS_OPEN: Duration = Duration::from_millis(200);
+const SETTINGS_CLOSE: Duration = Duration::from_millis(150);
+/// The settings gear's quarter turn on hover, and back.
+const GEAR_IN: Duration = Duration::from_millis(260);
+const GEAR_OUT: Duration = Duration::from_millis(200);
 /// Lines of a command an approval card shows before "… N more lines".
 const APPROVAL_CODE_LINES: usize = 8;
 /// The butterfly's flight is the same every launch (any seed flies; this one opens well).
@@ -129,6 +146,29 @@ const MENTION_ROWS: usize = 40;
 
 const PLACEHOLDER_NEW: &str = "Ask Prime Agent to work on this folder";
 const PLACEHOLDER_FOLLOW: &str = "Ask a follow-up";
+
+/// What a context menu is for.
+#[derive(Clone, Debug, PartialEq)]
+enum CtxTarget {
+    Thread(usize),
+    Project(PathBuf),
+}
+
+/// The open context menu (src/menu.rs holds its rows and pointer rules).
+struct CtxMenu {
+    target: CtxTarget,
+    at: Point<Pixels>,
+    entries: Vec<menu::Entry>,
+    /// The row whose submenu is open.
+    sub: Option<usize>,
+    /// A submenu switch waiting out the hover intent or the safe-triangle grace: (to, when).
+    pending: Option<(Option<usize>, Instant)>,
+    pointer: Option<Point<Pixels>>,
+    /// Delete was chosen: the menu shows its confirmation.
+    confirm_delete: bool,
+    /// The keyboard (or pointer) is in the submenu.
+    in_sub: bool,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Menu {
@@ -238,6 +278,32 @@ pub struct Shell {
     composer_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// In-app updates: the title bar's Update pill and Settings > General > About.
     updater: Entity<Updater>,
+    /// Settings' opening and closing, and the sidebar gear's quarter turn.
+    settings_reveal: Reveal,
+    gear: Reveal,
+    /// The gliding highlights (src/glide.rs): composer `+` menu, model picker, sidebar,
+    /// context menu and its submenu.
+    glide_plus: Glide,
+    glide_model: Glide,
+    glide_sidebar: Glide,
+    glide_ctx: Glide,
+    glide_sub: Glide,
+    /// The effort selector: the thumb's slide, a press or drag in progress, a pick waiting for
+    /// the agent, and where the track starts (window x).
+    effort_slide: RefCell<Tween>,
+    effort_drag: Option<effort::Drag>,
+    effort_pending: Option<usize>,
+    effort_track_x: Rc<Cell<f32>>,
+    /// The sidebar's context menu, where its submenu was painted, and the menu a press last
+    /// closed (so the ⋯ press that closed it does not reopen it).
+    ctx: Option<CtxMenu>,
+    ctx_sub_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    ctx_closed: Option<(CtxTarget, Instant)>,
+    /// The thread being renamed inline, and its field.
+    renaming: Option<usize>,
+    rename_input: Entity<ImeInput>,
+    /// The sidebar's Archived section is open.
+    archived_open: bool,
 }
 
 struct Session {
@@ -266,6 +332,9 @@ struct Session {
     /// Set for a `PRIME_DESKTOP_REPLAY` session: the fixture's file name. Never connected,
     /// never saved, nothing can be sent from it.
     replay: Option<String>,
+    /// Deleted from the sidebar: hidden, never saved again (the slot stays so session indexes
+    /// in flight stay valid).
+    deleted: bool,
 }
 
 enum IndexState {
@@ -319,6 +388,7 @@ impl Session {
             ledger: Ledger::default(),
             window: None,
             replay: None,
+            deleted: false,
         }
     }
 
@@ -340,6 +410,7 @@ impl Session {
 impl Shell {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let prefs = Prefs::load();
+        motion::set_user_reduced(prefs.reduce_motion);
         let palette = palette_for(&prefs, window);
         // "System" follows Windows' app mode while the app runs.
         cx.observe_window_appearance(window, |shell, window, cx| {
@@ -362,6 +433,18 @@ impl Shell {
             input
         });
         cx.subscribe_in(&commands_input, window, Self::palette_input_event).detach();
+        let rename_input = cx.new(|cx| {
+            let mut input = ImeInput::new(cx, "Session name");
+            input.set_bare(true);
+            input.set_theme(palette.theme, cx);
+            input
+        });
+        cx.subscribe_in(&rename_input, window, |shell, _, event: &ImeEvent, window, cx| {
+            if let ImeEvent::Enter { .. } = event {
+                shell.finish_rename(true, window, cx);
+            }
+        })
+        .detach();
         let (mut history, storage_error) = match History::read_all() {
             Ok(history) => (history, None),
             Err(error) => (Vec::new(), Some(format!("History · {error}"))),
@@ -413,6 +496,23 @@ impl Shell {
             providers_file: ProvidersFile::load().unwrap_or_default(),
             composer_bounds: Rc::default(),
             updater,
+            settings_reveal: Reveal::with_durations(motion::reduced(), SETTINGS_OPEN, SETTINGS_CLOSE),
+            gear: Reveal::with_durations(motion::reduced(), GEAR_IN, GEAR_OUT),
+            glide_plus: Glide::new(),
+            glide_model: Glide::new(),
+            glide_sidebar: Glide::new(),
+            glide_ctx: Glide::new(),
+            glide_sub: Glide::new(),
+            effort_slide: RefCell::new(Tween::new(Duration::from_millis(180), Curve::Spring)),
+            effort_drag: None,
+            effort_pending: None,
+            effort_track_x: Rc::default(),
+            ctx: None,
+            ctx_sub_bounds: Rc::default(),
+            ctx_closed: None,
+            renaming: None,
+            rename_input,
+            archived_open: false,
         };
         if let Some(problem) = providers::sync_at_launch(secret::store()) {
             shell.storage_error = Some(format!("Providers · {problem}"));
@@ -544,6 +644,41 @@ impl Shell {
                 if plus {
                     shell.toggle_menu(Menu::Plus, cx);
                 }
+            } else if open.starts_with("rowmenu") || open == "projectmenu" {
+                // rowmenu[:copy] opens the active thread's ⋯ menu (with its Copy submenu);
+                // projectmenu right-clicks the active thread's folder. After the first frames, so
+                // the rows have been painted.
+                let open = open.clone();
+                cx.spawn_in(window, async move |shell, cx| {
+                    cx.background_executor().timer(Duration::from_millis(1200)).await;
+                    let _ = shell.update_in(cx, |shell, window, cx| {
+                        let index = shell.active;
+                        if open == "projectmenu" {
+                            let project = shell.sessions[index].history.workspace.clone();
+                            let key = format!("p-{}", project.display());
+                            let at = shell
+                                .glide_sidebar
+                                .bounds(&key)
+                                .map(|b| gpui::point(b.left() + px(96.), b.top() + px(20.)))
+                                .unwrap_or_else(|| gpui::point(px(120.), px(160.)));
+                            shell.open_ctx(CtxTarget::Project(project), at, window, cx);
+                        } else {
+                            let key = thread_key(&shell.sessions[index].history.key);
+                            shell.glide_sidebar.set_hover(Some(key));
+                            shell.thread_more(index, window, cx);
+                            if open.ends_with(":copy")
+                                && let Some(menu) = shell.ctx.as_mut()
+                            {
+                                menu.sub = menu.entries.iter().position(|e| e.item().is_some_and(|i| i.act == menu::Act::Copy));
+                                shell.glide_ctx.set_hover(menu.sub.map(|i| SharedString::from(i.to_string())));
+                                shell.glide_sub.set_hover(Some("1".into()));
+                                menu.in_sub = true;
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
             } else if let Some(query) = open.strip_prefix("mention") {
                 let text = format!("@{}", query.trim_start_matches(':'));
                 shell.draft.update(cx, |input, cx| input.insert(&text, window, cx));
@@ -714,6 +849,10 @@ impl Shell {
         self.sessions[self.active].draft = self.draft.read(cx).text().to_owned();
         self.active = index;
         self.menu.close();
+        self.effort_pending = None;
+        if self.sessions[index].history.meta.unread {
+            self.update_meta(index, |m| m.set_unread(false));
+        }
         self.close_mentions(cx);
         self.mention_dismissed = None;
         let next = self.session();
@@ -746,7 +885,7 @@ impl Shell {
         }
         // Reuse an untouched new session in the same folder instead of stacking empty ones.
         if let Some(index) = self.sessions.iter().position(|session| {
-            session.conversation.turns.is_empty() && session.history.workspace == workspace
+            !session.deleted && session.conversation.turns.is_empty() && session.history.workspace == workspace
         }) {
             self.select(index, window, cx);
             return;
@@ -1180,7 +1319,7 @@ impl Shell {
     /// first turn ends).
     fn save_session(&mut self, index: usize) {
         let session = &self.sessions[index];
-        if session.history.resume.is_some() && session.replay.is_none() {
+        if session.history.resume.is_some() && session.replay.is_none() && !session.deleted {
             self.storage_error = session
                 .history
                 .save(&session.conversation.turns)
@@ -1266,6 +1405,7 @@ impl Shell {
         self.palette = palette;
         self.draft.update(cx, |input, cx| input.set_palette(palette, cx));
         self.commands_input.update(cx, |input, cx| input.set_theme(palette.theme, cx));
+        self.rename_input.update(cx, |input, cx| input.set_theme(palette.theme, cx));
         let (choice, accent) = (self.prefs.theme, self.prefs.accent);
         if let Some(settings) = &self.settings {
             settings.update(cx, |view, cx| {
@@ -1286,9 +1426,15 @@ impl Shell {
     /// Opens Settings on `page` (and, on Providers, on one provider's page).
     fn open_settings_at(&mut self, page: Page, provider: Option<&'static str>, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings.is_some() {
+            // Closing: turn back and open again from where it is.
+            if !self.settings_reveal.shown() {
+                self.settings_reveal.set(true, Instant::now());
+                cx.notify();
+            }
             return;
         }
         self.menu.close();
+        self.ctx = None;
         let palette = self.palette;
         let (theme, accent) = (self.prefs.theme, self.prefs.accent);
         let updater = self.updater.clone();
@@ -1298,18 +1444,454 @@ impl Shell {
             SettingsEvent::Theme(choice) => shell.set_theme(*choice, window, cx),
             SettingsEvent::Accent(accent) => shell.set_accent(*accent, window, cx),
             SettingsEvent::CheckUpdates(on) => shell.set_check_updates(*on, cx),
+            SettingsEvent::ReduceMotion(on) => shell.set_reduce_motion(*on, cx),
         })
         .detach();
         self.settings = Some(view);
+        // Opens with motion (fade, a short rise, 0.98 to 1 scale); the screen stays until its
+        // closing motion ends (render drops it).
+        self.settings_reveal = Reveal::with_durations(motion::reduced(), SETTINGS_OPEN, SETTINGS_CLOSE);
+        self.settings_reveal.set(true, Instant::now());
         cx.notify();
     }
 
     fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings = None;
+        self.settings_reveal.set(false, Instant::now());
         self.providers_file = ProvidersFile::load().unwrap_or_default();
         let handle = self.draft.read(cx).focus_handle().clone();
         window.focus(&handle, cx);
         cx.notify();
+    }
+
+    // ── thread menu, context menus and inline rename ──
+
+    /// Opens the context menu for a thread or a project row at `at` (window coordinates). The
+    /// menu takes keyboard focus (arrows, Enter, Escape) and gives it back to the composer when
+    /// it closes.
+    fn open_ctx(&mut self, target: CtxTarget, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let entries = match &target {
+            CtxTarget::Thread(index) => {
+                let session = &self.sessions[*index];
+                let meta = &session.history.meta;
+                menu::thread_menu(menu::ThreadFacts {
+                    pinned: meta.pinned,
+                    archived: meta.archived,
+                    unread: meta.unread,
+                    has_session_id: session.history.resume.is_some(),
+                    has_turns: !session.conversation.turns.is_empty(),
+                })
+            }
+            CtxTarget::Project(path) => menu::project_menu(self.collapsed_projects.contains(path)),
+        };
+        self.menu.close();
+        if self.renaming.is_some() {
+            self.finish_rename(true, window, cx);
+        }
+        self.glide_ctx.reset();
+        self.glide_ctx.select(None);
+        self.glide_sub.reset();
+        self.ctx = Some(CtxMenu { target, at, entries, sub: None, pending: None, pointer: None, confirm_delete: false, in_sub: false });
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    fn close_ctx(&mut self, refocus: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(menu) = self.ctx.take() {
+            self.ctx_closed = Some((menu.target, Instant::now()));
+            if refocus && self.renaming.is_none() {
+                let handle = self.draft.read(cx).focus_handle().clone();
+                window.focus(&handle, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    /// The ⋯ button: opens the thread's menu under the button, or leaves it closed when this
+    /// same press just closed it (the press outside closes first).
+    fn thread_more(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .ctx_closed
+            .as_ref()
+            .is_some_and(|(target, at)| *target == CtxTarget::Thread(index) && at.elapsed() < Duration::from_millis(250))
+        {
+            return;
+        }
+        let key = thread_key(&self.sessions[index].history.key);
+        let at = self
+            .glide_sidebar
+            .bounds(&key)
+            .map(|b| gpui::point(b.right() - px(28.), b.bottom() + px(2.)))
+            .unwrap_or_else(|| window.mouse_position());
+        self.open_ctx(CtxTarget::Thread(index), at, window, cx);
+    }
+
+    /// The rows a menu level shows: the menu's own, or the open submenu's.
+    fn ctx_entries(menu: &CtxMenu, sub: bool) -> Vec<menu::Entry> {
+        if !sub {
+            return menu.entries.clone();
+        }
+        menu.sub
+            .and_then(|i| menu.entries.get(i))
+            .and_then(menu::Entry::item)
+            .map(|item| item.sub.iter().cloned().map(menu::Entry::Row).collect())
+            .unwrap_or_default()
+    }
+
+    /// The pointer moved over main-menu row `row`: open, keep or switch submenus (hover intent
+    /// and the safe triangle, src/menu.rs).
+    fn ctx_pointer(&mut self, row: usize, has_sub: bool, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let sub_bounds = self.ctx_sub_bounds.get();
+        let Some(menu) = self.ctx.as_mut() else { return };
+        let previous = menu.pointer.replace(at);
+        menu.in_sub = false;
+        if menu.confirm_delete {
+            return;
+        }
+        let heading = match (previous, menu.sub, sub_bounds) {
+            (Some(prev), Some(_), Some(b)) => menu::heading_to_submenu(
+                (f32::from(prev.x), f32::from(prev.y)),
+                (f32::from(at.x), f32::from(at.y)),
+                (f32::from(b.origin.x), f32::from(b.origin.y), f32::from(b.size.width), f32::from(b.size.height)),
+            ),
+            _ => false,
+        };
+        match menu::on_hover_row(menu.sub, row, has_sub, heading) {
+            menu::Intent::Keep => {
+                if menu.sub == Some(row) {
+                    menu.pending = None;
+                }
+            }
+            menu::Intent::Switch(target, delay) => self.ctx_schedule(target, delay, cx),
+        }
+    }
+
+    /// The pointer reached the open submenu: a pending switch away from it is dropped.
+    fn ctx_enter_sub(&mut self) {
+        if let Some(menu) = self.ctx.as_mut() {
+            menu.pending = None;
+            menu.in_sub = true;
+        }
+    }
+
+    fn ctx_schedule(&mut self, target: Option<usize>, delay: Duration, cx: &mut Context<Self>) {
+        let Some(menu) = self.ctx.as_mut() else { return };
+        if delay.is_zero() {
+            menu.pending = None;
+            if menu.sub != target {
+                menu.sub = target;
+                self.glide_sub.reset();
+                cx.notify();
+            }
+            return;
+        }
+        if menu.pending.is_some_and(|(pending, _)| pending == target) {
+            return;
+        }
+        menu.pending = Some((target, Instant::now() + delay));
+        cx.spawn(async move |shell, cx| {
+            cx.background_executor().timer(delay + Duration::from_millis(4)).await;
+            let _ = shell.update(cx, |shell, cx| shell.ctx_tick(cx));
+        })
+        .detach();
+    }
+
+    fn ctx_tick(&mut self, cx: &mut Context<Self>) {
+        let Some(menu) = self.ctx.as_mut() else { return };
+        if let Some((target, due)) = menu.pending
+            && Instant::now() >= due
+        {
+            menu.pending = None;
+            if menu.sub != target {
+                menu.sub = target;
+                self.glide_sub.reset();
+            }
+            cx.notify();
+        }
+    }
+
+    /// A click on row `i` (of the submenu when `sub`): a row with › opens its submenu at once,
+    /// any other row runs.
+    fn ctx_click(&mut self, i: usize, sub: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(menu) = self.ctx.as_mut() else { return };
+        let entries = Self::ctx_entries(menu, sub);
+        let Some(item) = entries.get(i).and_then(menu::Entry::item).cloned() else { return };
+        if !sub && !item.sub.is_empty() {
+            menu.sub = Some(i);
+            menu.pending = None;
+            self.glide_sub.reset();
+            cx.notify();
+            return;
+        }
+        self.ctx_run(item.act, window, cx);
+    }
+
+    /// Arrow keys, Enter and the rest while a context menu has focus.
+    fn ctx_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(menu) = self.ctx.as_mut() else { return false };
+        if menu.confirm_delete {
+            if key == "enter"
+                && let CtxTarget::Thread(index) = menu.target
+            {
+                self.ctx = None;
+                self.delete_thread(index, window, cx);
+                return true;
+            }
+            return false;
+        }
+        let in_sub = menu.in_sub && menu.sub.is_some();
+        let glide = if in_sub { self.glide_sub.clone() } else { self.glide_ctx.clone() };
+        let entries = Self::ctx_entries(menu, in_sub);
+        let active = glide.hovered().and_then(|k| k.parse::<usize>().ok());
+        match key {
+            "up" | "down" => {
+                let next = menu::next_row(&entries, active, if key == "up" { -1 } else { 1 });
+                glide.set_hover(next.map(|i| SharedString::from(i.to_string())));
+            }
+            "right" => {
+                let Some(i) = active.filter(|_| !in_sub) else { return true };
+                if entries.get(i).and_then(menu::Entry::item).is_some_and(|item| !item.sub.is_empty()) {
+                    menu.sub = Some(i);
+                    menu.in_sub = true;
+                    menu.pending = None;
+                    self.glide_sub.reset();
+                    self.glide_sub.set_hover(Some("0".into()));
+                }
+            }
+            "left" => {
+                if in_sub {
+                    menu.in_sub = false;
+                    menu.sub = None;
+                    self.glide_sub.reset();
+                }
+            }
+            "enter" | "space" => {
+                if let Some(i) = active {
+                    if in_sub {
+                        self.ctx_click(i, true, window, cx);
+                    } else {
+                        let opens = entries.get(i).and_then(menu::Entry::item).is_some_and(|item| !item.sub.is_empty());
+                        self.ctx_click(i, false, window, cx);
+                        if opens && let Some(menu) = self.ctx.as_mut() {
+                            menu.in_sub = true;
+                            self.glide_sub.set_hover(Some("0".into()));
+                        }
+                    }
+                }
+            }
+            _ => return false,
+        }
+        cx.notify();
+        true
+    }
+
+    fn ctx_run(&mut self, act: menu::Act, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(menu) = self.ctx.as_mut() else { return };
+        if act == menu::Act::Delete {
+            menu.confirm_delete = true;
+            menu.sub = None;
+            menu.pending = None;
+            cx.notify();
+            return;
+        }
+        let target = menu.target.clone();
+        self.close_ctx(act != menu::Act::Rename, window, cx);
+        match target {
+            CtxTarget::Thread(index) => self.thread_act(index, act, window, cx),
+            CtxTarget::Project(path) => self.project_act(path, act, window, cx),
+        }
+        cx.notify();
+    }
+
+    fn thread_act(&mut self, index: usize, act: menu::Act, window: &mut Window, cx: &mut Context<Self>) {
+        use menu::Act;
+        if index >= self.sessions.len() || self.sessions[index].deleted {
+            return;
+        }
+        let session = &self.sessions[index];
+        let copy = |cx: &mut Context<Self>, text: String| cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+        match act {
+            Act::Rename => self.start_rename(index, window, cx),
+            Act::Pin | Act::Unpin => self.update_meta(index, |m| m.toggle_pin()),
+            Act::MarkUnread => self.update_meta(index, |m| m.set_unread(true)),
+            Act::MarkRead => self.update_meta(index, |m| m.set_unread(false)),
+            Act::OpenInExplorer => open_in_explorer(&session.history.workspace),
+            Act::CopySessionId => {
+                if let Some(id) = session.history.resume.clone() {
+                    copy(cx, id);
+                }
+            }
+            Act::CopyWorkdir => copy(cx, session.history.workspace.display().to_string()),
+            Act::CopyMarkdown => {
+                let title = session.history.meta.title_or(session.title());
+                copy(cx, threads::transcript_markdown(&title, &session.conversation.turns));
+            }
+            Act::Archive => self.update_meta(index, |m| m.set_archived(true)),
+            Act::Unarchive => self.update_meta(index, |m| m.set_archived(false)),
+            Act::Delete => self.delete_thread(index, window, cx),
+            Act::Copy | Act::NewSessionHere | Act::Collapse | Act::Expand => {}
+        }
+    }
+
+    fn project_act(&mut self, path: PathBuf, act: menu::Act, window: &mut Window, cx: &mut Context<Self>) {
+        use menu::Act;
+        match act {
+            Act::NewSessionHere => self.new_session(path, window, cx),
+            Act::OpenInExplorer => open_in_explorer(&path),
+            Act::CopyWorkdir => cx.write_to_clipboard(gpui::ClipboardItem::new_string(path.display().to_string())),
+            Act::Collapse => {
+                self.collapsed_projects.insert(path);
+            }
+            Act::Expand => {
+                self.collapsed_projects.remove(&path);
+            }
+            _ => {}
+        }
+    }
+
+    /// Changes a thread's sidebar marks and saves them with its history.
+    fn update_meta(&mut self, index: usize, change: impl FnOnce(&mut threads::Meta)) {
+        change(&mut self.sessions[index].history.meta);
+        self.save_session(index);
+    }
+
+    fn start_rename(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let session = &self.sessions[index];
+        let title = session.history.meta.title_or(session.title());
+        self.renaming = Some(index);
+        self.rename_input.update(cx, |input, cx| input.set_text(&title, cx));
+        let handle = self.rename_input.read(cx).focus().clone();
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    /// Ends an inline rename: Enter or a click elsewhere keeps the name, Escape drops it.
+    fn finish_rename(&mut self, commit: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.renaming.take() else { return };
+        if commit {
+            let text = self.rename_input.read(cx).text().to_owned();
+            let session = &mut self.sessions[index];
+            // Leaving the shown title as it was keeps following the first prompt.
+            let unchanged = session.history.meta.title.is_none() && text.trim() == session.title();
+            if !unchanged && session.history.meta.rename(&text) {
+                self.save_session(index);
+            }
+        }
+        if self.ctx.is_none() {
+            let handle = self.draft.read(cx).focus_handle().clone();
+            window.focus(&handle, cx);
+        }
+        cx.notify();
+    }
+
+    /// Deletes a thread: its history file goes, its agent stops, and it leaves the sidebar
+    /// (the slot stays, hidden, so session indexes in flight stay valid).
+    fn delete_thread(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let session = &mut self.sessions[index];
+        if session.replay.is_none()
+            && let Err(error) = session.history.delete()
+        {
+            self.storage_error = Some(format!("History · {error}"));
+            cx.notify();
+            return;
+        }
+        session.deleted = true;
+        session.agent = None;
+        session.conversation.busy = false;
+        if self.renaming == Some(index) {
+            self.renaming = None;
+        }
+        if index == self.active {
+            let workspace = session.history.workspace.clone();
+            let next = (0..self.sessions.len())
+                .rev()
+                .find(|&i| i != index && !self.sessions[i].deleted && !self.sessions[i].history.meta.archived);
+            match next {
+                Some(next) => self.select(next, window, cx),
+                None => self.new_session(workspace, window, cx),
+            }
+        }
+        cx.notify();
+    }
+
+    /// Settings > Appearance > Reduce motion.
+    fn set_reduce_motion(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.prefs.reduce_motion = on;
+        motion::set_user_reduced(on);
+        if let Err(error) = self.prefs.save() {
+            self.storage_error = Some(format!("Preferences · {error}"));
+        }
+        self.gear = Reveal::with_durations(motion::reduced(), GEAR_IN, GEAR_OUT);
+        self.commands_reveal = Reveal::new(motion::reduced());
+        self.mention_reveal = Reveal::new(motion::reduced());
+        cx.notify();
+    }
+
+    // ── effort selector ──
+
+    /// The effort choices as a track, and the stop the thumb shows (a pick waiting for the
+    /// agent's answer, else the current one).
+    fn effort_track(&self) -> Option<(effort::Track, usize)> {
+        let option = self.session().pickers.effort()?;
+        let count = option.options.len();
+        let track = effort::Track { count, seg: (EFFORT_TRACK_MAX / count.max(1) as f32).min(EFFORT_SEG_W) };
+        let current = option.options.iter().position(|(value, _)| *value == option.current).unwrap_or(0);
+        Some((track, self.effort_pending.filter(|&i| i < track.count).unwrap_or(current)))
+    }
+
+    /// Chooses stop `i`: the thumb slides there at once and the choice goes to the agent.
+    fn effort_pick(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some((track, shown)) = self.effort_track() else { return };
+        let Some(option) = self.session().pickers.effort() else { return };
+        let Some((value, _)) = option.options.get(i).cloned() else { return };
+        let config_id = option.id.clone();
+        let from = self.effort_drag.and_then(|d| d.thumb_left(track)).unwrap_or(track.stop(shown));
+        {
+            let mut slide = self.effort_slide.borrow_mut();
+            // A drop slides from where the thumb was let go.
+            slide.retarget([from, 0., 0., 0.], Instant::now(), false);
+            slide.retarget([track.stop(i), 0., 0., 0.], Instant::now(), !motion::reduced());
+        }
+        self.effort_pending = Some(i);
+        self.set_config(config_id, value, false, cx);
+    }
+
+    fn effort_press(&mut self, x: f32, cx: &mut Context<Self>) {
+        let Some((track, shown)) = self.effort_track() else { return };
+        self.effort_drag = Some(effort::Drag::begin(track, shown, x));
+        cx.notify();
+    }
+
+    fn effort_drag_to(&mut self, x: f32, cx: &mut Context<Self>) {
+        if let Some(drag) = self.effort_drag.as_mut() {
+            drag.x = x;
+            cx.notify();
+        }
+    }
+
+    fn effort_release(&mut self, cx: &mut Context<Self>) {
+        let Some((track, _)) = self.effort_track() else {
+            self.effort_drag = None;
+            return;
+        };
+        if let Some(drag) = self.effort_drag {
+            let i = drag.release(track);
+            self.effort_pick(i, cx);
+        }
+        self.effort_drag = None;
+        cx.notify();
+    }
+
+    /// Left / Right while the model popover is open step the effort.
+    fn effort_key(&mut self, dir: i32, cx: &mut Context<Self>) -> bool {
+        if !self.menu.is_open(Menu::Model) {
+            return false;
+        }
+        let Some((track, shown)) = self.effort_track() else { return false };
+        let next = track.step(shown, dir);
+        if next != shown {
+            self.effort_pick(next, cx);
+        }
+        true
     }
 
     // ── command palette ──
@@ -1324,7 +1906,7 @@ impl Shell {
             .iter()
             .enumerate()
             .rev()
-            .filter(|(i, s)| *i != self.active && !s.conversation.turns.is_empty())
+            .filter(|(i, s)| *i != self.active && !s.deleted && !s.conversation.turns.is_empty())
             .map(|(i, s)| {
                 let folder = s.history.workspace.file_name().and_then(|n| n.to_str()).unwrap_or("");
                 (i, s.title(), folder)
@@ -1933,74 +2515,106 @@ impl Shell {
 
     fn sidebar(&self, cx: &Context<Self>) -> Div {
         let p = self.palette;
-        let mut projects: Vec<PathBuf> = Vec::new();
-        for session in &self.sessions {
-            if !projects.contains(&session.history.workspace) {
-                projects.push(session.history.workspace.clone());
+        let glide = &self.glide_sidebar;
+        glide.select(Some(thread_key(&self.session().history.key)));
+        let sections = threads::sections(
+            self.sessions
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (i, &s.history.meta, s.history.workspace.as_path(), !s.deleted)),
+        );
+        let heading = |label: SharedString| {
+            div()
+                .mt(px(14.))
+                .mb(px(4.))
+                .px(px(10.))
+                .text_size(px(text::FOOTNOTE))
+                .text_color(p.subtle)
+                .child(label)
+        };
+        let mut list = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .gap(px(1.))
+            .child(glide.origin())
+            .child(glide.layer(p.hover, p.raised, radius::ROW));
+        if !sections.pinned.is_empty() {
+            list = list.child(heading("Pinned".into()));
+            for index in &sections.pinned {
+                list = list.child(self.thread_row(*index, false, cx));
             }
         }
-        let mut list = div().flex().flex_col().gap(px(1.));
-        for project in projects {
+        list = list.child(heading("Projects".into()));
+        for (project, threads) in sections.projects {
             let collapsed = self.collapsed_projects.contains(&project);
-            let key = project.clone();
+            let key: SharedString = format!("p-{}", project.display()).into();
+            let (toggle, menu_path) = (project.clone(), project.clone());
             list = list.child(
-                nav_row(
-                    ElementId::Name(format!("project-{}", project.display()).into()),
-                    p,
-                    if collapsed { "folder" } else { "folder-open" },
-                    folder_name(&project),
-                    false,
-                )
-                .child(icon(
-                    if collapsed { "chevron-right" } else { "chevron-down" },
-                    14.,
-                    p.subtle,
-                ))
-                .on_click(cx.listener(move |shell, _, _, cx| {
-                    if !shell.collapsed_projects.remove(&key) {
-                        shell.collapsed_projects.insert(key.clone());
-                    }
-                    cx.notify();
-                })),
+                div()
+                    .id(ElementId::Name(key.clone()))
+                    .relative()
+                    .h(px(32.))
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .text_size(px(text::UI))
+                    .text_color(if glide.is_hovered(&key) { p.fg } else { p.muted })
+                    .cursor_pointer()
+                    .child(glide.row(key.clone()))
+                    .on_hover(glide.hover_listener(key.clone()))
+                    .child(icon(if collapsed { "folder" } else { "folder-open" }, 17., p.muted))
+                    .child(div().flex_1().min_w_0().truncate().child(folder_name(&project)))
+                    .child(icon(if collapsed { "chevron-right" } else { "chevron-down" }, 14., p.subtle))
+                    .on_click(cx.listener(move |shell, _, _, cx| {
+                        if !shell.collapsed_projects.remove(&toggle) {
+                            shell.collapsed_projects.insert(toggle.clone());
+                        }
+                        cx.notify();
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |shell, event: &MouseDownEvent, window, cx| {
+                            shell.open_ctx(CtxTarget::Project(menu_path.clone()), event.position, window, cx)
+                        }),
+                    ),
             );
-            if collapsed {
-                continue;
-            }
-            for (index, session) in self.sessions.iter().enumerate().rev() {
-                if session.history.workspace != project {
-                    continue;
+            if !collapsed {
+                for index in threads {
+                    list = list.child(self.thread_row(index, true, cx));
                 }
-                let active = index == self.active;
-                let busy = session.conversation.busy;
-                list = list.child(
-                    div()
-                        .id(("session", index))
-                        .ml(px(14.))
-                        .h(px(30.))
-                        .px(px(10.))
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .rounded(px(radius::ROW))
-                        .text_size(px(text::UI))
-                        .text_color(if active { p.fg } else { p.muted })
-                        .when(active, |row| row.bg(p.raised))
-                        .when(!active, |row| row.hover(|row| row.bg(p.hover)))
-                        .cursor_pointer()
-                        .child(div().flex_1().min_w_0().truncate().child(session.title()))
-                        .when(busy, |row| {
-                            row.child(splash::pulse(
-                                splash::pulse_frame(clock::now_ms(), motion::reduced()),
-                                11.,
-                                p.muted,
-                            ))
-                        })
-                        .on_click(cx.listener(move |shell, _, window, cx| {
-                            shell.select(index, window, cx)
-                        })),
-                );
             }
         }
+        if !sections.archived.is_empty() {
+            let open = self.archived_open;
+            list = list.child(
+                div()
+                    .id("archived-heading")
+                    .mt(px(14.))
+                    .mb(px(4.))
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .text_size(px(text::FOOTNOTE))
+                    .text_color(p.subtle)
+                    .hover(|h| h.text_color(p.muted))
+                    .cursor_pointer()
+                    .child(format!("Archived · {}", sections.archived.len()))
+                    .child(icon(if open { "chevron-down" } else { "chevron-right" }, 12., p.subtle))
+                    .on_click(cx.listener(|shell, _, _, cx| {
+                        shell.archived_open = !shell.archived_open;
+                        cx.notify();
+                    })),
+            );
+            if open {
+                for index in &sections.archived {
+                    list = list.child(self.thread_row(*index, false, cx));
+                }
+            }
+        }
+        let gear = self.gear.value(Instant::now()).0;
         div()
             .size_full()
             .flex()
@@ -2042,16 +2656,8 @@ impl Shell {
             )
             .child(
                 div()
-                    .mt(px(18.))
-                    .mb(px(4.))
-                    .px(px(10.))
-                    .text_size(px(text::FOOTNOTE))
-                    .text_color(p.subtle)
-                    .child("Projects"),
-            )
-            .child(
-                div()
                     .id("projects")
+                    .mt(px(4.))
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
@@ -2068,16 +2674,286 @@ impl Shell {
                 )
             })
             .child(
-                // MiniMax's account footer: here the way into Settings (there is no account).
+                // MiniMax's account footer: here the way into Settings (there is no account). The
+                // gear turns a quarter on hover.
+                div().flex_none().py(px(8.)).border_t_1().border_color(p.hairline).child(
+                    div()
+                        .id("open-settings")
+                        .h(px(32.))
+                        .px(px(10.))
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .rounded(px(radius::ROW))
+                        .text_size(px(text::UI))
+                        .text_color(p.muted)
+                        .hover(|row| row.bg(p.hover).text_color(p.fg))
+                        .cursor_pointer()
+                        .child(
+                            icon("settings", 17., p.muted)
+                                .with_transformation(Transformation::rotate(gpui::radians(gear * std::f32::consts::FRAC_PI_2))),
+                        )
+                        .child(div().flex_1().child("Settings"))
+                        .on_hover(cx.listener(|shell, hovered: &bool, _, cx| {
+                            shell.gear.set(*hovered, Instant::now());
+                            cx.notify();
+                        }))
+                        .on_click(cx.listener(|shell, _, window, cx| shell.open_settings(window, cx))),
+                ),
+            )
+    }
+
+    /// One thread in the sidebar: its name (or the inline rename field), an unread dot, the
+    /// working pulse, and on hover the ⋯ button that opens its menu (right-click opens it too).
+    fn thread_row(&self, index: usize, indent: bool, cx: &Context<Self>) -> Stateful<Div> {
+        let p = self.palette;
+        let glide = &self.glide_sidebar;
+        let session = &self.sessions[index];
+        let key = thread_key(&session.history.key);
+        let active = index == self.active;
+        let hovered = glide.is_hovered(&key);
+        let menu_open = self.ctx.as_ref().is_some_and(|m| m.target == CtxTarget::Thread(index));
+        let renaming = self.renaming == Some(index);
+        let unread = session.history.meta.unread && !active;
+        let busy = session.conversation.busy;
+        let title = session.history.meta.title_or(session.title());
+        let more = (hovered || menu_open) && !renaming;
+        div()
+            .id(ElementId::Name(key.clone()))
+            .relative()
+            .when(indent, |row| row.ml(px(14.)))
+            .h(px(30.))
+            .pl(px(10.))
+            .pr(px(4.))
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(8.))
+            .text_size(px(text::UI))
+            .text_color(if active || hovered || unread { p.fg } else { p.muted })
+            .cursor_pointer()
+            .child(glide.row(key.clone()))
+            .on_hover(glide.hover_listener(key))
+            .when(unread, |row| row.child(div().size(px(6.)).flex_none().rounded_full().bg(p.fg)))
+            .child(if renaming {
                 div()
-                    .flex_none()
-                    .py(px(8.))
-                    .border_t_1()
-                    .border_color(p.hairline)
-                    .child(
-                        nav_row("open-settings", p, "settings", "Settings".into(), self.settings.is_some())
-                            .on_click(cx.listener(|shell, _, window, cx| shell.open_settings(window, cx))),
-                    ),
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(24.))
+                    .px(px(4.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(p.border)
+                    .bg(p.surface)
+                    .child(self.rename_input.clone())
+            } else {
+                div().flex_1().min_w_0().truncate().child(title)
+            })
+            .when(busy && !more && !renaming, |row| {
+                row.child(splash::pulse(splash::pulse_frame(clock::now_ms(), motion::reduced()), 11., p.muted))
+            })
+            .when(more, |row| {
+                row.child(
+                    div()
+                        .id(("thread-more", index))
+                        .size(px(22.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(6.))
+                        .when(menu_open, |b| b.bg(p.strip))
+                        .hover(|b| b.bg(p.strip))
+                        .child(icon("ellipsis", 14., if menu_open { p.fg } else { p.muted }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |shell, _: &MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                shell.thread_more(index, window, cx);
+                            }),
+                        ),
+                )
+            })
+            .when(renaming, |row| {
+                row.on_mouse_down_out(cx.listener(|shell, _: &MouseDownEvent, window, cx| shell.finish_rename(true, window, cx)))
+            })
+            .when(!renaming, |row| {
+                row.on_click(cx.listener(move |shell, _, window, cx| shell.select(index, window, cx)))
+            })
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |shell, event: &MouseDownEvent, window, cx| {
+                    shell.open_ctx(CtxTarget::Thread(index), event.position, window, cx)
+                }),
+            )
+    }
+
+    /// The open context menu and its submenu, each its own sheet (no shadow), anchored where it
+    /// opened and kept inside the window.
+    fn context_menu(&self, cx: &Context<Self>) -> Vec<AnyElement> {
+        let Some(menu) = self.ctx.as_ref() else { return Vec::new() };
+        let p = self.palette;
+        let mut out = Vec::new();
+        self.glide_ctx.select(menu.sub.map(|i| SharedString::from(i.to_string())));
+        let body = if menu.confirm_delete { self.delete_confirm(cx) } else { self.menu_rows(&menu.entries, false, cx) };
+        let main = glass::surface(p, radius::MENU)
+            .id("context-menu")
+            .occlude()
+            .w(px(if menu.confirm_delete { CTX_CONFIRM_W } else { CTX_MENU_W }))
+            .on_mouse_down_out(cx.listener(|shell, event: &MouseDownEvent, window, cx| {
+                let in_sub = shell.ctx.as_ref().is_some_and(|m| m.sub.is_some())
+                    && shell.ctx_sub_bounds.get().is_some_and(|b| b.contains(&event.position));
+                if !in_sub {
+                    shell.close_ctx(true, window, cx);
+                }
+            }))
+            .child(body);
+        out.push(
+            deferred(
+                anchored()
+                    .position(menu.at)
+                    .anchor(gpui::Anchor::TopLeft)
+                    .snap_to_window_with_margin(px(glass::MARGIN))
+                    .child(main),
+            )
+            .with_priority(2)
+            .into_any_element(),
+        );
+        if !menu.confirm_delete
+            && let Some(i) = menu.sub
+            && let Some(row) = self.glide_ctx.bounds(&i.to_string())
+        {
+            let entries = Self::ctx_entries(menu, true);
+            let cell = self.ctx_sub_bounds.clone();
+            let sheet = glass::surface(p, radius::MENU)
+                .id("context-submenu")
+                .occlude()
+                .w(px(CTX_SUB_W))
+                .on_mouse_move(cx.listener(|shell, _: &MouseMoveEvent, _, _| shell.ctx_enter_sub()))
+                .child(
+                    canvas(move |bounds, _, _| cell.set(Some(bounds)), |_, _, _, _| {})
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full(),
+                )
+                .child(self.menu_rows(&entries, true, cx));
+            out.push(
+                deferred(
+                    anchored()
+                        .position(gpui::point(row.right() + px(MENU_PAD / 2. + 2.), row.top() - px(MENU_PAD / 2. + 1.)))
+                        .anchor(gpui::Anchor::TopLeft)
+                        .snap_to_window_with_margin(px(glass::MARGIN))
+                        .child(sheet),
+                )
+                .with_priority(3)
+                .into_any_element(),
+            );
+        } else {
+            self.ctx_sub_bounds.set(None);
+        }
+        out
+    }
+
+    /// A menu level's rows over its gliding highlight. Rows with › open their submenu.
+    fn menu_rows(&self, entries: &[menu::Entry], sub: bool, cx: &Context<Self>) -> Div {
+        let p = self.palette;
+        let glide = if sub { &self.glide_sub } else { &self.glide_ctx };
+        let mut col = div()
+            .relative()
+            .p(px(MENU_PAD / 2.))
+            .flex()
+            .flex_col()
+            .text_size(px(text::UI))
+            .child(glide.origin())
+            .child(glide.layer(p.hover, p.hover, 7.));
+        for (i, entry) in entries.iter().enumerate() {
+            let Some(item) = entry.item() else {
+                col = col.child(div().my(px(4.)).mx(px(6.)).h(px(1.)).flex_none().bg(p.hairline));
+                continue;
+            };
+            let key = SharedString::from(i.to_string());
+            let has_sub = !item.sub.is_empty();
+            let lit = glide.is_hovered(&key) || (!sub && self.ctx.as_ref().is_some_and(|m| m.sub == Some(i)));
+            let (fg, glyph) = match (item.danger, lit) {
+                (true, _) => (p.danger, p.danger),
+                (false, true) => (p.fg, p.fg),
+                (false, false) => (p.fg, p.muted),
+            };
+            let row = div()
+                .id(ElementId::Name(format!("{}-{i}", if sub { "ctx-sub" } else { "ctx" }).into()))
+                .relative()
+                .h(px(ROW_H))
+                .flex_none()
+                .px(px(8.))
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .text_color(fg)
+                .cursor_pointer()
+                .child(glide.row(key.clone()))
+                .on_hover(glide.hover_listener(key))
+                .child(icon(item.icon, 15., glyph))
+                .child(div().flex_1().min_w_0().truncate().child(item.label))
+                .when(has_sub, |row| row.child(icon("chevron-right", 14., p.subtle)))
+                .on_click(cx.listener(move |shell, _, window, cx| shell.ctx_click(i, sub, window, cx)));
+            col = col.child(if sub {
+                row
+            } else {
+                row.on_mouse_move(cx.listener(move |shell, event: &MouseMoveEvent, _, cx| {
+                    shell.ctx_pointer(i, has_sub, event.position, cx)
+                }))
+            });
+        }
+        col
+    }
+
+    /// Delete's confirmation, in place of the menu's rows.
+    fn delete_confirm(&self, cx: &Context<Self>) -> Div {
+        let p = self.palette;
+        let button = |id: &'static str, label: &'static str, danger: bool| {
+            div()
+                .id(id)
+                .h(px(28.))
+                .px(px(12.))
+                .flex()
+                .items_center()
+                .rounded(px(7.))
+                .text_size(px(text::SMALL))
+                .border_1()
+                .border_color(if danger { p.danger } else { p.border })
+                .text_color(if danger { p.danger } else { p.fg })
+                .hover(|b| b.bg(p.hover))
+                .cursor_pointer()
+                .child(label)
+        };
+        div()
+            .p(px(12.))
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(div().text_color(p.fg).child("Delete this session?"))
+            .child(
+                div()
+                    .text_size(px(text::SMALL))
+                    .text_color(p.muted)
+                    .child("Its transcript is removed from this PC. This can't be undone."),
+            )
+            .child(
+                div()
+                    .pt(px(6.))
+                    .flex()
+                    .justify_end()
+                    .gap(px(6.))
+                    .child(button("delete-cancel", "Cancel", false).on_click(cx.listener(|shell, _, window, cx| shell.close_ctx(true, window, cx))))
+                    .child(button("delete-confirm", "Delete", true).on_click(cx.listener(|shell, _, window, cx| {
+                        if let Some(CtxTarget::Thread(index)) = shell.ctx.as_ref().map(|m| m.target.clone()) {
+                            shell.close_ctx(true, window, cx);
+                            shell.delete_thread(index, window, cx);
+                        }
+                    }))),
             )
     }
 
@@ -2702,8 +3578,16 @@ impl Shell {
 
     /// A click on a popover's trigger: opens it, or closes it when it is open (src/popover.rs).
     fn toggle_menu(&mut self, menu: Menu, cx: &mut Context<Self>) {
-        if self.menu.toggle(menu) && menu == Menu::Tabs {
+        let opened = self.menu.toggle(menu);
+        if opened && menu == Menu::Tabs {
             self.pins_editing = false;
+        }
+        if opened {
+            self.ctx = None;
+            self.glide_plus.reset();
+            self.glide_model.reset();
+            self.effort_slide.borrow_mut().reset();
+            self.effort_drag = None;
         }
         cx.notify();
     }
@@ -2767,13 +3651,17 @@ impl Shell {
             menu = menu.child(menu_heading(p, option.name.clone()));
             // Models come from every provider Prime Agent has a key for: grouped by provider in
             // the agent's order, in a list that scrolls when it is long.
+            let glide = &self.glide_model;
+            glide.select(
+                option.options.iter().position(|(value, _)| *value == option.current).map(|i| SharedString::from(format!("m-{i}"))),
+            );
             let mut rows = div()
-                .id(ElementId::Name(format!("menu-{}", option.id).into()))
+                .relative()
                 .flex()
                 .flex_col()
                 .gap(px(1.))
-                .max_h(px(360.))
-                .overflow_y_scroll();
+                .child(glide.origin())
+                .child(glide.layer(p.hover, p.hover, 7.));
             let mut last_provider: Option<String> = None;
             for (i, (value, name)) in option.options.iter().enumerate() {
                 let chosen = *value == option.current;
@@ -2805,17 +3693,19 @@ impl Shell {
                             .child(provider.to_owned()),
                     );
                 }
+                let key = SharedString::from(format!("m-{i}"));
                 rows = rows.child(
                     div()
                         .id(ElementId::Name(format!("{}-{i}", option.id).into()))
+                        .relative()
                         .h(px(ROW_H))
                         .flex_none()
                         .px(px(8.))
                         .flex()
                         .items_center()
                         .gap(px(8.))
-                        .rounded(px(7.))
-                        .hover(|row| row.bg(p.hover))
+                        .child(glide.row(key.clone()))
+                        .on_hover(glide.hover_listener(key))
                         .cursor_pointer()
                         .child(model_glyph(label, p))
                         .child(div().flex_1().min_w_0().truncate().child(capitalize(label)))
@@ -2825,31 +3715,105 @@ impl Shell {
                         })),
                 );
             }
-            menu = menu.child(rows);
+            menu = menu.child(
+                div()
+                    .id(ElementId::Name(format!("menu-{}", option.id).into()))
+                    .max_h(px(360.))
+                    .overflow_y_scroll()
+                    .child(rows),
+            );
         }
-        // Effort: Prime Agent's `thought_level` choices for this model, as one segmented row.
-        if let Some(option) = session.pickers.effort() {
-            let mut segments = div().flex().items_center().gap(px(2.)).p(px(2.)).rounded(px(8.)).bg(p.strip);
-            for (i, (value, name)) in option.options.iter().enumerate() {
-                let chosen = *value == option.current;
-                let config_id = option.id.clone();
-                let value = value.clone();
-                segments = segments.child(
+        // Effort: Prime Agent's `thought_level` choices for this model, as one segmented track
+        // whose thumb slides to the chosen stop, can be dragged (it snaps to the nearest stop on
+        // release) and steps with Left / Right (src/effort.rs).
+        if let Some(option) = session.pickers.effort()
+            && let Some((track, shown)) = self.effort_track()
+        {
+            let now = Instant::now();
+            let (slid, sliding) = {
+                let mut slide = self.effort_slide.borrow_mut();
+                slide.retarget([track.stop(shown), 0., 0., 0.], now, !motion::reduced());
+                let (value, moving) = slide.value(now);
+                (value[0], moving)
+            };
+            let dragging = self.effort_drag.and_then(|drag| drag.thumb_left(track));
+            let left = dragging.unwrap_or(slid);
+            let lit = if dragging.is_some() { track.nearest(left) } else { shown };
+            let origin = self.effort_track_x.clone();
+            let mut segments = div()
+                .id("effort-track")
+                .relative()
+                .flex_none()
+                .w(px(track.width() + 4.))
+                .h(px(28.))
+                .p(px(2.))
+                .rounded(px(8.))
+                .bg(p.strip)
+                .cursor(if dragging.is_some() { gpui::CursorStyle::ClosedHand } else { gpui::CursorStyle::PointingHand })
+                .child(
+                    canvas(move |bounds, _, _| origin.set(f32::from(bounds.origin.x) + 2.), |_, _, _, _| {})
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full(),
+                )
+                .child(
                     div()
-                        .id(ElementId::Name(format!("effort-{i}").into()))
+                        .absolute()
+                        .top(px(2.))
+                        .left(px(2. + left))
+                        .w(px(track.seg))
                         .h(px(24.))
-                        .px(px(8.))
+                        .rounded(px(6.))
+                        .bg(p.card)
+                        .border_1()
+                        .border_color(if dragging.is_some() { p.border } else { p.hairline }),
+                )
+                .child(frames_while(sliding))
+                .child(div().flex().children(option.options.iter().enumerate().map(|(i, (_, name))| {
+                    div()
+                        .w(px(track.seg))
+                        .h(px(24.))
                         .flex()
                         .items_center()
-                        .rounded(px(6.))
+                        .justify_center()
                         .text_size(px(text::SMALL))
-                        .text_color(if chosen { p.fg } else { p.muted })
-                        .when(chosen, |s| s.bg(p.card))
-                        .when(!chosen, |s| s.hover(|s| s.text_color(p.fg)).cursor_pointer())
+                        .text_color(if i == lit { p.fg } else { p.muted })
                         .child(capitalize(name))
-                        .on_click(cx.listener(move |shell, _, _, cx| {
-                            shell.set_config(config_id.clone(), value.clone(), false, cx)
-                        })),
+                })))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|shell, event: &MouseDownEvent, _, cx| {
+                        let x = f32::from(event.position.x) - shell.effort_track_x.get();
+                        shell.effort_press(x, cx);
+                    }),
+                );
+            if self.effort_drag.is_some() {
+                // While the press lasts the thumb follows the pointer anywhere in the window.
+                let weak = self.weak.clone();
+                segments = segments.child(
+                    canvas(
+                        |_, _, _| {},
+                        move |_, _, window, _| {
+                            let on_move = weak.clone();
+                            window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                                if phase == DispatchPhase::Bubble {
+                                    let _ = on_move.update(cx, |shell, cx| {
+                                        let x = f32::from(event.position.x) - shell.effort_track_x.get();
+                                        shell.effort_drag_to(x, cx);
+                                    });
+                                }
+                            });
+                            let on_up = weak.clone();
+                            window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+                                if phase == DispatchPhase::Bubble {
+                                    let _ = on_up.update(cx, |shell, cx| shell.effort_release(cx));
+                                }
+                            });
+                        },
+                    )
+                    .absolute()
+                    .size_full(),
                 );
             }
             menu = menu.child(div().my(px(4.)).h(px(1.)).bg(p.hairline)).child(
@@ -2887,17 +3851,20 @@ impl Shell {
         let busy = self.session().conversation.busy;
         // Each row leads with its glyph on the same small tile the attachment strip uses; "Add
         // files" previews the kinds that attach (pictures, spreadsheets as CSV, code, text).
+        let glide = &self.glide_plus;
         let row = |id: &'static str, glyph: &'static str, label: &'static str, kinds: &'static [strip::FileKind], enabled: bool| {
             div()
                 .id(id)
+                .relative()
                 .h(px(ROW_H))
                 .flex_none()
                 .px(px(8.))
                 .flex()
                 .items_center()
                 .gap(px(8.))
-                .rounded(px(7.))
-                .when(enabled, |row| row.hover(|row| row.bg(p.hover)).cursor_pointer())
+                .when(enabled, |row| {
+                    row.child(glide.row(id)).on_hover(glide.hover_listener(id)).cursor_pointer()
+                })
                 .when(!enabled, |row| row.opacity(0.5))
                 .child(
                     div()
@@ -2919,6 +3886,9 @@ impl Shell {
                 )
         };
         self.menu_shell()
+            .relative()
+            .child(glide.origin())
+            .child(glide.layer(p.hover, p.hover, 7.))
             .child(
                 row("attach", "paperclip", "Add files or photos", &[strip::FileKind::Image, strip::FileKind::Sheet, strip::FileKind::Code, strip::FileKind::Text], !busy)
                     .on_click(cx.listener(|shell, _, window, cx| shell.choose_paths(false, window, cx))),
@@ -4730,8 +5700,20 @@ impl Render for Shell {
         if self.commands.is_some() && self.commands_reveal.gone(now) {
             self.commands = None;
         }
+        if self.settings.is_some() && self.settings_reveal.gone(now) {
+            self.settings = None;
+        }
+        // A pick the agent has confirmed (or answered otherwise) stops overriding the current one.
+        if let Some(pending) = self.effort_pending
+            && let Some(option) = self.session().pickers.effort()
+            && option.options.get(pending).is_some_and(|(value, _)| *value == option.current)
+        {
+            self.effort_pending = None;
+        }
         let overlay_moving = (self.commands.is_some() && self.commands_reveal.value(now).1)
             || (self.mention_popup.is_some() && self.mention_reveal.value(now).1)
+            || (self.settings.is_some() && self.settings_reveal.value(now).1)
+            || self.gear.value(now).1
             || self.menu_morphing();
         if sidebar_moving || details_moving || overlay_moving {
             window.request_animation_frame();
@@ -4844,12 +5826,22 @@ impl Render for Shell {
             .child(self.title_strip(false, window, cx))
             .child(div().flex_1().min_h_0().flex().child(main).child(pane));
         // Settings covers the window with its own title strip and caption buttons.
+        // It fades in, rises 10 px and grows from 0.98 to 1 (its edges move in 1% of the window
+        // each side), and closes the same way, faster.
+        let (shown, _) = self.settings_reveal.value(now);
+        let viewport = window.viewport_size();
+        let rest = 1. - shown;
+        let (inset_x, inset_y, rise) = (f32::from(viewport.width) * 0.01 * rest, f32::from(viewport.height) * 0.01 * rest, 10. * rest);
+        let settings_open = self.settings_reveal.shown();
         let settings_screen = self.settings.clone().map(|settings| {
             div()
                 .absolute()
-                .top_0()
-                .left_0()
-                .size_full()
+                .left(px(inset_x))
+                .right(px(inset_x))
+                .top(px(inset_y + rise))
+                .bottom(px(inset_y - rise))
+                .opacity(shown)
+                .when(settings_open, |screen| screen.occlude())
                 .flex()
                 .flex_col()
                 .bg(p.window)
@@ -4874,7 +5866,18 @@ impl Render for Shell {
             .on_action(cx.listener(|shell, _: &ShowFiles, _, cx| shell.open_tab(TabKind::Files, cx)))
             .on_action(cx.listener(|shell, _: &ShowReview, _, cx| shell.open_tab(TabKind::Review, cx)))
             .on_action(cx.listener(|shell, _: &StopRun, window, cx| {
-                if shell.palette_live() {
+                if shell.renaming.is_some() {
+                    shell.finish_rename(false, window, cx);
+                } else if let Some(menu) = shell.ctx.as_mut() {
+                    // Escape steps out of a submenu first, then closes.
+                    if menu.in_sub && menu.sub.is_some() {
+                        menu.sub = None;
+                        menu.in_sub = false;
+                        cx.notify();
+                    } else {
+                        shell.close_ctx(true, window, cx);
+                    }
+                } else if shell.palette_live() {
                     shell.close_palette(window, cx);
                 } else if shell.mention_popup.is_some() {
                     shell.close_mentions(cx);
@@ -4893,6 +5896,23 @@ impl Render for Shell {
             }))
             .on_action(cx.listener(|shell, _: &ToggleTheme, _, cx| shell.toggle_theme(cx)))
             .on_action(cx.listener(|shell, _: &settings::OpenSettings, window, cx| shell.open_settings(window, cx)))
+            // Left / Right step the effort while the model popover is open (ahead of the
+            // composer's caret moves); the context menu takes arrows, Enter and Space.
+            .capture_action(cx.listener(|shell, _: &crate::input::Left, _, cx| {
+                if shell.effort_key(-1, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|shell, _: &crate::input::Right, _, cx| {
+                if shell.effort_key(1, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .on_key_down(cx.listener(|shell, event: &KeyDownEvent, window, cx| {
+                if shell.ctx.is_some() && shell.renaming.is_none() && shell.ctx_key(event.keystroke.key.as_str(), window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .relative()
             .size_full()
             .flex()
@@ -4902,6 +5922,7 @@ impl Render for Shell {
             .child(pane_slot(sidebar_width, SIDEBAR_WIDTH, self.sidebar(cx)))
             .child(content)
             .children(self.palette_overlay(now, cx))
+            .children(self.context_menu(cx))
             .children(settings_screen)
     }
 }
@@ -5090,6 +6111,23 @@ fn folder_name(path: &Path) -> String {
         .filter(|name| !name.is_empty())
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string())
+}
+
+/// A thread's key in the sidebar's gliding highlight.
+fn thread_key(history_key: &str) -> SharedString {
+    format!("s-{history_key}").into()
+}
+
+/// Opens a folder in File Explorer.
+fn open_in_explorer(path: &Path) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("explorer").arg(path).spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+    }
 }
 
 fn nav_row(id: impl Into<ElementId>, p: Palette, glyph: &'static str, label: String, active: bool) -> Stateful<Div> {

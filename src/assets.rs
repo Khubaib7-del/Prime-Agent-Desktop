@@ -18,6 +18,7 @@ macro_rules! icons {
 
 icons!(
     "add-circle",
+    "archive",
     "arrow-down",
     "arrow-left",
     "arrow-up",
@@ -69,6 +70,7 @@ icons!(
     "loader-circle",
     "maximize-2",
     "message-square",
+    "message-unread",
     "mic",
     "minimize-2",
     "moon",
@@ -95,6 +97,7 @@ icons!(
     "sun",
     "terminal",
     "trash-2",
+    "unarchive",
     "undo",
     "user",
     "wrench",
