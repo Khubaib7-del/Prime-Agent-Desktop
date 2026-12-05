@@ -47,6 +47,27 @@ your PC". Choose **More info → Run anyway**.
 
 ![Prime Agent Desktop on Windows, empty session](docs/screenshots/empty-state.png)
 
+## Updates
+
+Install once; after that the app updates itself (from the version after 1.1.0 on).
+
+- At start-up and every six hours the app reads this repository's latest GitHub Release (the
+  public API, no token) and compares its tag with its own version as semver. Without a network,
+  nothing happens and nothing is shown.
+- When a newer release is out, an **Update** pill appears in the title bar beside the window
+  buttons. Click it: the installer (`PrimeAgentDesktop-Setup-x64.exe`) downloads to
+  `%TEMP%\PrimeAgentDesktop-update\<tag>\` with its real progress in the pill, and its SHA-256 is
+  checked against the release's `SHA256SUMS.txt`. Only then does the pill say **Restart to
+  update**; clicking that runs the installer silently (Inno Setup `/SILENT /SUPPRESSMSGBOXES
+  /NORESTART /CLOSEAPPLICATIONS /RELAUNCH=1`, its progress window only), closes the app and
+  starts the new version when it is done.
+- A failed download or checksum shows **Update failed · Retry**, with the reason in its tooltip.
+- Settings › General › About shows the version, the update state, when it last checked, a
+  **Check for updates** button and **Check for updates automatically** (on by default, saved in
+  `app.json`).
+
+The portable zip checks too, but its update installs the per-user installed version.
+
 ## What works today
 
 - **Sessions and projects.** Open a folder (Ctrl+O) to start a session in it; the sidebar groups
@@ -58,9 +79,16 @@ your PC". Choose **More info → Run anyway**.
   (add files or photos, mention a file or folder, new session in a folder; the menu opens with a
   gooey drop that settles 8 px clear of the composer) and `@`; on the right one model pill (the
   maker's logo and the model) that opens the model list and the effort control together, a small
-  context ring that opens the Context tab, and Send / Stop (Esc also stops). Attached files and
-  links typed in the message show in a strip above the text only when there are any: images as
-  thumbnails, other files with a type badge and size, links as host and path (not fetched).
+  context ring that opens the Context tab, and Send / Stop (Esc also stops). Every popover a
+  button opens (`+`, the model pill, the right pane's `+`) behaves the same way: a click opens
+  it, a second click on the same button closes it, a click anywhere else closes it without
+  reopening it, Esc closes it, and opening one closes any other (src/popover.rs, tested).
+  Attached files and links typed in the message show in a strip above the text only when there
+  are any: images as thumbnails, other files with their kind's icon (PDF, spreadsheet, document,
+  slides, code coloured by language, archive, audio, video, text, other), a coloured type badge
+  and the size, the name shortened in the middle so the extension stays; the remove button shows
+  on hover. Links show a globe, the host and the path (not fetched). The UI shows no inline
+  keyboard hints: every shortcut is listed in Settings › Keyboard shortcuts.
   Dragging files over the composer shows the drop target with the limits (UTF-8 text up to
   256 KB and images up to 5 MB, as the agent's prompt capabilities allow). See
   [docs/composer.md](docs/composer.md).
@@ -82,7 +110,8 @@ your PC". Choose **More info → Run anyway**.
   groups with a settings search: General (language, motion, app data and crash log, version),
   Appearance (Light / Dark / System theme and the accent colour, saved in `app.json`; System
   follows Windows' app mode live; Oxyn's other themes, density, backgrounds and most display
-  comfort switches are listed as coming), Keyboard shortcuts, Providers and Connection (where Prime Agent is found, the agent
+  comfort switches are listed as coming), Keyboard shortcuts (every shortcut, grouped: app,
+  composer, palette and pickers), Providers and Connection (where Prime Agent is found, the agent
   folder, models.json) are wired; Voice, Personalization, Browser, Plugins, Skills, MCP, Agents,
   Hooks, Usage and Account say plainly that they are coming and show nothing pretend.
 - **Providers and models.** SubQ, Prime Inference, OpenAI, Anthropic, OpenRouter and a custom
@@ -194,7 +223,9 @@ OpenRouter's live public model list (`settings:providers/openrouter`), the right
 (`PRIME_DESKTOP_REPLAY=tests/fixtures/acp/subagents-live.jsonl`), the composer (idle with its
 model pill, `+` menu, model and effort popover, attachment strip: `composer:plus`,
 `composer:model`, `attach:<paths>[;<text>]`), an approval card and the Context tab from labelled
-replays (`approvals.jsonl`, `models.jsonl`), as the `screenshot` artifact,
+replays (`approvals.jsonl`, `models.jsonl`), the title bar's Update pill and Settings' update
+section with a made-up v9.9.9 (`PRIME_DESKTOP_SCREENSHOT_UPDATE=available|downloading|ready|failed`,
+read by debug builds only, nothing fetched or run), as the `screenshot` artifact,
 runs `cargo test --locked`, then builds the release exe and packages it with the bundled engine (`packaging/package.ps1`). It checks that the bundled
 engine answers ACP `initialize` (`scripts/acp-smoke.ps1`) and uploads `prime-agent-desktop` (the
 app folder with the engine) and `prime-agent-desktop-setup` (the installer) as artifacts.
@@ -234,9 +265,11 @@ src/
   providers.rs     the provider catalog, providers.json (keys never), models.json entries
   provider_test.rs Test connection and the model-list requests (system curl, key on stdin)
   model_catalog.rs a provider's /models answer parsed and grouped by category (tested)
-  prefs.rs         app.json: the theme choice and the accent
+  prefs.rs         app.json: the theme choice, the accent, automatic update checks
+  update.rs        in-app updates: latest release, semver, download, SHA256SUMS, installer (tested)
   caption.rs       the window's own minimise / maximise / close
   glass.rs         popover surface (flat, 1 px border) and placement
+  popover.rs       the open / close state machine every button popover shares (tested)
   subagents.rs     the Subagents pane's state, reduced from Prime Agent's ACP frames (tested)
   session.rs       saved sessions
   workspace.rs     attachments and Git changes

@@ -16,9 +16,10 @@ use gpui::{
     AnyElement, AnyView, App, Bounds, ClickEvent, Context, Div, ElementId, Entity, ExternalPaths,
     FocusHandle, Focusable, FollowMode, FontWeight, HighlightStyle, IntoElement, ListAlignment,
     ListOffset, ListState, PathPromptOptions, Pixels, Render, ScrollHandle, SharedString, Stateful, StyledText,
-    UniformListScrollHandle, WeakEntity, Window, WindowAppearance, anchored, canvas, deferred, div, list, prelude::*, px,
+    MouseDownEvent, Point, UniformListScrollHandle, WeakEntity, Window, WindowAppearance, anchored, canvas, deferred, div, list, prelude::*, px,
     uniform_list,
 };
+use crate::popover::{Popovers, Triggers};
 use oxyn_core::{
     AgentState, ClockMs,
     composer::parts::{Trigger, active_token},
@@ -52,6 +53,7 @@ use crate::{
     splash, stream, strip,
     subagents::{EntryKind, Phase, Subagent},
     theme::{self, Palette, radius, text},
+    update::{Pill, Updater},
     workspace::{Attachment, Changes, MAX_ATTACHMENTS},
 };
 
@@ -126,7 +128,7 @@ const INDEX_FRESH: Duration = Duration::from_secs(20);
 const MENTION_ROWS: usize = 40;
 
 const PLACEHOLDER_NEW: &str = "Ask Prime Agent to work on this folder";
-const PLACEHOLDER_FOLLOW: &str = "Press ↑ to recall previous messages";
+const PLACEHOLDER_FOLLOW: &str = "Ask a follow-up";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Menu {
@@ -181,11 +183,10 @@ pub struct Shell {
     sessions: Vec<Session>,
     active: usize,
     picker_open: bool,
-    menu: Option<Menu>,
-    /// When the open composer menu opened (its gooey opening runs from here).
-    menu_opened_at: Instant,
-    /// When a press outside last closed the right pane's `+` menu.
-    menu_closed_at: Option<Instant>,
+    /// The popover a button opened (composer `+`, model picker, the right pane's `+`), the one
+    /// state machine they share (src/popover.rs), and where their triggers were painted.
+    menu: Popovers<Menu>,
+    triggers: Triggers<Menu>,
     change_request: u64,
     changes: Option<Result<Arc<Changes>, String>>,
     selected_change: Option<usize>,
@@ -235,6 +236,8 @@ pub struct Shell {
     /// The composer's window bounds as last painted: the `@`, model and `+` popovers open
     /// beside it (src/glass.rs) instead of over it.
     composer_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// In-app updates: the title bar's Update pill and Settings > General > About.
+    updater: Entity<Updater>,
 }
 
 struct Session {
@@ -345,6 +348,9 @@ impl Shell {
             }
         })
         .detach();
+        let check_updates = prefs.check_updates;
+        let updater = cx.new(|cx| Updater::new(check_updates, cx));
+        cx.observe(&updater, |_, _, cx| cx.notify()).detach();
         let draft = cx.new(|cx| PromptInput::new(cx, PLACEHOLDER_NEW, palette));
         let handle = draft.read(cx).focus_handle().clone();
         window.focus(&handle, cx);
@@ -376,9 +382,8 @@ impl Shell {
             sessions: history.into_iter().map(Session::new).collect(),
             active,
             picker_open: false,
-            menu: None,
-            menu_opened_at: Instant::now(),
-            menu_closed_at: None,
+            menu: Popovers::new(),
+            triggers: Triggers::default(),
             change_request: 0,
             changes: None,
             selected_change: None,
@@ -407,6 +412,7 @@ impl Shell {
             prefs,
             providers_file: ProvidersFile::load().unwrap_or_default(),
             composer_bounds: Rc::default(),
+            updater,
         };
         if let Some(problem) = providers::sync_at_launch(secret::store()) {
             shell.storage_error = Some(format!("Providers · {problem}"));
@@ -435,7 +441,7 @@ impl Shell {
             true
         });
         if flags.contains(&"menu") {
-            self.menu = Some(Menu::Tabs);
+            self.menu.show(Menu::Tabs);
         }
         self.subagents_expand_all = flags.contains(&"expand");
         cx.notify();
@@ -521,14 +527,22 @@ impl Shell {
                     _ => {}
                 }
             } else if let Some(rest) = open.strip_prefix("attach:") {
-                // attach:<path>,<path>[;<draft text>]: attaches files (relative to the launch
-                // folder) and types the text, for the attachment strip screenshot.
+                // attach:<path>,<path>[;<draft text>][#plus]: attaches files (relative to the
+                // launch folder) and types the text, for the attachment strip screenshots; `#plus`
+                // then opens the `+` menu over it.
+                let (rest, plus) = match rest.strip_suffix("#plus") {
+                    Some(rest) => (rest, true),
+                    None => (rest, false),
+                };
                 let (paths, text) = rest.split_once(';').unwrap_or((rest, ""));
                 let cwd = std::env::current_dir().unwrap_or_default();
                 let paths = paths.split(',').map(str::trim).filter(|p| !p.is_empty()).map(|p| cwd.join(p)).collect();
                 shell.attach_paths(paths, cx);
                 if !text.is_empty() {
                     shell.draft.update(cx, |input, cx| input.insert(text, window, cx));
+                }
+                if plus {
+                    shell.toggle_menu(Menu::Plus, cx);
                 }
             } else if let Some(query) = open.strip_prefix("mention") {
                 let text = format!("@{}", query.trim_start_matches(':'));
@@ -699,7 +713,7 @@ impl Shell {
         }
         self.sessions[self.active].draft = self.draft.read(cx).text().to_owned();
         self.active = index;
-        self.menu = None;
+        self.menu.close();
         self.close_mentions(cx);
         self.mention_dismissed = None;
         let next = self.session();
@@ -905,7 +919,7 @@ impl Shell {
             session.window = model_window(&session.pickers);
         }
         if close {
-            self.menu = None;
+            self.menu.close();
         }
         cx.notify();
     }
@@ -967,7 +981,7 @@ impl Shell {
         {
             return;
         }
-        self.menu = None;
+        self.menu.close();
         let result = cx.prompt_for_paths(PathPromptOptions {
             files: !directories,
             directories,
@@ -1232,6 +1246,15 @@ impl Shell {
         self.apply_palette(palette_for(&self.prefs, window), cx);
     }
 
+    /// Settings > General > "Check for updates automatically".
+    fn set_check_updates(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.prefs.check_updates = on;
+        if let Err(error) = self.prefs.save() {
+            self.storage_error = Some(format!("Preferences · {error}"));
+        }
+        self.updater.update(cx, |updater, cx| updater.set_auto(on, cx));
+    }
+
     fn save_theme(&mut self, choice: ThemeChoice) {
         self.prefs.theme = choice;
         if let Err(error) = self.prefs.save() {
@@ -1265,14 +1288,16 @@ impl Shell {
         if self.settings.is_some() {
             return;
         }
-        self.menu = None;
+        self.menu.close();
         let palette = self.palette;
         let (theme, accent) = (self.prefs.theme, self.prefs.accent);
-        let view = cx.new(|cx| SettingsView::new(palette, theme, accent, page, provider, window, cx));
+        let updater = self.updater.clone();
+        let view = cx.new(|cx| SettingsView::new(palette, theme, accent, page, provider, updater, window, cx));
         cx.subscribe_in(&view, window, |shell, _, event: &SettingsEvent, window, cx| match event {
             SettingsEvent::Close => shell.close_settings(window, cx),
             SettingsEvent::Theme(choice) => shell.set_theme(*choice, window, cx),
             SettingsEvent::Accent(accent) => shell.set_accent(*accent, window, cx),
+            SettingsEvent::CheckUpdates(on) => shell.set_check_updates(*on, cx),
         })
         .detach();
         self.settings = Some(view);
@@ -1315,7 +1340,7 @@ impl Shell {
         }));
         self.commands_reveal.set(true, Instant::now());
         self.commands_scroll.set_offset(gpui::point(px(0.), px(0.)));
-        self.menu = None;
+        self.menu.close();
         self.close_mentions(cx);
         let theme = self.palette.theme;
         self.commands_input.update(cx, |input, cx| {
@@ -1525,22 +1550,6 @@ impl Shell {
                         .when_some(command.hint.clone(), |r, hint| {
                             r.child(div().max_w(px(140.)).truncate().text_size(px(text::FOOTNOTE)).text_color(p.subtle).child(hint))
                         })
-                        .when_some(command.shortcut.clone(), |r, keys| {
-                            r.child(
-                                div()
-                                    .flex_none()
-                                    .px(px(5.))
-                                    .h(px(18.))
-                                    .flex()
-                                    .items_center()
-                                    .rounded(px(5.))
-                                    .border_1()
-                                    .border_color(p.hairline)
-                                    .text_size(px(text::FOOTNOTE))
-                                    .text_color(p.subtle)
-                                    .child(keys),
-                            )
-                        })
                         .on_mouse_move(cx.listener(move |shell, _, _, cx| {
                             if let Some(palette) = &mut shell.commands
                                 && palette.model.active != row
@@ -1562,21 +1571,6 @@ impl Shell {
                 );
             }
         }
-        let footer = div()
-            .h(px(28.))
-            .px(px(12.))
-            .flex()
-            .items_center()
-            .gap(px(12.))
-            .border_t_1()
-            .border_color(p.hairline)
-            .text_size(px(text::FOOTNOTE))
-            .text_color(p.subtle)
-            .child(key_hint(p, "↑↓", "Navigate"))
-            .child(key_hint(p, "Enter", "Run"))
-            .child(key_hint(p, "Tab", "Next group"))
-            .child(div().flex_1())
-            .child(key_hint(p, "Esc", "Close"));
         let panel = glass::surface(p, radius::MENU)
             .id("palette")
             .key_context("CommandPalette")
@@ -1608,8 +1602,7 @@ impl Shell {
                     .child(icon("search", 15., p.muted))
                     .child(div().flex_1().min_w_0().text_size(px(14.)).child(self.commands_input.clone())),
             )
-            .child(rows)
-            .child(footer);
+            .child(rows);
         Some(
             div()
                 .absolute()
@@ -1777,8 +1770,10 @@ impl Shell {
         let composer = self.composer_bounds.get()?;
         let p = self.palette;
         let (shown, _) = self.mention_reveal.value(now);
-        // Header, footer, list padding and the border around the rows.
-        const CHROME: f32 = 24. + 26. + 8. + 2.;
+        // Header, footer (only when the index was cut short), list padding and the border around
+        // the rows.
+        let truncated = popup.index.as_ref().is_some_and(|index| index.truncated);
+        let chrome = 24. + if truncated { 26. } else { 0. } + 8. + 2.;
         let rows = match &popup.index {
             Some(_) if !popup.matches.is_empty() => popup.matches.len().min(MENTION_VISIBLE),
             _ => 1,
@@ -1788,7 +1783,7 @@ impl Shell {
             f32::from(composer.top()),
             f32::from(composer.bottom()),
             f32::from(viewport.height),
-            CHROME + rows as f32 * ROW_H,
+            chrome + rows as f32 * ROW_H,
         );
         // At the `@` sign, kept inside the composer and the window.
         let at = self.draft.read(cx).x_of(popup.start).unwrap_or(composer.left() + px(12.));
@@ -1807,7 +1802,7 @@ impl Shell {
             .flex()
             .flex_col()
             // Six rows, or what fits beside the composer on a small window.
-            .max_h(px((room.max_h - CHROME).clamp(ROW_H, MENTION_VISIBLE as f32 * ROW_H)))
+            .max_h(px((room.max_h - chrome).clamp(ROW_H, MENTION_VISIBLE as f32 * ROW_H)))
             .overflow_y_scroll()
             .track_scroll(&self.mention_scroll);
         let note = |glyph: &'static str, text: String| {
@@ -1885,8 +1880,7 @@ impl Shell {
                 }
             }
         }
-        let truncated = popup.index.as_ref().is_some_and(|index| index.truncated);
-        let footer = div()
+        let footer = truncated.then(|| div()
             .h(px(26.))
             .px(px(10.))
             .flex()
@@ -1896,11 +1890,7 @@ impl Shell {
             .border_color(p.hairline)
             .text_size(px(text::FOOTNOTE))
             .text_color(p.subtle)
-            .child(key_hint(p, "Enter", "Insert"))
-            .child(key_hint(p, "Tab", "Open folder"))
-            .child(key_hint(p, "Esc", "Close"))
-            .child(div().flex_1())
-            .when(truncated, |f| f.child(format!("First {} entries", group_thousands(mention::MAX_ENTRIES as u64))));
+            .child(format!("First {} entries", group_thousands(mention::MAX_ENTRIES as u64))));
         Some(
             deferred(
                 anchored()
@@ -1931,7 +1921,7 @@ impl Shell {
                                     .child(if popup.query.is_empty() { "Files and folders".to_owned() } else { format!("Files matching “{}”", popup.query) }),
                             )
                             .child(div().p(px(4.)).child(list))
-                            .child(footer),
+                            .children(footer),
                     ),
             )
             .with_priority(2)
@@ -2041,7 +2031,6 @@ impl Shell {
             )
             .child(
                 nav_row("new-session", p, "add-circle", "New session".into(), false)
-                    .child(shortcut(p, "Ctrl+N"))
                     .on_click(cx.listener(|shell, _, window, cx| {
                         let workspace = shell.session().history.workspace.clone();
                         shell.new_session(workspace, window, cx)
@@ -2049,7 +2038,6 @@ impl Shell {
             )
             .child(
                 nav_row("open-folder", p, "folder-plus", "Open folder".into(), false)
-                    .child(shortcut(p, "Ctrl+O"))
                     .on_click(cx.listener(|shell, _, window, cx| shell.choose_paths(true, window, cx))),
             )
             .child(
@@ -2088,7 +2076,6 @@ impl Shell {
                     .border_color(p.hairline)
                     .child(
                         nav_row("open-settings", p, "settings", "Settings".into(), self.settings.is_some())
-                            .child(shortcut(p, "Ctrl+,"))
                             .on_click(cx.listener(|shell, _, window, cx| shell.open_settings(window, cx))),
                     ),
             )
@@ -2100,7 +2087,6 @@ impl Shell {
             self.palette,
             "panel-left",
             if open { "Hide sidebar" } else { "Show sidebar" },
-            Some("Ctrl+B"),
             cx.listener(|shell, _, _, cx| {
                 shell.sidebar.toggle(std::time::Instant::now());
                 cx.notify();
@@ -2114,7 +2100,6 @@ impl Shell {
             self.palette,
             "search",
             "Search and commands",
-            Some("Ctrl+K"),
             cx.listener(|shell, _, window, cx| {
                 if !shell.palette_live() {
                     shell.open_palette(window, cx);
@@ -2151,7 +2136,75 @@ impl Shell {
                 bar.child(self.sidebar_toggle(false, cx)).child(self.search_button(cx))
             })
             .child(div().flex_1().h_full().window_control_area(gpui::WindowControlArea::Drag))
+            .when_some(self.update_pill(cx), |bar, pill| bar.child(pill))
             .when(caption::custom(), |bar| bar.child(caption::controls(window, p)))
+    }
+
+    /// The Update pill beside the caption buttons, only while a newer release is on offer
+    /// (src/update.rs): Update, then the real download progress, then Restart to update, or
+    /// Update failed · Retry with the reason in its tooltip.
+    fn update_pill(&self, cx: &Context<Self>) -> Option<Stateful<Div>> {
+        let p = self.palette;
+        let updater = self.updater.read(cx);
+        let pill = updater.status.pill()?;
+        let tag = updater.status.release().map(|r| r.tag.clone()).unwrap_or_default();
+        let mb = |bytes: u64| format!("{:.0} MB", bytes as f64 / (1024. * 1024.));
+        let total = updater.status.release().map_or(0, |r| r.installer.size);
+        let (glyph, label, tip): (&'static str, String, String) = match &pill {
+            Pill::Update => ("download", "Update".into(), format!("Prime Agent Desktop {tag} is available. Download and install it")),
+            Pill::Downloading { fraction: Some(f), received } => (
+                "download",
+                format!("{}%", (f * 100.).floor() as u32),
+                format!("Downloading {tag}: {} of {}", mb(*received), mb(total)),
+            ),
+            Pill::Downloading { fraction: None, received } => ("download", mb(*received), format!("Downloading {tag}")),
+            Pill::Restart => ("download", "Restart to update".into(), format!("{tag} is downloaded and verified. Restart to install it")),
+            Pill::Failed(reason) => ("circle-alert", "Update failed · Retry".into(), format!("Update failed: {reason}. Click to retry")),
+        };
+        let fraction = match pill {
+            Pill::Downloading { fraction, .. } => Some(fraction.unwrap_or(0.)),
+            _ => None,
+        };
+        let busy = fraction.is_some();
+        let weak = self.updater.downgrade();
+        Some(
+            div()
+                .id("update-pill")
+                .occlude()
+                .flex_none()
+                .mr(px(6.))
+                .h(px(26.))
+                .px(px(10.))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .rounded_full()
+                .border_1()
+                .border_color(p.border)
+                .text_size(px(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.fg)
+                .when(!busy, |d| d.cursor_pointer().hover(|b| b.bg(p.hover)).active(|b| b.bg(p.pressed)))
+                .child(icon(glyph, 14., p.fg))
+                .child(label)
+                .when_some(fraction, |d, f| {
+                    // The download's real progress: bytes on disk against the asset's size.
+                    d.child(
+                        div()
+                            .w(px(40.))
+                            .h(px(3.))
+                            .rounded_full()
+                            .bg(p.hover)
+                            .child(div().h_full().rounded_full().bg(p.fg).w(px(40. * f))),
+                    )
+                })
+                .tooltip(tooltip(p, tip))
+                .on_click(move |_, _, cx| {
+                    if let Some(updater) = weak.upgrade() {
+                        updater.update(cx, |updater, cx| updater.press(cx));
+                    }
+                }),
+        )
     }
 
     /// The conversation's header, under the title strip and level with the right pane's tabs:
@@ -2202,7 +2255,6 @@ impl Shell {
                 p,
                 "folder-open",
                 "Show folder in Explorer",
-                None,
                 cx.listener(|shell, _, _, cx| {
                     let folder = shell.session().history.workspace.clone();
                     cx.reveal_path(&folder);
@@ -2215,7 +2267,6 @@ impl Shell {
                     p,
                     "panel-right",
                     "Show panel",
-                    Some("Ctrl+Alt+B"),
                     cx.listener(|shell, _, _, cx| shell.toggle_details(cx)),
                 ))
             })
@@ -2236,7 +2287,7 @@ impl Shell {
         let effort = session.pickers.effort();
         let model_label = model.map(|m| split_provider(m.current_name()).0.to_owned());
         let effort_label = effort.map(|e| capitalize(e.current_name()));
-        let menu_open = self.menu;
+        let menu_open = self.menu.open();
 
         // ── the strip above the text field: attached files, then links typed in the draft ──
         let links = strip::links(&draft_text, 3);
@@ -2247,6 +2298,7 @@ impl Shell {
             .gap(px(6.))
             .children(session.attachments.iter().enumerate().map(|(index, file)| {
                 let (kind, badge) = strip::file_kind(&file.name);
+                let tint = kind_color(kind, Some(&strip::extension(&file.name)), p);
                 let thumb = match kind {
                     strip::FileKind::Image => div()
                         .size(px(32.))
@@ -2266,14 +2318,12 @@ impl Shell {
                         .items_center()
                         .justify_center()
                         .rounded(px(7.))
-                        .bg(p.raised)
-                        .text_size(px(9.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(if kind == strip::FileKind::Code { p.fg } else { p.muted })
-                        .child(badge),
+                        .bg(tint.opacity(0.14))
+                        .child(icon(kind.glyph(), 17., tint)),
                 };
                 div()
                     .id(("attachment", index))
+                    .group("attachment-chip")
                     .h(px(44.))
                     .pl(px(6.))
                     .pr(px(4.))
@@ -2291,15 +2341,27 @@ impl Shell {
                             .child(
                                 div()
                                     .max_w(px(180.))
-                                    .truncate()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
                                     .text_size(px(text::SMALL))
                                     .text_color(p.fg)
-                                    .child(file.name.clone()),
+                                    .child(strip::middle_truncate(&file.name, 26)),
                             )
                             .child(
                                 div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
                                     .text_size(px(11.))
                                     .text_color(p.subtle)
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_size(px(10.))
+                                            .text_color(tint)
+                                            .child(badge),
+                                    )
+                                    .child("·")
                                     .child(context_info::human_bytes(file.size as u64)),
                             ),
                     )
@@ -2311,10 +2373,12 @@ impl Shell {
                             .items_center()
                             .justify_center()
                             .rounded(px(6.))
+                            .opacity(0.)
+                            .group_hover("attachment-chip", |b| b.opacity(1.))
                             .hover(|b| b.bg(p.hover))
                             .cursor_pointer()
                             .child(icon("x", 12., p.muted))
-                            .tooltip(tooltip(p, "Remove", None))
+                            .tooltip(tooltip(p, "Remove"))
                             .on_click(cx.listener(move |shell, _, _, cx| {
                                 let session = &mut shell.sessions[shell.active];
                                 if index < session.attachments.len() && !session.conversation.busy {
@@ -2345,7 +2409,7 @@ impl Shell {
                             .justify_center()
                             .rounded(px(7.))
                             .bg(p.raised)
-                            .child(icon("link", 15., p.muted)),
+                            .child(icon("globe", 15., p.muted)),
                     )
                     .child(
                         div()
@@ -2369,7 +2433,7 @@ impl Shell {
                                     .child(if link.path.is_empty() { "Link in your message".to_owned() } else { link.path.clone() }),
                             ),
                     )
-                    .tooltip(tooltip(p, "Sent as text in your message; not fetched", None))
+                    .tooltip(tooltip(p, "Sent as text in your message; not fetched"))
             }));
 
         // ── one model pill: the maker's logo and the model; effort lives in its popover ──
@@ -2392,7 +2456,9 @@ impl Shell {
                 .when(model_label.is_some(), |b| b.child(model_glyph(&label, p)))
                 .child(div().max_w(px(170.)).truncate().child(label))
                 .child(icon("chevron-down", 13., p.subtle))
-                .tooltip(tooltip(p, "Model and effort", None))
+                .relative()
+                .child(self.triggers.track(Menu::Model))
+                .tooltip(tooltip(p, "Model and effort"))
                 .on_click(cx.listener(|shell, _, _, cx| shell.toggle_menu(Menu::Model, cx)))
         });
 
@@ -2418,7 +2484,7 @@ impl Shell {
             .hover(|b| b.bg(p.hover))
             .cursor_pointer()
             .child(context_ring(p, ratio, 16.))
-            .tooltip(tooltip(p, ring_note, None))
+            .tooltip(tooltip(p, ring_note))
             .on_click(cx.listener(|shell, _, _, cx| shell.open_tab(TabKind::Context, cx)));
 
         let connection_note = match &session.connection {
@@ -2442,7 +2508,7 @@ impl Shell {
                 if busy { 13. } else { 17. },
                 if enabled { p.on_accent } else { p.subtle },
             ))
-            .tooltip(tooltip(p, if busy { "Stop" } else { "Send" }, Some(if busy { "Esc" } else { "Enter" })))
+            .tooltip(tooltip(p, if busy { "Stop" } else { "Send" }))
             .on_click(cx.listener(|shell, _, window, cx| {
                 if shell.session().conversation.busy {
                     shell.stop(cx)
@@ -2523,9 +2589,10 @@ impl Shell {
                             p,
                             "plus",
                             "Add files, mentions and more",
-                            None,
                             cx.listener(|shell, _, _, cx| shell.toggle_menu(Menu::Plus, cx)),
                         )
+                        .relative()
+                        .child(self.triggers.track(Menu::Plus))
                         .when(menu_open == Some(Menu::Plus), |b| b.bg(p.hover)),
                     )
                     .when(!busy, |row| {
@@ -2534,7 +2601,6 @@ impl Shell {
                             p,
                             "at-sign",
                             "Mention a file or folder",
-                            Some("@"),
                             cx.listener(|shell, _, window, cx| shell.insert_mention(window, cx)),
                         ))
                     })
@@ -2582,16 +2648,15 @@ impl Shell {
             // The gooey opening: a small round drop at the menu's corner swells into the sheet,
             // its height trailing its width, then the rows fade in. It only opens that way; the
             // open sheet keeps its gap from the composer (src/glass.rs) and has no shadow.
-            let morph = motion::gooey(self.menu_opened_at.elapsed(), motion::reduced());
+            let morph = motion::gooey(self.menu.opened_at().elapsed(), motion::reduced());
             let full_h = want.min(room.max_h);
             let sheet = glass::surface(p, motion::lerp(GOOEY_START / 2., radius::MENU, morph.shape))
                 .id("composer-menu")
                 .occlude()
                 .w(px(motion::lerp(GOOEY_START, width, morph.width)))
                 .h(px(motion::lerp(GOOEY_START, full_h, morph.height)))
-                .on_mouse_down_out(cx.listener(|shell, _, _, cx| {
-                    shell.menu = None;
-                    cx.notify();
+                .on_mouse_down_out(cx.listener(|shell, event: &MouseDownEvent, _, cx| {
+                    shell.press_outside_menu(event.position, cx)
                 }))
                 .child(
                     div()
@@ -2635,20 +2700,26 @@ impl Shell {
             })
     }
 
+    /// A click on a popover's trigger: opens it, or closes it when it is open (src/popover.rs).
     fn toggle_menu(&mut self, menu: Menu, cx: &mut Context<Self>) {
-        if self.menu == Some(menu) {
-            self.menu = None;
-        } else {
-            self.menu = Some(menu);
-            self.menu_opened_at = Instant::now();
+        if self.menu.toggle(menu) && menu == Menu::Tabs {
+            self.pins_editing = false;
         }
         cx.notify();
+    }
+
+    /// A mouse-down outside the open popover: closes it, unless it landed on that popover's own
+    /// trigger, whose click then closes it (so the press never closes and reopens it).
+    fn press_outside_menu(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        if self.menu.press_outside(self.triggers.at(at)) {
+            cx.notify();
+        }
     }
 
     /// Types `@` at the caret (with a space before it when it would touch a word) and focuses
     /// the composer, which opens the `@` popover.
     fn insert_mention(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.menu = None;
+        self.menu.close();
         self.draft.update(cx, |input, cx| {
             let caret = input.caret();
             let spaced = caret > 0 && !input.text()[..caret].ends_with(char::is_whitespace);
@@ -2660,9 +2731,9 @@ impl Shell {
 
     /// Whether a composer menu is still opening (frames are needed).
     fn menu_morphing(&self) -> bool {
-        self.menu.is_some_and(|menu| menu != Menu::Tabs)
+        self.menu.open().is_some_and(|menu| menu != Menu::Tabs)
             && !motion::reduced()
-            && self.menu_opened_at.elapsed() < motion::GOOEY
+            && self.menu.opened_at().elapsed() < motion::GOOEY
     }
 
     /// The rows' column inside a composer menu; the sheet around it is drawn where the menu
@@ -2807,7 +2878,6 @@ impl Shell {
                 .cursor_pointer()
                 .child(icon("plug", 14., p.muted))
                 .child(div().flex_1().child("Manage providers…"))
-                .child(shortcut(p, "Ctrl+,"))
                 .on_click(cx.listener(|shell, _, window, cx| shell.open_settings_at(Page::Providers, None, window, cx))),
         )
     }
@@ -2815,7 +2885,9 @@ impl Shell {
     fn plus_menu(&self, cx: &Context<Self>) -> Div {
         let p = self.palette;
         let busy = self.session().conversation.busy;
-        let row = |id: &'static str, glyph: &'static str, label: &'static str, keys: Option<&'static str>, enabled: bool| {
+        // Each row leads with its glyph on the same small tile the attachment strip uses; "Add
+        // files" previews the kinds that attach (pictures, spreadsheets as CSV, code, text).
+        let row = |id: &'static str, glyph: &'static str, label: &'static str, kinds: &'static [strip::FileKind], enabled: bool| {
             div()
                 .id(id)
                 .h(px(ROW_H))
@@ -2827,17 +2899,32 @@ impl Shell {
                 .rounded(px(7.))
                 .when(enabled, |row| row.hover(|row| row.bg(p.hover)).cursor_pointer())
                 .when(!enabled, |row| row.opacity(0.5))
-                .child(icon(glyph, 15., p.muted))
+                .child(
+                    div()
+                        .size(px(24.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(6.))
+                        .bg(p.hover)
+                        .child(icon(glyph, 14., p.muted)),
+                )
                 .child(div().flex_1().child(label))
-                .children(keys.map(|keys| shortcut(p, keys)))
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(4.))
+                        .children(kinds.iter().map(|kind| icon(kind.glyph(), 13., kind_color(*kind, None, p)))),
+                )
         };
         self.menu_shell()
             .child(
-                row("attach", "paperclip", "Add files or photos", Some("Ctrl+Shift+A"), !busy)
+                row("attach", "paperclip", "Add files or photos", &[strip::FileKind::Image, strip::FileKind::Sheet, strip::FileKind::Code, strip::FileKind::Text], !busy)
                     .on_click(cx.listener(|shell, _, window, cx| shell.choose_paths(false, window, cx))),
             )
             .child(
-                row("mention-row", "at-sign", "Mention a file or folder", Some("@"), !busy)
+                row("mention-row", "at-sign", "Mention a file or folder", &[], !busy)
                     .on_click(cx.listener(|shell, _, window, cx| {
                         if !shell.session().conversation.busy {
                             shell.insert_mention(window, cx)
@@ -2845,7 +2932,7 @@ impl Shell {
                     })),
             )
             .child(
-                row("open-folder", "folder-plus", "New session in a folder…", Some("Ctrl+O"), true)
+                row("open-folder", "folder-plus", "New session in a folder…", &[], true)
                     .on_click(cx.listener(|shell, _, window, cx| shell.choose_paths(true, window, cx))),
             )
     }
@@ -2893,9 +2980,7 @@ impl Shell {
                     .text_color(p.subtle)
                     .child(live_dot(p, 6.))
                     .child(div().text_color(p.muted).child(state))
-                    .children(facts.into_iter().map(|fact| div().flex().gap(px(8.)).child("·").child(fact)))
-                    .child(div().flex_1())
-                    .when(!session.conversation.stopping, |row| row.child(key_hint(p, "Esc", "to stop"))),
+                    .children(facts.into_iter().map(|fact| div().flex().gap(px(8.)).child("·").child(fact))),
             );
         }
         Some(dock)
@@ -3446,7 +3531,6 @@ impl Shell {
                     p,
                     "copy",
                     "Copy answer",
-                    None,
                     move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy.clone())),
                 )),
             );
@@ -3660,7 +3744,7 @@ impl Shell {
                         .when(!selected, |x| x.opacity(0.).group_hover(group, |x| x.opacity(1.)))
                         .hover(|x| x.bg(p.hover))
                         .child(icon("x", 12., p.subtle))
-                        .tooltip(tooltip(p, "Close tab", None))
+                        .tooltip(tooltip(p, "Close tab"))
                         .on_click(cx.listener(move |shell, _: &ClickEvent, _, cx| {
                             cx.stop_propagation();
                             shell.update_pane(cx, |pane| pane.close(index));
@@ -3687,7 +3771,7 @@ impl Shell {
                     shell.update_pane(cx, |pane| pane.reorder(from, index));
                 }))
         });
-        let menu_open = self.menu == Some(Menu::Tabs);
+        let menu_open = self.menu.is_open(Menu::Tabs);
         let add = div()
             .relative()
             .flex_none()
@@ -3697,19 +3781,10 @@ impl Shell {
                     p,
                     "plus",
                     "Open a tab",
-                    None,
-                    cx.listener(|shell, _, _, cx| {
-                        if shell.menu == Some(Menu::Tabs) {
-                            shell.menu = None;
-                        } else if shell.menu_closed_at.is_none_or(|at| at.elapsed() > Duration::from_millis(250)) {
-                            // (A press on `+` while the menu is open first closes it as a press
-                            // outside; the click that follows must not reopen it.)
-                            shell.menu = Some(Menu::Tabs);
-                            shell.pins_editing = false;
-                        }
-                        cx.notify();
-                    }),
+                    cx.listener(|shell, _, _, cx| shell.toggle_menu(Menu::Tabs, cx)),
                 )
+                .relative()
+                .child(self.triggers.track(Menu::Tabs))
                 .when(menu_open, |b| b.bg(p.hover)),
             )
             .when(menu_open, |add| {
@@ -3728,12 +3803,8 @@ impl Shell {
                                         .w(px(256.))
                                         .max_h(px(want.min(room)))
                                         .overflow_y_scroll()
-                                        .on_mouse_down_out(cx.listener(|shell, _, _, cx| {
-                                            if shell.menu == Some(Menu::Tabs) {
-                                                shell.menu = None;
-                                                shell.menu_closed_at = Some(Instant::now());
-                                                cx.notify();
-                                            }
+                                        .on_mouse_down_out(cx.listener(|shell, event: &MouseDownEvent, _, cx| {
+                                            shell.press_outside_menu(event.position, cx)
                                         }))
                                         .child(self.tabs_menu(cx)),
                                 ),
@@ -3768,7 +3839,6 @@ impl Shell {
                     p,
                     if pane.wide { "minimize-2" } else { "maximize-2" },
                     if pane.wide { "Normal width" } else { "Widen panel" },
-                    None,
                     cx.listener(|shell, _, _, cx| {
                         shell.update_pane(cx, |pane| {
                             pane.wide = !pane.wide;
@@ -3784,7 +3854,6 @@ impl Shell {
                     p,
                     "panel-right",
                     "Hide panel",
-                    Some("Ctrl+Alt+B"),
                     cx.listener(|shell, _, _, cx| shell.toggle_details(cx)),
                 )
                 .bg(p.hover),
@@ -3816,8 +3885,6 @@ impl Shell {
                     .text_color(p.subtle)
                     .child("Coming soon")
                     .into_any_element()
-            } else if let Some(keys) = kind.shortcut() {
-                shortcut(p, keys)
             } else {
                 div().into_any_element()
             };
@@ -3843,7 +3910,7 @@ impl Shell {
                         if shell.pins_editing {
                             shell.toggle_pin(kind, cx);
                         } else {
-                            shell.menu = None;
+                            shell.menu.close();
                             shell.open_tab(kind, cx);
                         }
                     }))
@@ -3988,7 +4055,6 @@ impl Shell {
                         p,
                         "refresh-cw",
                         "Refresh files",
-                        None,
                         cx.listener(|shell, _, _, cx| {
                             // Mark the index stale: it is walked again behind the list shown.
                             let root = shell.session().history.workspace.clone();
@@ -4037,7 +4103,6 @@ impl Shell {
                         p,
                         "refresh-cw",
                         "Refresh changes",
-                        None,
                         cx.listener(|shell, _, _, cx| shell.refresh_changes(cx)),
                     )),
             )
@@ -4285,7 +4350,7 @@ impl Shell {
                         .border_color(p.border)
                         .text_color(p.muted)
                         .child("Replay")
-                        .tooltip(tooltip(p, "Recorded ACP frames, not a live run", None)),
+                        .tooltip(tooltip(p, "Recorded ACP frames, not a live run")),
                 )
             });
         let rows = roster
@@ -4477,7 +4542,7 @@ impl Shell {
                     .child(icon("code", 13., p.subtle))
                     .child(div().flex_1().min_w_0().truncate().child(label))
                     .child(icon("arrow-up-right", 13., p.subtle))
-                    .tooltip(tooltip(p, "Show in transcript", None))
+                    .tooltip(tooltip(p, "Show in transcript"))
                     .on_click(cx.listener(move |shell, _: &ClickEvent, _, cx| {
                         shell.focus_tool(spawn.turn, &spawn.tool_call_id, cx);
                     })),
@@ -4813,7 +4878,7 @@ impl Render for Shell {
                     shell.close_palette(window, cx);
                 } else if shell.mention_popup.is_some() {
                     shell.close_mentions(cx);
-                } else if shell.menu.take().is_some() {
+                } else if shell.menu.escape() {
                     cx.notify();
                 } else {
                     shell.stop(cx)
@@ -5045,37 +5110,19 @@ fn nav_row(id: impl Into<ElementId>, p: Palette, glyph: &'static str, label: Str
         .child(div().flex_1().min_w_0().truncate().child(label))
 }
 
-/// `Enter Run`: a key name on a hairline keycap, then what it does.
-fn key_hint(p: Palette, keys: &'static str, label: &'static str) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(5.))
-        .child(
-            div()
-                .px(px(5.))
-                .h(px(18.))
-                .flex()
-                .items_center()
-                .rounded(px(4.))
-                .border_1()
-                .border_color(p.hairline)
-                .text_color(p.muted)
-                .child(keys),
-        )
-        .child(label)
+/// A file's icon by extension: the attachment strip's set (src/strip.rs).
+fn file_glyph(name: &str) -> &'static str {
+    strip::file_kind(name).0.glyph()
 }
 
-/// A file's icon by extension (Hugeicons in the app's set).
-fn file_glyph(name: &str) -> &'static str {
-    let ext = name.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase()).unwrap_or_default();
-    match ext.as_str() {
-        "md" | "txt" | "rst" | "adoc" => "file-text",
-        "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "c" | "h" | "cpp" | "hpp" | "cs" | "java" | "kt" | "swift"
-        | "rb" | "php" | "sh" | "ps1" | "toml" | "json" | "yaml" | "yml" | "html" | "css" | "scss" | "sql" | "lua"
-        | "zig" => "code",
-        _ => "file",
-    }
+/// The colour of a file kind's icon and badge; code takes its language's colour when `ext` has
+/// one. Text and unknown files stay neutral.
+fn kind_color(kind: strip::FileKind, ext: Option<&str>, p: Palette) -> gpui::Hsla {
+    let hex = match kind {
+        strip::FileKind::Code => ext.and_then(strip::language_tint).or(kind.tint()),
+        _ => kind.tint(),
+    };
+    hex.map_or(p.muted, |hex| gpui::rgb(hex).into())
 }
 
 fn chip(p: Palette, glyph: &'static str, label: String) -> Div {
@@ -5168,7 +5215,6 @@ fn icon_button(
     p: Palette,
     glyph: &'static str,
     label: &'static str,
-    keys: Option<&'static str>,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
     div()
@@ -5182,32 +5228,13 @@ fn icon_button(
         .hover(|b| b.bg(p.hover))
         .cursor_pointer()
         .child(icon(glyph, 18., p.muted))
-        .tooltip(tooltip(p, label, keys))
+        .tooltip(tooltip(p, label))
         .on_click(on_click)
-}
-
-/// Keyboard shortcut chip: Oxyn Pro's `KbdEl` keycaps when available.
-fn shortcut(p: Palette, keys: &'static str) -> AnyElement {
-    #[cfg(oxyn_pro)]
-    {
-        let _ = p;
-        oxyn_gpui::KbdEl::new(&keys.replace("Ctrl", "Mod"), oxyn_core::primitives::display::Platform::Other)
-            .into_any_element()
-    }
-    #[cfg(not(oxyn_pro))]
-    {
-        div()
-            .text_size(px(text::FOOTNOTE))
-            .text_color(p.subtle)
-            .child(keys)
-            .into_any_element()
-    }
 }
 
 struct Tooltip {
     palette: Palette,
     label: SharedString,
-    keys: Option<&'static str>,
 }
 
 impl Render for Tooltip {
@@ -5229,18 +5256,16 @@ impl Render for Tooltip {
                 .text_size(px(text::FOOTNOTE))
                 .text_color(p.fg)
                 .child(self.label.clone())
-                .when_some(self.keys, |d, k| d.child(div().text_color(p.subtle).child(k)))
         }
     }
 }
 
-fn tooltip(p: Palette, label: impl Into<SharedString>, keys: Option<&'static str>) -> impl Fn(&mut Window, &mut App) -> AnyView {
+fn tooltip(p: Palette, label: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView {
     let label = label.into();
     move |_, cx| {
         cx.new(|_| Tooltip {
             palette: p,
             label: label.clone(),
-            keys,
         })
         .into()
     }

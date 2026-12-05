@@ -105,18 +105,15 @@ impl CommandPalette {
     pub fn new(cx: Context) -> Self {
         let mut items = vec![
             command(Run::NewSession, "New session", "add-circle", "Actions")
-                .shortcut("Ctrl+N")
                 .keywords(&["chat", "start"])
                 .suggested(),
             command(Run::OpenFolder, "Open folder…", "folder-plus", "Actions")
-                .shortcut("Ctrl+O")
                 .keywords(&["workspace", "project"])
                 .suggested(),
         ];
         if cx.can_attach {
             items.push(
                 command(Run::AttachFiles, "Attach files…", "paperclip", "Actions")
-                    .shortcut("Ctrl+Shift+A")
                     .keywords(&["add", "file", "photo", "image"])
                     .suggested(),
             );
@@ -124,12 +121,11 @@ impl CommandPalette {
         if !cx.busy {
             items.push(
                 command(Run::MentionFile, "Mention a file or folder", "at-sign", "Actions")
-                    .shortcut("@")
                     .keywords(&["reference", "context", "file", "folder"]),
             );
         }
         if cx.busy {
-            items.push(command(Run::Stop, "Stop the run", "square", "Actions").shortcut("Esc").suggested());
+            items.push(command(Run::Stop, "Stop the run", "square", "Actions").suggested());
         }
         items.extend([
             command(
@@ -138,20 +134,16 @@ impl CommandPalette {
                 "panel-left",
                 "View",
             )
-            .shortcut("Ctrl+B")
             .suggested(),
             command(
                 Run::TogglePane,
                 if cx.pane_open { "Hide right panel" } else { "Show right panel" },
                 "panel-right",
                 "View",
-            )
-            .shortcut("Ctrl+Alt+B"),
+            ),
             command(Run::ShowReview, "Review changes", "git-compare", "View")
-                .shortcut("Ctrl+Shift+G")
                 .keywords(&["diff", "git"]),
             command(Run::ShowFiles, "Browse files", "files", "View")
-                .shortcut("Ctrl+P")
                 .keywords(&["tree", "explorer", "open"]),
             command(Run::ShowSubagents, "Show subagents", "network", "View"),
             command(Run::RevealFolder, "Show folder in Explorer", "folder-open", "View").keywords(&["reveal", "finder"]),
@@ -161,10 +153,8 @@ impl CommandPalette {
                 if cx.dark { "sun" } else { "moon" },
                 "View",
             )
-            .shortcut("Ctrl+Shift+L")
             .keywords(&["theme", "appearance", "dark", "light"]),
             command(Run::Settings, "Providers and API keys", "settings", "View")
-                .shortcut("Ctrl+,")
                 .keywords(&["settings", "preferences", "provider", "api key", "model", "subq", "savant"]),
         ]);
         for (n, (index, title, folder)) in cx.sessions.into_iter().enumerate() {

@@ -22,6 +22,10 @@ serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 base64 = "0.22"
 url = "2"
+# In-app updates (src/update.rs): compare release tags, verify the installer against SHA256SUMS.
+# Both are already in the tree through gpui, at these versions.
+semver = "1"
+sha2 = "0.10"
 
 [dev-dependencies]
 # Already in the tree through gpui (same version, same features), so tests can check that every

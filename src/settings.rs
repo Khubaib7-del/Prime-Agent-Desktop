@@ -41,6 +41,7 @@ use crate::{
     secret::{self, KeyStore, Secret},
     secret_input::{SecretEvent, SecretInput},
     theme::{MONO, Palette, radius, text},
+    update::{self, Status, Updater},
 };
 
 gpui::actions!(settings, [OpenSettings, CloseSettings]);
@@ -56,6 +57,8 @@ pub enum SettingsEvent {
     Theme(ThemeChoice),
     /// Appearance: the accent colour the user picked.
     Accent(Accent),
+    /// General: "Check for updates automatically" turned on or off.
+    CheckUpdates(bool),
 }
 
 impl EventEmitter<SettingsEvent> for SettingsView {}
@@ -224,19 +227,30 @@ impl Page {
     }
 }
 
-/// The app's keyboard shortcuts as bound in src/main.rs (Settings > Keyboard shortcuts).
-pub const SHORTCUTS: &[(&str, &str)] = &[
-    ("New session", "Ctrl+N"),
-    ("Open folder", "Ctrl+O"),
-    ("Attach files", "Ctrl+Shift+A"),
-    ("Command palette and search", "Ctrl+K"),
-    ("Settings", "Ctrl+,"),
-    ("Show or hide the sidebar", "Ctrl+B"),
-    ("Show or hide the right panel", "Ctrl+Alt+B"),
-    ("Files tab", "Ctrl+P"),
-    ("Review tab", "Ctrl+Shift+G"),
-    ("Light or dark theme", "Ctrl+Shift+L"),
-    ("Stop the run, close a menu or Settings", "Esc"),
+/// Every keyboard shortcut the app answers, by where it works: the app-wide ones bound in
+/// src/main.rs, the composer's (src/input.rs) and the ones inside the palette and pickers. The
+/// rest of the UI shows no key hints; this page (Settings > Keyboard shortcuts) is where they
+/// are listed. Entries are (section, action, keys).
+pub const SHORTCUTS: &[(&str, &str, &str)] = &[
+    ("App", "New session", "Ctrl+N"),
+    ("App", "Open folder", "Ctrl+O"),
+    ("App", "Attach files", "Ctrl+Shift+A"),
+    ("App", "Command palette and search", "Ctrl+K"),
+    ("App", "Settings", "Ctrl+,"),
+    ("App", "Show or hide the sidebar", "Ctrl+B"),
+    ("App", "Show or hide the right panel", "Ctrl+Alt+B"),
+    ("App", "Files tab", "Ctrl+P"),
+    ("App", "Review tab", "Ctrl+Shift+G"),
+    ("App", "Light or dark theme", "Ctrl+Shift+L"),
+    ("App", "Stop the run, close a menu or Settings", "Esc"),
+    ("Composer", "Send", "Enter"),
+    ("Composer", "New line", "Shift+Enter"),
+    ("Composer", "Recall a previous message", "Up"),
+    ("Composer", "Mention a file or folder", "@"),
+    ("Palette and pickers", "Move through the list", "Up+Down"),
+    ("Palette and pickers", "Run or insert the selected row", "Enter"),
+    ("Palette and pickers", "Next group (palette), open a folder (mentions)", "Tab"),
+    ("Palette and pickers", "Close", "Esc"),
 ];
 
 enum TestState {
@@ -282,6 +296,8 @@ pub struct SettingsView {
     fetch_errors: HashMap<&'static str, String>,
     /// Category groups opened or closed against their default (chat-capable ones start open).
     flipped: HashSet<(&'static str, Category)>,
+    /// The app's updater (General > About).
+    updater: Entity<Updater>,
 }
 
 impl SettingsView {
@@ -291,9 +307,11 @@ impl SettingsView {
         accent: Accent,
         page: Page,
         provider: Option<&'static str>,
+        updater: Entity<Updater>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        cx.observe(&updater, |_, _, cx| cx.notify()).detach();
         let key_input = cx.new(|cx| SecretInput::new(cx, "Paste the API key", palette));
         cx.subscribe_in(&key_input, window, |view, _, event: &SecretEvent, window, cx| match event {
             SecretEvent::Submit => {
@@ -340,6 +358,7 @@ impl SettingsView {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let mut view = Self {
+            updater,
             focus,
             palette,
             theme,
@@ -951,14 +970,51 @@ impl SettingsView {
                         "Prime Agent Desktop, a native Windows app for Prime Agent.".into(),
                         value_text(p, env!("CARGO_PKG_VERSION")).into_any_element(),
                     ))
-                    .child(setting_row(
-                        p,
-                        false,
-                        "Updates",
-                        "Checking for and installing new versions from inside the app.".into(),
-                        badge(p, "Coming soon").into_any_element(),
-                    )),
+                    .child(self.updates_row(cx))
+                    .child({
+                        let on = self.updater.read(cx).auto;
+                        setting_row(
+                            p,
+                            false,
+                            "Check for updates automatically",
+                            "At start-up and every six hours, from the project's GitHub Releases.".into(),
+                            switch(p, "auto-update".into(), on)
+                                .on_click(cx.listener(move |_, _, _, cx| cx.emit(SettingsEvent::CheckUpdates(!on))))
+                                .into_any_element(),
+                        )
+                    }),
             )
+    }
+
+    /// About > Updates: where the update is, when it was last checked, and Check for updates.
+    fn updates_row(&self, cx: &Context<Self>) -> Div {
+        let p = self.palette;
+        let updater = self.updater.read(cx);
+        let state = match &updater.status {
+            _ if updater.checking => "Checking…".to_owned(),
+            Status::Idle => "Not checked yet.".into(),
+            Status::UpToDate => "Prime Agent Desktop is up to date.".into(),
+            Status::CheckFailed(reason) => format!("Couldn't check: {reason}."),
+            Status::Available(release) => format!("{} is available. Use Update in the title bar.", release.tag),
+            Status::Downloading { release, .. } => format!("Downloading {}…", release.tag),
+            Status::Ready { release, .. } => format!("{} is ready. Restart to update.", release.tag),
+            Status::Failed { release, reason } => format!("{} failed: {reason}.", release.tag),
+        };
+        let checked = updater
+            .last_checked
+            .map(|at| format!(" Last checked {}.", update::checked_ago(at, std::time::SystemTime::now())))
+            .unwrap_or_default();
+        // A press while a check or download is running does nothing (Updater::check).
+        let button = self.button("check-updates".into(), "Check for updates", ButtonVariant::Secondary);
+        setting_row(
+            p,
+            false,
+            "Updates",
+            format!("{state}{checked}"),
+            button
+                .on_click(cx.listener(|view, _, _, cx| view.updater.update(cx, |updater, cx| updater.check(cx))))
+                .into_any_element(),
+        )
     }
 
     // ── Appearance ──
@@ -1210,7 +1266,7 @@ impl SettingsView {
                                     div()
                                         .text_size(px(text::SMALL))
                                         .text_color(p.subtle)
-                                        .child("System follows Windows' app mode and changes with it. Ctrl+Shift+L switches light and dark. The dimmed themes are Oxyn's and come later."),
+                                        .child("System follows Windows' app mode and changes with it. The dimmed themes are Oxyn's and come later."),
                                 ),
                         )
                         .child(tiles),
@@ -1239,20 +1295,39 @@ impl SettingsView {
 
     fn shortcuts_page(&self) -> Div {
         let p = self.palette;
-        let mut list = card(p);
-        for (i, (action, keys)) in SHORTCUTS.iter().enumerate() {
-            list = list.child(
-                div()
-                    .h(px(44.))
-                    .px(px(16.))
-                    .flex()
-                    .items_center()
-                    .when(i > 0, |row| row.border_t_1().border_color(p.hairline))
-                    .child(div().flex_1().min_w_0().text_color(p.fg).child(*action))
-                    .child(keycaps(p, *keys)),
-            );
+        let mut page = div().flex().flex_col().gap(px(8.));
+        let mut sections: Vec<&str> = Vec::new();
+        for (section, _, _) in SHORTCUTS {
+            if !sections.contains(section) {
+                sections.push(*section);
+            }
         }
-        list
+        for (n, section) in sections.into_iter().enumerate() {
+            let mut list = card(p);
+            for (i, (_, action, keys)) in SHORTCUTS.iter().filter(|(s, _, _)| *s == section).enumerate() {
+                list = list.child(
+                    div()
+                        .h(px(44.))
+                        .px(px(16.))
+                        .flex()
+                        .items_center()
+                        .when(i > 0, |row| row.border_t_1().border_color(p.hairline))
+                        .child(div().flex_1().min_w_0().text_color(p.fg).child(*action))
+                        .child(keycaps(p, *keys)),
+                );
+            }
+            page = page
+                .child(
+                    div()
+                        .when(n > 0, |d| d.mt(px(10.)))
+                        .px(px(4.))
+                        .text_size(px(text::FOOTNOTE))
+                        .text_color(p.subtle)
+                        .child(section),
+                )
+                .child(list);
+        }
+        page
     }
 
     // ── Connection ──
@@ -2281,8 +2356,12 @@ mod tests {
 
     #[test]
     fn shortcuts_page_lists_real_keys() {
-        assert!(SHORTCUTS.iter().any(|(_, keys)| *keys == "Ctrl+,"));
-        assert!(SHORTCUTS.iter().all(|(action, keys)| !action.is_empty() && !keys.is_empty()));
+        assert!(SHORTCUTS.iter().any(|(_, _, keys)| *keys == "Ctrl+,"));
+        assert!(SHORTCUTS.iter().all(|(section, action, keys)| !section.is_empty() && !action.is_empty() && !keys.is_empty()));
+        // Every app-wide binding in src/main.rs is listed.
+        for keys in ["Ctrl+N", "Ctrl+O", "Ctrl+Shift+A", "Ctrl+K", "Ctrl+B", "Ctrl+Alt+B", "Ctrl+P", "Ctrl+Shift+G", "Ctrl+Shift+L", "Esc"] {
+            assert!(SHORTCUTS.iter().any(|(s, _, k)| *s == "App" && *k == keys), "{keys}");
+        }
     }
 
     #[test]

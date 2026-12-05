@@ -91,16 +91,6 @@ impl TabKind {
         }
     }
 
-    /// The key that opens it, for kinds that have one.
-    pub fn shortcut(self) -> Option<&'static str> {
-        match self {
-            TabKind::Review => Some("Ctrl+Shift+G"),
-            TabKind::Files => Some("Ctrl+P"),
-            TabKind::Terminal => Some("Ctrl+`"),
-            TabKind::Browser => Some("Ctrl+T"),
-            TabKind::Subagents | TabKind::Context => None,
-        }
-    }
 
     /// Whether the tab has real content yet. The others are listed as "Coming soon" and can't
     /// be opened: the pane never shows a stand-in terminal or browser.

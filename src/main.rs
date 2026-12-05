@@ -21,6 +21,7 @@ mod model_catalog;
 mod motion;
 mod palette;
 mod pane_tabs;
+mod popover;
 mod provider_test;
 mod prefs;
 mod providers;
@@ -34,6 +35,7 @@ mod stream;
 mod strip;
 mod subagents;
 mod theme;
+mod update;
 mod workspace;
 
 fn main() {

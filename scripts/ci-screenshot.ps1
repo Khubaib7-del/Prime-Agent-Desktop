@@ -1,7 +1,7 @@
 # Launches the built app with no Prime Agent binary (the shell opens in its idle, empty state),
 # sizes its window, captures it to a PNG and closes the app.
 # -Open palette | mention[:query] | settings[:<page>[/<provider>]] | pane:<tab>[+wide][+menu]
-# | composer:plus | composer:model | attach:<path>,<path>[;<draft text>]
+# | composer:plus | composer:model | attach:<path>,<path>[;<draft text>][#plus]
 # sets PRIME_DESKTOP_OPEN so the command palette, the @ popover, a Settings page (general,
 # appearance, ..., providers, providers/openrouter), the right pane (on review / files /
 # subagents / context, wide, with its + menu open, subagent rows expanded), a composer menu, or
@@ -9,6 +9,9 @@
 # -Replay <fixture.jsonl> sets PRIME_DESKTOP_REPLAY so the launch session replays a recorded ACP
 # stream (labelled as a replay in the app) instead of starting Prime Agent.
 # -Theme light|dark|system sets PRIME_DESKTOP_THEME for this run (nothing is saved).
+# -Update available|downloading|ready|failed sets PRIME_DESKTOP_SCREENSHOT_UPDATE, which debug
+# builds only read: a made-up v9.9.9 update in that state (title-bar pill, Settings > General),
+# with nothing fetched or run.
 # -Size WxH (default 1280x720, MiniMax's reference window) places the window at the top-left at
 # that size and captures just the window when the screen is big enough; otherwise the window is
 # maximized and the whole screen captured.
@@ -20,6 +23,7 @@ param(
   [string]$Open = "",
   [string]$Replay = "",
   [string]$Theme = "",
+  [string]$Update = "",
   [string]$Size = "1280x720"
 )
 $ErrorActionPreference = "Stop"
@@ -42,6 +46,7 @@ public static class Win32 {
 $env:PRIME_AGENT_PATH = "prime-agent-missing.exe"
 if ($Open) { $env:PRIME_DESKTOP_OPEN = $Open } else { Remove-Item Env:PRIME_DESKTOP_OPEN -ErrorAction SilentlyContinue }
 if ($Replay) { $env:PRIME_DESKTOP_REPLAY = (Resolve-Path $Replay).Path } else { Remove-Item Env:PRIME_DESKTOP_REPLAY -ErrorAction SilentlyContinue }
+if ($Update) { $env:PRIME_DESKTOP_SCREENSHOT_UPDATE = $Update } else { Remove-Item Env:PRIME_DESKTOP_SCREENSHOT_UPDATE -ErrorAction SilentlyContinue }
 if ($Theme) { $env:PRIME_DESKTOP_THEME = $Theme } else { Remove-Item Env:PRIME_DESKTOP_THEME -ErrorAction SilentlyContinue }
 $app = Start-Process -FilePath $Exe -PassThru
 try {
