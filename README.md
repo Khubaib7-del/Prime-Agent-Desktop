@@ -54,9 +54,16 @@ your PC". Choose **More info → Run anyway**.
   Settled sessions are saved under `%LOCALAPPDATA%\Prime Agent Desktop\sessions` and resume
   through ACP `session/load`.
 - **Composer.** Multi-line input that grows from 2 to 8 lines, Enter to send, Shift+Enter for a
-  new line, ↑ to recall earlier prompts. Attach files with the `+` menu, Ctrl+Shift+A or by
-  dropping them on the composer (UTF-8 text and supported images, as the agent's prompt
-  capabilities allow). The send button turns into Stop while a turn runs (Esc also stops).
+  new line, ↑ to recall earlier prompts. One row of controls under the text: on the left `+`
+  (add files or photos, mention a file or folder, new session in a folder; the menu opens with a
+  gooey drop that settles 8 px clear of the composer) and `@`; on the right one model pill (the
+  maker's logo and the model) that opens the model list and the effort control together, a small
+  context ring that opens the Context tab, and Send / Stop (Esc also stops). Attached files and
+  links typed in the message show in a strip above the text only when there are any: images as
+  thumbnails, other files with a type badge and size, links as host and path (not fetched).
+  Dragging files over the composer shows the drop target with the limits (UTF-8 text up to
+  256 KB and images up to 5 MB, as the agent's prompt capabilities allow). See
+  [docs/composer.md](docs/composer.md).
 - **Command palette** (Ctrl+K). Fuzzy search over the commands the app can run right now (new
   session, open folder, attach, mention, sidebar and panel toggles, review, subagents, reveal
   folder, theme, stop) and your other sessions. ↑↓ move, Tab jumps between groups, Enter runs,
@@ -68,12 +75,14 @@ your PC". Choose **More info → Run anyway**.
   removes a whole chip. On send, each mentioned file goes to Prime Agent as an ACP embedded
   `resource` (UTF-8 text up to 256 KB, 1 MB per prompt) and anything else, folders included, as a
   `resource_link`.
-- **Model and effort.** The picker lists the `model` and `thought_level` options Prime Agent
-  advertises in `session/new` and changes them with `session/set_config_option`.
+- **Model and effort.** The pill's popover lists the `model` options Prime Agent advertises
+  (grouped by provider with official logos) and its `thought_level` choices as one segmented
+  Effort row, and changes them with `session/set_config_option`.
 - **Settings** (Ctrl+, or the sidebar's Settings entry). Full-window, MiniMax's pages in its three
   groups with a settings search: General (language, motion, app data and crash log, version),
-  Appearance (Light / Dark / System theme, saved in `app.json`; System follows Windows' app
-  mode live), Keyboard shortcuts, Providers and Connection (where Prime Agent is found, the agent
+  Appearance (Light / Dark / System theme and the accent colour, saved in `app.json`; System
+  follows Windows' app mode live; Oxyn's other themes, density, backgrounds and most display
+  comfort switches are listed as coming), Keyboard shortcuts, Providers and Connection (where Prime Agent is found, the agent
   folder, models.json) are wired; Voice, Personalization, Browser, Plugins, Skills, MCP, Agents,
   Hooks, Usage and Account say plainly that they are coming and show nothing pretend.
 - **Providers and models.** SubQ, Prime Inference, OpenAI, Anthropic, OpenRouter and a custom
@@ -92,7 +101,13 @@ your PC". Choose **More info → Run anyway**.
   code, links that open in the browser). Text is parsed incrementally as it streams, chunks that
   arrive together are applied in one update, and the transcript is a virtualised list that stays
   pinned to the latest output unless you scroll up.
-- **Approvals.** `session/request_permission` shows an inline card with the options the agent sent.
+- **Approvals.** A `session/request_permission` request shows as a tool card above the composer:
+  the tool's icon, what it wants in plain words ("Run command", "Edit 3 files"), the command as a
+  code block with its folder or the files as chips with their line counts (never raw JSON), and
+  Allow once / Always / Deny from the request's own options, paged "1 of 2" when several wait.
+  Prime Agent doesn't send these requests yet (its tools run unasked; docs/backend-spec.md, F1),
+  so the CI screenshot shows the card from a labelled replay fixture. While a turn runs, a status
+  line above the composer shows what it is doing, the elapsed time and the tool-call count.
 - **Right pane** (Ctrl+Alt+B). *Review*: Git's staged, unstaged and untracked files in the session
   folder with their diffs. *Subagents*: one row per subagent Prime Agent spawns
   (`rlm.spawn`), driven only by its ACP frames: status (a softly pulsing dot while running, then
@@ -101,7 +116,11 @@ your PC". Choose **More info → Run anyway**.
   trail (status changes, messages from Prime Agent) and "Spawned in Python cell", which scrolls
   the transcript to that cell. Prime Agent doesn't send a subagent's own tool calls, progress
   notes or tool-call count over ACP, so the pane shows none
-  (see [docs/subagents.md](docs/subagents.md)).
+  (see [docs/subagents.md](docs/subagents.md)). *Context*: the context window as far as Prime
+  Agent reports it. It reports compactions (with the token count before each) but not usage, so
+  the meter says "Prime Agent doesn't report context usage yet" instead of estimating; the tab
+  also shows the model and its window from the provider's model list, the session's turns, tool
+  calls and compactions, and what is attached to the next prompt against the per-prompt limits.
 - **Layout.** MiniMax's: one title strip across the window (mark, sidebar toggle and search over
   the sidebar, the caption buttons at the far right), the conversation and the right pane side by
   side under it with the header and the pane's tabs on one row; opening the pane narrows the
@@ -172,7 +191,10 @@ can be raised to 1920 x 1080; maximized otherwise), then again in the light them
 (`PRIME_DESKTOP_OPEN=palette` / `mention:<query>`), every Settings page (`settings:<page>`),
 OpenRouter's live public model list (`settings:providers/openrouter`), the right pane's tabs
 (`pane:<tab>[+wide][+menu][+expand]`) and the Subagents tab populated by a replayed recording
-(`PRIME_DESKTOP_REPLAY=tests/fixtures/acp/subagents-live.jsonl`), as the `screenshot` artifact,
+(`PRIME_DESKTOP_REPLAY=tests/fixtures/acp/subagents-live.jsonl`), the composer (idle with its
+model pill, `+` menu, model and effort popover, attachment strip: `composer:plus`,
+`composer:model`, `attach:<paths>[;<text>]`), an approval card and the Context tab from labelled
+replays (`approvals.jsonl`, `models.jsonl`), as the `screenshot` artifact,
 runs `cargo test --locked`, then builds the release exe and packages it with the bundled engine (`packaging/package.ps1`). It checks that the bundled
 engine answers ACP `initialize` (`scripts/acp-smoke.ps1`) and uploads `prime-agent-desktop` (the
 app folder with the engine) and `prime-agent-desktop-setup` (the installer) as artifacts.
@@ -205,18 +227,21 @@ src/
   flight.rs        the butterfly's wingbeat and flight physics (pure, fixed-step, tested)
   input.rs         multi-line prompt input on Oxyn's text buffer
   config.rs        ACP config options (model, effort)
+  approval.rs      session/request_permission read into a tool card model, the pager (tested)
+  context_info.rs  context facts Prime Agent reports: compactions, usage when sent (tested)
+  strip.rs         the attachment strip: file kinds and links in the draft (tested)
   settings.rs      full-window Settings: MiniMax's pages, Providers with each provider's models
   providers.rs     the provider catalog, providers.json (keys never), models.json entries
   provider_test.rs Test connection and the model-list requests (system curl, key on stdin)
   model_catalog.rs a provider's /models answer parsed and grouped by category (tested)
-  prefs.rs         app.json: the theme choice
+  prefs.rs         app.json: the theme choice and the accent
   caption.rs       the window's own minimise / maximise / close
   glass.rs         popover surface (flat, 1 px border) and placement
   subagents.rs     the Subagents pane's state, reduced from Prime Agent's ACP frames (tested)
   session.rs       saved sessions
   workspace.rs     attachments and Git changes
   theme.rs         Prime dark and light in Oxyn token terms
-  motion.rs        reduced-motion setting
+  motion.rs        reduced-motion setting and the menus' gooey opening
   assets.rs        embedded icons and brand marks
 assets/
   icons/           Hugeicons stroke-rounded icons (MIT)
@@ -224,15 +249,18 @@ assets/
 docs/              plan, reference analysis, Oxyn feedback, brand notes, subagents over ACP
 packaging/         release packaging (bundled engine, Inno Setup installer, notices)
 scripts/           Oxyn fetch, CI screenshot, ACP smoke test
-tests/fixtures/    recorded ACP streams (subagents) for the reducer tests and the replay;
+tests/fixtures/    ACP streams for the reducer tests and the replay: recorded (subagents) and
+                   composed in Prime Agent's wire format (approvals, models), each labelled;
                    providers' /models answers (models/) for the catalog tests
 ```
 
 ### Replaying a recorded ACP stream
 
 `PRIME_DESKTOP_REPLAY=<file.jsonl>` starts the app without Prime Agent and feeds the file's
-`session/update` frames (one JSON-RPC frame per line) into the launch session through the same
-event path a live connection uses, one frame every 400 ms. It exists for CI screenshots and UI
+frames (one JSON-RPC frame per line: `session/update` notifications, `session/request_permission`
+requests and the `session/prompt` result that ends the turn) into the launch session through the
+same code a live connection uses, one frame every 400 ms. Answering an approval in a replay only
+removes the card; nothing is sent anywhere. It exists for CI screenshots and UI
 work: the turn is prefixed "Replay ·", the status line and the Subagents header say it is a
 replay, nothing can be sent from it and it is never saved. Normal runs never set it.
 

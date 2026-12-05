@@ -574,6 +574,7 @@ fn unescape(s: &str) -> String {
 
 /// Replays a recorded ACP stream (one JSON-RPC frame per line, `//` lines are comments) through
 /// the same parsing the live connection uses: the `session/update` bodies, in order.
+#[cfg(test)]
 pub fn fixture_updates(jsonl: &str) -> Vec<Value> {
     jsonl
         .lines()

@@ -229,3 +229,49 @@ still uses `TimerText` for each child's elapsed time.
   toggle, search; drag space; caption buttons at the right end) and keeps the conversation header
   and the right pane's tab row on one row under it. **Ask:** a `TitleStrip` with leading / trailing
   slots and the Windows caption buttons built in.
+
+## Found while building the composer controls, approval cards and the Context tab (2026-12-04)
+
+Every part below was app-drawn in the end; the free-set elements were read in Oxyn's public
+source at `dc10025`, Pro ones only by name (their source is not in this repository and must not
+be).
+
+- **`ModelPickerMenuEl` is a whole demo composer, not a picker.** It renders its own card with an
+  "Ask anything…" placeholder and a dead send button, positions its menu at a fixed `top: 84px`
+  with `shadow_lg`, uses emoji glyphs (💡, 🌐), and its rows need speed / quality / cost ratings
+  that no provider API gives (we would have to invent them, so "Varies" everywhere). **Ask:** a
+  `ModelPill` trigger and a `ModelMenu { groups, effort }` popover body, separately, with brand
+  logos per row, no ratings unless given, an effort segment row, a theme setter, and no shadow.
+- **`ModelMenuEl` / `RunControlsEl` / `FileDropzoneEl` hard-code `Theme::DARK` and fixed widths**
+  (300, 520, 420 px) with no theme setter; `RunControlsEl` is a 520 px run panel (prompt,
+  steering segments, queue, mode tags), not a send / stop control. **Ask:** `.theme()` on every
+  element, width from the parent, and a plain `SendStopButton { busy, enabled }`.
+- **`ApprovalCardEl` / `ApprovalPagerEl` can't answer.** The card's Allow / Deny buttons have no
+  click handler (`hitl.rs`), only the pager's prev / next / allow-all / deny-all report; both are
+  dark-only, the card's details are `(key, value)` strings, so a command or a diff has to be
+  flattened first. **Ask:** `on_decision(Decision)` on the card, a body slot (or `Command`,
+  `Files { path, added, removed }`, `Url` variants), option kinds mapped from ACP
+  (`allow_once`, `allow_always`, `reject_once`, `reject_always`), and `.theme()`.
+- **`CodeBlockEl` asks for the font family `"monospace"`,** which Windows doesn't resolve (the app
+  uses Consolas everywhere for that reason), and always draws a 36 px header. **Ask:** a mono
+  family token and an optional header.
+- **Gooey parts are Pro-only and fused.** The user wants the gooey only as the opening effect,
+  with the open menu keeping a visible gap from the composer. GPUI has no blur / threshold
+  filter, so the app approximates the goo with a size-and-radius morph from a small drop
+  (`motion::gooey`). **Ask:** a gooey *opening* transition usable on any popover, ending detached.
+- **Context meter models are good; the elements aren't usable from real data.** `oxyn_core::
+  composer::context` (usage, thresholds, levels, grid) is exactly right and the app uses it; but
+  `ContextTreemapEl` defaults to demo blocks, `ContextGridEl` / `ContextBarEl` /
+  `ContextEffortMenuEl` are Pro, and none has a state for "the engine reports nothing"
+  (`ContextLevel::Unknown` exists in the model but the elements draw a filled demo). **Ask:** an
+  unknown / not-reported state drawn as such (e.g. a dashed track), and a ring element with a
+  size prop for composer rows.
+- **Appearance: models public, elements Pro, nothing wires a host.** `themefid` (swatches,
+  accents, densities, backdrops, comfort switches) is public and the app reads its lists; the
+  elements (`ThemeGridEl`, `AccentDensityEl`, `BackgroundPickerEl`, `DisplayComfortEl`) are Pro.
+  More importantly, Oxyn tokens have no density scale and accents don't flow into `Theme`, so a
+  host can't apply them without overriding colours by hand (the app overrides `accent` and
+  `on_accent` in its own palette). **Ask:** `Theme::with_accent(hex)` that derives
+  `AccentSolid` / `FgOnAccent` / hover / pressed, and density tokens (row, padding, gap).
+- **Shadows removed:** none newly; every new surface here (menus, approval card, strip chips,
+  Context cards) is drawn flat with a 1 px border.

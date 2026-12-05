@@ -3,11 +3,13 @@
 use gpui::{App, AppContext as _, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 
 mod agent;
+mod approval;
 mod assets;
 mod brands;
 mod caption;
 mod clock;
 mod config;
+mod context_info;
 mod conversation;
 mod crash;
 mod flight;
@@ -29,6 +31,7 @@ mod settings;
 mod shell;
 mod splash;
 mod stream;
+mod strip;
 mod subagents;
 mod theme;
 mod workspace;

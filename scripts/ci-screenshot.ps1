@@ -1,9 +1,11 @@
 # Launches the built app with no Prime Agent binary (the shell opens in its idle, empty state),
 # sizes its window, captures it to a PNG and closes the app.
 # -Open palette | mention[:query] | settings[:<page>[/<provider>]] | pane:<tab>[+wide][+menu]
+# | composer:plus | composer:model | attach:<path>,<path>[;<draft text>]
 # sets PRIME_DESKTOP_OPEN so the command palette, the @ popover, a Settings page (general,
-# appearance, ..., providers, providers/openrouter) or the right pane (on review / files /
-# subagents, wide, with its + menu open, subagent rows expanded) is in the capture.
+# appearance, ..., providers, providers/openrouter), the right pane (on review / files /
+# subagents / context, wide, with its + menu open, subagent rows expanded), a composer menu, or
+# attached files and a typed draft (paths relative to the repository) is in the capture.
 # -Replay <fixture.jsonl> sets PRIME_DESKTOP_REPLAY so the launch session replays a recorded ACP
 # stream (labelled as a replay in the app) instead of starting Prime Agent.
 # -Theme light|dark|system sets PRIME_DESKTOP_THEME for this run (nothing is saved).

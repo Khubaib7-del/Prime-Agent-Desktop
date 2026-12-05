@@ -25,6 +25,50 @@ fn parse_flag(value: &str) -> Option<bool> {
     }
 }
 
+/// How long a composer menu's gooey opening takes.
+pub const GOOEY: Duration = Duration::from_millis(280);
+
+/// One frame of the gooey opening, each part from 0 (a small round drop) to 1 (the open sheet);
+/// width and height overshoot a little before they settle, the height trailing the width.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Morph {
+    pub width: f32,
+    pub height: f32,
+    /// Corner radius from round to the sheet's.
+    pub shape: f32,
+    /// The rows' opacity: they fade in once the sheet has mostly formed.
+    pub content: f32,
+}
+
+impl Morph {
+    pub const OPEN: Morph = Morph { width: 1., height: 1., shape: 1., content: 1. };
+}
+
+/// The gooey opening `elapsed` after the menu opened (open at once under reduced motion).
+pub fn gooey(elapsed: Duration, reduced: bool) -> Morph {
+    if reduced || elapsed >= GOOEY {
+        return Morph::OPEN;
+    }
+    let t = elapsed.as_secs_f32() / GOOEY.as_secs_f32();
+    // Ease-out-back: a soft overshoot, like a drop settling.
+    let back = |x: f32| {
+        let (c1, c3) = (1.2_f32, 2.2_f32);
+        1. + c3 * (x - 1.).powi(3) + c1 * (x - 1.).powi(2)
+    };
+    let out = |x: f32| 1. - (1. - x).powi(3);
+    Morph {
+        width: back((t / 0.75).min(1.)),
+        height: back(((t - 0.15) / 0.85).clamp(0., 1.)),
+        shape: out((t / 0.6).min(1.)),
+        content: ((t - 0.55) / 0.45).clamp(0., 1.),
+    }
+}
+
+/// `a` to `b` by `t` (not clamped, so an overshoot shows).
+pub fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
 #[cfg(windows)]
 fn system_animations_on() -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW};
@@ -139,5 +183,19 @@ mod tests {
         assert_eq!(parse_flag(" On "), Some(true));
         assert_eq!(parse_flag("0"), Some(false));
         assert_eq!(parse_flag("maybe"), None);
+    }
+
+    #[test]
+    fn gooey_opens_from_a_drop_and_settles_open() {
+        let start = gooey(Duration::ZERO, false);
+        assert_eq!((start.width, start.height, start.content), (0., 0., 0.));
+        assert_eq!(gooey(GOOEY, false), Morph::OPEN);
+        assert_eq!(gooey(Duration::ZERO, true), Morph::OPEN, "reduced motion opens at once");
+        // The height trails the width, the rows wait for the sheet, and it overshoots a little.
+        let early = gooey(GOOEY / 4, false);
+        assert!(early.height < early.width && early.content == 0.);
+        let peak = (1..28).map(|ms| gooey(Duration::from_millis(ms * 10), false).width).fold(0., f32::max);
+        assert!(peak > 1. && peak < 1.12, "{peak}");
+        assert_eq!(lerp(30., 300., 1.), 300.);
     }
 }
