@@ -1,5 +1,5 @@
 //! Answer markdown, drawn from a [`StreamDoc`]'s cached blocks. Same block set and look as
-//! Oxyn's `MarkdownEl`, but: it never re-parses (the doc did that incrementally), paragraphs are
+//! The kit's `MarkdownEl`, but: it never re-parses (the doc did that incrementally), paragraphs are
 //! one `StyledText` so they flow and wrap like text, links open in the browser, ids are unique per
 //! answer, sizes follow the app's text scale, and code blocks get a copy button.
 
@@ -8,7 +8,7 @@ use gpui::{
     IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledText,
     UnderlineStyle, div, prelude::*, px,
 };
-use oxyn_core::chat::markdown::{Block, Inline};
+use prime_ui_core::chat::markdown::{Block, Inline};
 
 use crate::{
     assets::icon,

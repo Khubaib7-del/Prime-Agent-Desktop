@@ -44,7 +44,7 @@ fn main() {
         .with_assets(assets::Assets)
         .run(|cx: &mut App| {
             input::bind_keys(cx);
-            oxyn_gpui::bind_ime_keys(cx);
+            prime_ui::bind_ime_keys(cx);
             secret_input::bind_keys(cx);
             cx.bind_keys([
                 KeyBinding::new("ctrl-n", shell::NewSession, Some("PrimeDesktop")),

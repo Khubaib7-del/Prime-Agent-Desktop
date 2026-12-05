@@ -1,0 +1,12 @@
+[package]
+name = "prime-ui"
+description = "GPUI components for Prime Agent Desktop."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+
+[dependencies]
+gpui = { git = "https://github.com/zed-industries/zed", rev = "6ceb6fee8738274589b59139df27efc191ec2231", default-features = false }
+prime-ui-core = { path = "../prime-ui-core" }
+prime-ui-tokens = { path = "../prime-ui-tokens" }

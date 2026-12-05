@@ -1,6 +1,6 @@
 //! The window: sidebar (projects with their sessions), conversation (run header, agent trail,
 //! streaming answer, composer) and a tabbed right pane (Review, Subagents). Layout and density
-//! follow the MiniMax reference; colours, motion values and most parts come from Oxyn. Every
+//! follow the MiniMax reference; colours, motion values and most parts come from the kit. Every
 //! visible agent state comes from an ACP event (`crate::agent::Event`).
 
 use std::{
@@ -20,14 +20,14 @@ use gpui::{
     uniform_list,
 };
 use crate::popover::{Popovers, Triggers};
-use oxyn_core::{
+use prime_ui_core::{
     AgentState, ClockMs,
     composer::parts::{Trigger, active_token},
     primitives::command::PaletteKey,
     run::{CancelledBy, Target, ToolCall, ToolCallState, ToolErrorKind, ToolKind},
     text::{Shimmer, ShimmerVariant, TimerView},
 };
-use oxyn_gpui::{ImeEvent, ImeInput, ShimmerText, TimerText, ToolCallRowEl};
+use prime_ui::{ImeEvent, ImeInput, ShimmerText, TimerText, ToolCallRowEl};
 
 use crate::{
     agent::{self, Agent, Event, Permission},
@@ -3622,7 +3622,7 @@ impl Shell {
                                     .flex_1()
                                     .min_w_0()
                                     .overflow_hidden()
-                                    .child(ToolCallRowEl::new(oxyn_call(tool), clock::now()).theme(p.theme)),
+                                    .child(ToolCallRowEl::new(kit_call(tool), clock::now()).theme(p.theme)),
                             )
                             .on_click(self.on(move |shell, _: &ClickEvent, _, cx| {
                                 let session = &mut shell.sessions[shell.active];
@@ -4186,7 +4186,7 @@ impl Shell {
             ),
         };
         let model = session.pickers.model().map(|m| split_provider(m.current_name()).0.to_owned());
-        let meter = ledger.meter(session.window, oxyn_core::ClockMs(clock::now_ms()));
+        let meter = ledger.meter(session.window, prime_ui_core::ClockMs(clock::now_ms()));
         let window_card = card()
             .gap(px(4.))
             .child(
@@ -4208,10 +4208,10 @@ impl Shell {
                     ),
             )
             .when_some(meter, |c, usage| {
-                // Oxyn's cell grid of the window, from the one total the engine gives.
+                // The kit's cell grid of the window, from the one total the engine gives.
                 let cells = usage.grid(30, 4);
                 c.child(div().flex().flex_wrap().gap(px(2.)).py(px(4.)).children(cells.into_iter().map(|category| {
-                    let fill = if category == oxyn_core::composer::context::ContextCategory::Free {
+                    let fill = if category == prime_ui_core::composer::context::ContextCategory::Free {
                         p.strip
                     } else {
                         theme::role(p.theme, category.color())
@@ -4934,10 +4934,10 @@ fn format_elapsed(seconds: u64) -> String {
 }
 
 /// The context meter's ring, `size` px across: a track, and an arc for the share in use when
-/// Prime Agent reported it (amber from 70 %, red from 85 %, Oxyn's thresholds). With no report
+/// Prime Agent reported it (amber from 70 %, red from 85 %, the kit's thresholds). With no report
 /// the track is dashed: unknown, not empty.
 fn context_ring(p: Palette, ratio: Option<f32>, size: f32) -> AnyElement {
-    let thresholds = oxyn_core::composer::context::Thresholds::default();
+    let thresholds = prime_ui_core::composer::context::Thresholds::default();
     let stroke = if size >= 32. { 4. } else { 2. };
     let color = match ratio {
         Some(r) if r >= thresholds.critical_at => p.danger,
@@ -5010,11 +5010,11 @@ fn group_thousands(n: u64) -> String {
 }
 
 /// A model's maker logo: the official colour logo when the app ships it (`crate::brands`), else
-/// Oxyn's mark in colour (`brand_mark`) when the name resolves there, else a CPU outline.
+/// The kit's mark in colour (`brand_mark`) when the name resolves there, else a CPU outline.
 fn model_glyph(name: &str, p: Palette) -> AnyElement {
     crate::brands::for_model(name)
         .and_then(|id| crate::brands::logo(id, 14., p))
-        .or_else(|| oxyn_gpui::brand_mark(name, 14., p.fg))
+        .or_else(|| prime_ui::brand_mark(name, 14., p.fg))
         .unwrap_or_else(|| icon("cpu", 14., p.muted).into_any_element())
 }
 
@@ -5032,9 +5032,9 @@ fn tool_icon(kind: &str) -> &'static str {
     }
 }
 
-/// An ACP tool call as Oxyn's `ToolCall` model, for `ToolCallRowEl`. Only fields the frames
+/// An ACP tool call as the kit's `ToolCall` model, for `ToolCallRowEl`. Only fields the frames
 /// carried are set; timings are when this app saw the events.
-fn oxyn_call(tool: &Tool) -> ToolCall {
+fn kit_call(tool: &Tool) -> ToolCall {
     let kind = match tool.kind.as_str() {
         "read" => ToolKind::Read,
         "edit" => ToolKind::Edit,
@@ -5238,8 +5238,8 @@ struct Tooltip {
 }
 
 impl Render for Tooltip {
-    /// The app's own tooltip in every build: Oxyn Pro's `TooltipEl` draws a drop shadow
-    /// (`shadow_lg`, no way to turn it off; docs/oxyn-feedback.md), and popovers here have none.
+    /// The app's own tooltip in every build: the kit's `TooltipEl` draws a drop shadow
+    /// (`shadow_lg`, no way to turn it off;), and popovers here have none.
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         {
             let p = self.palette;
@@ -5343,8 +5343,8 @@ impl Pane {
         if progress >= 1. {
             return (target, false);
         }
-        use oxyn_core::ease::Ease;
-        let eased = oxyn_tokens::motion::ease::OUT.ease(progress);
+        use prime_ui_core::ease::Ease;
+        let eased = prime_ui_tokens::motion::ease::OUT.ease(progress);
         (
             self.initial_width + (target - self.initial_width) * eased,
             true,
@@ -5409,7 +5409,7 @@ mod tests {
     }
 
     #[test]
-    fn acp_tool_maps_to_oxyn_row_model() {
+    fn acp_tool_maps_to_kit_row_model() {
         let tool = Tool {
             id: "t".into(),
             title: "cargo test".into(),
@@ -5423,7 +5423,7 @@ mod tests {
             started_at: Some(1_000),
             ended_at: Some(1_400),
         };
-        let call = oxyn_call(&tool);
+        let call = kit_call(&tool);
         assert_eq!(call.kind, ToolKind::Shell);
         assert_eq!(call.target, Some(Target::Command("cargo test".into())));
         assert!(matches!(call.state, ToolCallState::Succeeded { .. }));

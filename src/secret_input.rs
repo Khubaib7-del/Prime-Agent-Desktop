@@ -1,6 +1,6 @@
-//! A masked one-line field for pasting an API key. Oxyn's `ImeInput` draws its text in the clear
+//! A masked one-line field for pasting an API key. The kit's `ImeInput` draws its text in the clear
 //! and copies it out on Ctrl+C, and Pro's `PasswordFieldEl` only draws a value it is handed, so
-//! the app keeps this small entity (docs/oxyn-feedback.md): paste (Ctrl+V or the Paste button),
+//! the app keeps this small entity: paste (Ctrl+V or the Paste button),
 //! typing, Backspace, Ctrl+Backspace to clear, Enter to save, Escape to cancel. It shows dots
 //! and the length, never the key, and has no copy or cut.
 
