@@ -19,7 +19,7 @@ pub enum BrandSource {
     /// Lobe Icons (`@lobehub/icons-static-svg`), MIT.
     LobeIcons,
     /// Drawn by the kit from basic shapes in the official colours (MIT).
-    The kit,
+    Kit,
 }
 
 /// What a mark stands for.
@@ -681,7 +681,7 @@ pub const BRANDS: &[BrandIcon] = &[
     BrandIcon {
         id: "slack",
         title: "Slack",
-        source: BrandSource::the kit,
+        source: BrandSource::Kit,
         kind: BrandKind::Integration,
         view_box: "0 0 24 24",
         body: r##"<g transform="rotate(0 12 12)"><rect x="7.6" y="1" width="4.2" height="10.4" rx="2.1"></rect><path d="M12.8 1h2.1a2.1 2.1 0 012.1 2.1 2.1 2.1 0 01-2.1 2.1h-2.1z"></path></g><g transform="rotate(90 12 12)"><rect x="7.6" y="1" width="4.2" height="10.4" rx="2.1"></rect><path d="M12.8 1h2.1a2.1 2.1 0 012.1 2.1 2.1 2.1 0 01-2.1 2.1h-2.1z"></path></g><g transform="rotate(180 12 12)"><rect x="7.6" y="1" width="4.2" height="10.4" rx="2.1"></rect><path d="M12.8 1h2.1a2.1 2.1 0 012.1 2.1 2.1 2.1 0 01-2.1 2.1h-2.1z"></path></g><g transform="rotate(270 12 12)"><rect x="7.6" y="1" width="4.2" height="10.4" rx="2.1"></rect><path d="M12.8 1h2.1a2.1 2.1 0 012.1 2.1 2.1 2.1 0 01-2.1 2.1h-2.1z"></path></g>"##,
