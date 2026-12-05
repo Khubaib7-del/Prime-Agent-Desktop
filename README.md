@@ -49,7 +49,7 @@ your PC". Choose **More info → Run anyway**.
 
 ## Updates
 
-Install once; after that the app updates itself (from the version after 1.1.0 on).
+Install once; after that the app updates itself (from 1.2.0 on).
 
 - At start-up and every six hours the app reads this repository's latest GitHub Release (the
   public API, no token) and compares its tag with its own version as semver. Without a network,

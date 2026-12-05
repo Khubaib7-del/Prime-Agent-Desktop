@@ -3401,7 +3401,7 @@ checksum = "e8cf8e6a8aa66ce33f63993ffc4ea4271eb5b0530a9002db8455ea6050c77bfa"
 
 [[package]]
 name = "prime-agent-desktop"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "async-channel",
  "base64",
