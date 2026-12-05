@@ -320,9 +320,8 @@ replay, nothing can be sent from it and it is never saved. Normal runs never set
 
 ## Licence
 
-This repository does not include a licence file yet (licence pending), so no licence is granted
-for its own code.
-Third-party material keeps its own licence:
+Prime Agent Desktop is released under the [MIT licence](LICENSE), © 2026 Khubaib Nazeer. That
+covers the app and the UI crates in `crates/`. Third-party material keeps its own licence:
 
 - **Prime Agent name and butterfly mark** belong to Prime Intellect. The SVGs in `assets/brand/`
   come from [PrimeIntellect-ai/prime-agent](https://github.com/PrimeIntellect-ai/prime-agent)
