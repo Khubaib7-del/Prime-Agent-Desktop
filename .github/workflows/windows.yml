@@ -105,6 +105,19 @@ jobs:
       - name: Screenshot (Settings > Providers > OpenRouter, live model list)
         run: pwsh -File scripts/ci-screenshot.ps1 -Open settings:providers/openrouter -Wait 25 -Out screenshot-settings-openrouter.png
         shell: pwsh
+      # Debug-build-only fake v9.9.9 (PRIME_DESKTOP_SCREENSHOT_UPDATE): the title-bar Update pill.
+      - name: Screenshot (title bar, update available)
+        run: pwsh -File scripts/ci-screenshot.ps1 -Update available -Out screenshot-update-available.png
+        shell: pwsh
+      - name: Screenshot (title bar, update downloading)
+        run: pwsh -File scripts/ci-screenshot.ps1 -Update downloading -Out screenshot-update-downloading.png
+        shell: pwsh
+      - name: Screenshot (title bar, update failed)
+        run: pwsh -File scripts/ci-screenshot.ps1 -Update failed -Out screenshot-update-failed.png
+        shell: pwsh
+      - name: Screenshot (Settings > General, update ready)
+        run: pwsh -File scripts/ci-screenshot.ps1 -Update ready -Open settings:general -Out screenshot-settings-updates.png
+        shell: pwsh
       - name: Upload screenshot
         if: always()
         uses: actions/upload-artifact@v4

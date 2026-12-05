@@ -126,7 +126,7 @@ pub fn requests(spec: &ProviderSpec, base_url: &str, key: &Secret) -> Vec<Reques
 /// The marker that separates the body from curl's `--write-out` trailer.
 const TRAILER: &str = "\n@@prime-desktop@@ ";
 
-fn curl() -> std::path::PathBuf {
+pub(crate) fn curl() -> std::path::PathBuf {
     #[cfg(windows)]
     if let Some(root) = std::env::var_os("SystemRoot") {
         let system = std::path::PathBuf::from(root).join("System32").join("curl.exe");

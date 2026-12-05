@@ -53,6 +53,7 @@ use crate::{
     splash, stream, strip,
     subagents::{EntryKind, Phase, Subagent},
     theme::{self, Palette, radius, text},
+    update::{Pill, Updater},
     workspace::{Attachment, Changes, MAX_ATTACHMENTS},
 };
 
@@ -235,6 +236,8 @@ pub struct Shell {
     /// The composer's window bounds as last painted: the `@`, model and `+` popovers open
     /// beside it (src/glass.rs) instead of over it.
     composer_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// In-app updates: the title bar's Update pill and Settings > General > About.
+    updater: Entity<Updater>,
 }
 
 struct Session {
@@ -345,6 +348,9 @@ impl Shell {
             }
         })
         .detach();
+        let check_updates = prefs.check_updates;
+        let updater = cx.new(|cx| Updater::new(check_updates, cx));
+        cx.observe(&updater, |_, _, cx| cx.notify()).detach();
         let draft = cx.new(|cx| PromptInput::new(cx, PLACEHOLDER_NEW, palette));
         let handle = draft.read(cx).focus_handle().clone();
         window.focus(&handle, cx);
@@ -406,6 +412,7 @@ impl Shell {
             prefs,
             providers_file: ProvidersFile::load().unwrap_or_default(),
             composer_bounds: Rc::default(),
+            updater,
         };
         if let Some(problem) = providers::sync_at_launch(secret::store()) {
             shell.storage_error = Some(format!("Providers · {problem}"));
@@ -1239,6 +1246,15 @@ impl Shell {
         self.apply_palette(palette_for(&self.prefs, window), cx);
     }
 
+    /// Settings > General > "Check for updates automatically".
+    fn set_check_updates(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.prefs.check_updates = on;
+        if let Err(error) = self.prefs.save() {
+            self.storage_error = Some(format!("Preferences · {error}"));
+        }
+        self.updater.update(cx, |updater, cx| updater.set_auto(on, cx));
+    }
+
     fn save_theme(&mut self, choice: ThemeChoice) {
         self.prefs.theme = choice;
         if let Err(error) = self.prefs.save() {
@@ -1275,11 +1291,13 @@ impl Shell {
         self.menu.close();
         let palette = self.palette;
         let (theme, accent) = (self.prefs.theme, self.prefs.accent);
-        let view = cx.new(|cx| SettingsView::new(palette, theme, accent, page, provider, window, cx));
+        let updater = self.updater.clone();
+        let view = cx.new(|cx| SettingsView::new(palette, theme, accent, page, provider, updater, window, cx));
         cx.subscribe_in(&view, window, |shell, _, event: &SettingsEvent, window, cx| match event {
             SettingsEvent::Close => shell.close_settings(window, cx),
             SettingsEvent::Theme(choice) => shell.set_theme(*choice, window, cx),
             SettingsEvent::Accent(accent) => shell.set_accent(*accent, window, cx),
+            SettingsEvent::CheckUpdates(on) => shell.set_check_updates(*on, cx),
         })
         .detach();
         self.settings = Some(view);
@@ -2118,7 +2136,75 @@ impl Shell {
                 bar.child(self.sidebar_toggle(false, cx)).child(self.search_button(cx))
             })
             .child(div().flex_1().h_full().window_control_area(gpui::WindowControlArea::Drag))
+            .when_some(self.update_pill(cx), |bar, pill| bar.child(pill))
             .when(caption::custom(), |bar| bar.child(caption::controls(window, p)))
+    }
+
+    /// The Update pill beside the caption buttons, only while a newer release is on offer
+    /// (src/update.rs): Update, then the real download progress, then Restart to update, or
+    /// Update failed · Retry with the reason in its tooltip.
+    fn update_pill(&self, cx: &Context<Self>) -> Option<Stateful<Div>> {
+        let p = self.palette;
+        let updater = self.updater.read(cx);
+        let pill = updater.status.pill()?;
+        let tag = updater.status.release().map(|r| r.tag.clone()).unwrap_or_default();
+        let mb = |bytes: u64| format!("{:.0} MB", bytes as f64 / (1024. * 1024.));
+        let total = updater.status.release().map_or(0, |r| r.installer.size);
+        let (glyph, label, tip): (&'static str, String, String) = match &pill {
+            Pill::Update => ("download", "Update".into(), format!("Prime Agent Desktop {tag} is available. Download and install it")),
+            Pill::Downloading { fraction: Some(f), received } => (
+                "download",
+                format!("{}%", (f * 100.).floor() as u32),
+                format!("Downloading {tag}: {} of {}", mb(*received), mb(total)),
+            ),
+            Pill::Downloading { fraction: None, received } => ("download", mb(*received), format!("Downloading {tag}")),
+            Pill::Restart => ("download", "Restart to update".into(), format!("{tag} is downloaded and verified. Restart to install it")),
+            Pill::Failed(reason) => ("circle-alert", "Update failed · Retry".into(), format!("Update failed: {reason}. Click to retry")),
+        };
+        let fraction = match pill {
+            Pill::Downloading { fraction, .. } => Some(fraction.unwrap_or(0.)),
+            _ => None,
+        };
+        let busy = fraction.is_some();
+        let weak = self.updater.downgrade();
+        Some(
+            div()
+                .id("update-pill")
+                .occlude()
+                .flex_none()
+                .mr(px(6.))
+                .h(px(26.))
+                .px(px(10.))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .rounded_full()
+                .border_1()
+                .border_color(p.border)
+                .text_size(px(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.fg)
+                .when(!busy, |d| d.cursor_pointer().hover(|b| b.bg(p.hover)).active(|b| b.bg(p.pressed)))
+                .child(icon(glyph, 14., p.fg))
+                .child(label)
+                .when_some(fraction, |d, f| {
+                    // The download's real progress: bytes on disk against the asset's size.
+                    d.child(
+                        div()
+                            .w(px(40.))
+                            .h(px(3.))
+                            .rounded_full()
+                            .bg(p.hover)
+                            .child(div().h_full().rounded_full().bg(p.fg).w(px(40. * f))),
+                    )
+                })
+                .tooltip(tooltip(p, tip))
+                .on_click(move |_, _, cx| {
+                    if let Some(updater) = weak.upgrade() {
+                        updater.update(cx, |updater, cx| updater.press(cx));
+                    }
+                }),
+        )
     }
 
     /// The conversation's header, under the title strip and level with the right pane's tabs:

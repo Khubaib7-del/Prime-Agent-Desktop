@@ -1,6 +1,6 @@
 //! App preferences that are not provider settings, in
 //! `%LOCALAPPDATA%\Prime Agent Desktop\app.json`: the theme and the accent colour (Settings >
-//! Appearance).
+//! Appearance), and whether to check for updates automatically (Settings > General).
 //! `PRIME_DESKTOP_THEME=light|dark|system` overrides the saved choice for one run (CI
 //! screenshots) without saving it.
 
@@ -115,11 +115,19 @@ impl Accent {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Prefs {
     pub theme: ThemeChoice,
     pub accent: Accent,
+    /// Settings > General > "Check for updates automatically" (src/update.rs). On by default.
+    pub check_updates: bool,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Self { theme: ThemeChoice::default(), accent: Accent::default(), check_updates: true }
+    }
 }
 
 impl Prefs {
@@ -186,14 +194,18 @@ mod tests {
     fn prefs_round_trip() {
         let dir = std::env::temp_dir().join(format!("prime-prefs-{}", std::process::id()));
         let path = dir.join("app.json");
-        let prefs = Prefs { theme: ThemeChoice::System, accent: Accent::Violet };
+        let prefs = Prefs { theme: ThemeChoice::System, accent: Accent::Violet, check_updates: false };
         prefs.save_to(&path).unwrap();
         let text = fs::read_to_string(&path).unwrap();
-        assert!(text.contains("\"system\"") && text.contains("\"violet\""));
+        assert!(text.contains("\"system\"") && text.contains("\"violet\"") && text.contains("\"checkUpdates\": false"));
         assert_eq!(Prefs::load_from(&path), Some(prefs));
-        // An app.json from before the accent setting still loads, on the default accent.
+        // An app.json from before the accent and update settings still loads, on the defaults
+        // (update checks on).
         fs::write(&path, r#"{"theme":"light"}"#).unwrap();
-        assert_eq!(Prefs::load_from(&path), Some(Prefs { theme: ThemeChoice::Light, accent: Accent::Mono }));
+        assert_eq!(
+            Prefs::load_from(&path),
+            Some(Prefs { theme: ThemeChoice::Light, accent: Accent::Mono, check_updates: true })
+        );
         assert_eq!(Prefs::load_from(&dir.join("missing.json")), None);
         let _ = fs::remove_dir_all(dir);
     }

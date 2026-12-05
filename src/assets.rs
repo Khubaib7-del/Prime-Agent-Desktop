@@ -40,6 +40,7 @@ icons!(
     "copy",
     "cpu",
     "crop",
+    "download",
     "ellipsis",
     "external-link",
     "file",

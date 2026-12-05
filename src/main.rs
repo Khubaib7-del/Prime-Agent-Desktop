@@ -35,6 +35,7 @@ mod stream;
 mod strip;
 mod subagents;
 mod theme;
+mod update;
 mod workspace;
 
 fn main() {

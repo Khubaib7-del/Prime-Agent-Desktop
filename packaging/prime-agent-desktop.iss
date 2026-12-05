@@ -59,8 +59,17 @@ Name: "{autodesktop}\Prime Agent Desktop"; Filename: "{app}\prime-agent-desktop.
 
 [Run]
 Filename: "{app}\prime-agent-desktop.exe"; WorkingDir: "{%USERPROFILE}"; Description: "{cm:LaunchProgram,Prime Agent Desktop}"; Flags: nowait postinstall skipifsilent
+; The in-app updater (src/update.rs) runs this installer with /SILENT ... /RELAUNCH=1 and quits:
+; start the new version when the silent install is done.
+Filename: "{app}\prime-agent-desktop.exe"; WorkingDir: "{%USERPROFILE}"; Flags: nowait runasoriginaluser; Check: RelaunchRequested
 
 [Code]
+// /RELAUNCH=1 (passed by the in-app updater) asks for the app to start after a silent install.
+function RelaunchRequested(): Boolean;
+begin
+  Result := WizardSilent() and (ExpandConstant('{param:relaunch|0}') = '1');
+end;
+
 // The bundled engine's ACP mode can leave a Prime Agent daemon running from {app}\prime-agent;
 // stop only processes started from this install so its files can be replaced or removed.
 procedure StopBundledEngine();

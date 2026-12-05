@@ -41,6 +41,7 @@ use crate::{
     secret::{self, KeyStore, Secret},
     secret_input::{SecretEvent, SecretInput},
     theme::{MONO, Palette, radius, text},
+    update::{self, Status, Updater},
 };
 
 gpui::actions!(settings, [OpenSettings, CloseSettings]);
@@ -56,6 +57,8 @@ pub enum SettingsEvent {
     Theme(ThemeChoice),
     /// Appearance: the accent colour the user picked.
     Accent(Accent),
+    /// General: "Check for updates automatically" turned on or off.
+    CheckUpdates(bool),
 }
 
 impl EventEmitter<SettingsEvent> for SettingsView {}
@@ -293,6 +296,8 @@ pub struct SettingsView {
     fetch_errors: HashMap<&'static str, String>,
     /// Category groups opened or closed against their default (chat-capable ones start open).
     flipped: HashSet<(&'static str, Category)>,
+    /// The app's updater (General > About).
+    updater: Entity<Updater>,
 }
 
 impl SettingsView {
@@ -302,9 +307,11 @@ impl SettingsView {
         accent: Accent,
         page: Page,
         provider: Option<&'static str>,
+        updater: Entity<Updater>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        cx.observe(&updater, |_, _, cx| cx.notify()).detach();
         let key_input = cx.new(|cx| SecretInput::new(cx, "Paste the API key", palette));
         cx.subscribe_in(&key_input, window, |view, _, event: &SecretEvent, window, cx| match event {
             SecretEvent::Submit => {
@@ -351,6 +358,7 @@ impl SettingsView {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let mut view = Self {
+            updater,
             focus,
             palette,
             theme,
@@ -962,14 +970,51 @@ impl SettingsView {
                         "Prime Agent Desktop, a native Windows app for Prime Agent.".into(),
                         value_text(p, env!("CARGO_PKG_VERSION")).into_any_element(),
                     ))
-                    .child(setting_row(
-                        p,
-                        false,
-                        "Updates",
-                        "Checking for and installing new versions from inside the app.".into(),
-                        badge(p, "Coming soon").into_any_element(),
-                    )),
+                    .child(self.updates_row(cx))
+                    .child({
+                        let on = self.updater.read(cx).auto;
+                        setting_row(
+                            p,
+                            false,
+                            "Check for updates automatically",
+                            "At start-up and every six hours, from the project's GitHub Releases.".into(),
+                            switch(p, "auto-update".into(), on)
+                                .on_click(cx.listener(move |_, _, _, cx| cx.emit(SettingsEvent::CheckUpdates(!on))))
+                                .into_any_element(),
+                        )
+                    }),
             )
+    }
+
+    /// About > Updates: where the update is, when it was last checked, and Check for updates.
+    fn updates_row(&self, cx: &Context<Self>) -> Div {
+        let p = self.palette;
+        let updater = self.updater.read(cx);
+        let state = match &updater.status {
+            _ if updater.checking => "Checking…".to_owned(),
+            Status::Idle => "Not checked yet.".into(),
+            Status::UpToDate => "Prime Agent Desktop is up to date.".into(),
+            Status::CheckFailed(reason) => format!("Couldn't check: {reason}."),
+            Status::Available(release) => format!("{} is available. Use Update in the title bar.", release.tag),
+            Status::Downloading { release, .. } => format!("Downloading {}…", release.tag),
+            Status::Ready { release, .. } => format!("{} is ready. Restart to update.", release.tag),
+            Status::Failed { release, reason } => format!("{} failed: {reason}.", release.tag),
+        };
+        let checked = updater
+            .last_checked
+            .map(|at| format!(" Last checked {}.", update::checked_ago(at, std::time::SystemTime::now())))
+            .unwrap_or_default();
+        // A press while a check or download is running does nothing (Updater::check).
+        let button = self.button("check-updates".into(), "Check for updates", ButtonVariant::Secondary);
+        setting_row(
+            p,
+            false,
+            "Updates",
+            format!("{state}{checked}"),
+            button
+                .on_click(cx.listener(|view, _, _, cx| view.updater.update(cx, |updater, cx| updater.check(cx))))
+                .into_any_element(),
+        )
     }
 
     // ── Appearance ──
