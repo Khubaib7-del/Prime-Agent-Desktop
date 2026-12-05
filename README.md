@@ -52,7 +52,12 @@ your PC". Choose **More info → Run anyway**.
 
 Screenshots from Windows CI, 2026-12-05 (v1.2.0).
 
-## Highlights (v1.2.0, released 2026-12-05)
+## Highlights (v1.3.0, released 2026-12-05)
+
+- **Motion and menus** (new in 1.3.0): Settings opens and closes with motion, a gliding highlight in
+  lists and menus, a draggable effort slider, hover submenus, right-click menus on projects, and a
+  chat-row menu (Rename, Pin, Mark unread, Open in File Explorer, Copy, Archive, Delete). Reduce
+  motion lives in Settings › Appearance.
 
 - **Composer** with attachments (images as thumbnails, other files with their kind's icon and a
   type badge, links), `+` and `@` popovers, a model pill and a context ring.
