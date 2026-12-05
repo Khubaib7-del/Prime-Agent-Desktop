@@ -3,20 +3,18 @@ name = "prime-agent-desktop"
 version = "1.2.0"
 edition = "2024"
 rust-version = "1.99"
+license = "MIT"
 publish = false
 
 [dependencies]
-# GPUI is pinned exactly as Oxyn pins it (Oxyn's workspace Cargo.toml and its
-# examples/gpui-agent-apps): one Zed revision, default features off, no [patch] section.
+# GPUI is pinned to one Zed revision, default features off, no [patch] section.
 # gpui_platform turns on gpui's `windows-manifest` feature itself on Windows.
 gpui = { git = "https://github.com/zed-industries/zed", rev = "6ceb6fee8738274589b59139df27efc191ec2231", default-features = false }
 gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "6ceb6fee8738274589b59139df27efc191ec2231", default-features = false }
-# Oxyn lives in the gitignored vendor/oxyn, checked out at the rev pinned in
-# .github/workflows/windows.yml (scripts/fetch-oxyn.ps1 locally). When the Pro sources are
-# overlaid there, oxyn-gpui's build script turns on cfg(oxyn_pro); build.rs mirrors it here.
-oxyn-gpui = { path = "vendor/oxyn/crates/oxyn-gpui" }
-oxyn-core = { path = "vendor/oxyn/crates/oxyn-core" }
-oxyn-tokens = { path = "vendor/oxyn/crates/oxyn-tokens" }
+# The UI components (crates/prime-ui*), in this repository.
+prime-ui = { path = "crates/prime-ui" }
+prime-ui-core = { path = "crates/prime-ui-core" }
+prime-ui-tokens = { path = "crates/prime-ui-tokens" }
 async-channel = "2"
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }

@@ -11,9 +11,9 @@
 //! Test connection, the default model, and the provider's whole model list fetched from its own
 //! API, grouped by category, searchable, each model switched on or off.
 //!
-//! Buttons are Oxyn's `ButtonEl`, text fields Oxyn's `ImeInput`; the key field is the app's
-//! masked `SecretInput` (Oxyn has no masked input). Oxyn's settings screens are sample-data
-//! screens and cannot be fed provider rows (docs/oxyn-feedback.md).
+//! Buttons are the kit's `ButtonEl`, text fields the kit's `ImeInput`; the key field is the app's
+//! masked `SecretInput` (the kit has no masked input). The kit's settings screens are sample-data
+//! screens and cannot be fed provider rows.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -24,8 +24,8 @@ use gpui::{
     AnyElement, App, Context, Div, ElementId, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, Render,
     Stateful, Window, div, prelude::*, px,
 };
-use oxyn_core::primitives::button::{ButtonSize, ButtonVariant};
-use oxyn_gpui::{ButtonEl, ImeEvent, ImeInput};
+use prime_ui_core::primitives::button::{ButtonSize, ButtonVariant};
+use prime_ui::{ButtonEl, ImeEvent, ImeInput};
 
 use crate::{
     agent,
@@ -1086,9 +1086,9 @@ impl SettingsView {
             }))
     }
 
-    /// A theme Oxyn offers that Prime does not draw yet (`oxyn_core::kit::themefid::swatches`):
-    /// its mini window from Oxyn's colours, dimmed, not selectable.
-    fn swatch_tile(&self, swatch: &oxyn_core::kit::themefid::ThemeSwatch) -> Div {
+    /// A theme the kit offers that Prime does not draw yet (`prime_ui_core::kit::themefid::swatches`):
+    /// its mini window from the kit's colours, dimmed, not selectable.
+    fn swatch_tile(&self, swatch: &prime_ui_core::kit::themefid::ThemeSwatch) -> Div {
         let p = self.palette;
         let hex = |h: &str| gpui::rgb(u32::from_str_radix(h, 16).unwrap_or(0));
         div()
@@ -1137,7 +1137,7 @@ impl SettingsView {
     fn appearance_page(&self, cx: &Context<Self>) -> Div {
         let p = self.palette;
         let soon = || badge(p, "Coming soon").into_any_element();
-        // Theme grid: Prime's own light, dark and system, then the rest of Oxyn's grid.
+        // Theme grid: Prime's own light, dark and system, then the rest of the kit's grid.
         let prime_keys = ["system", "light", "dark"];
         let tiles = div()
             .flex()
@@ -1145,13 +1145,13 @@ impl SettingsView {
             .gap(px(14.))
             .children(ThemeChoice::ALL.iter().map(|&choice| self.theme_tile(choice, cx)))
             .children(
-                oxyn_core::kit::themefid::swatches()
+                prime_ui_core::kit::themefid::swatches()
                     .iter()
                     .filter(|swatch| !prime_keys.contains(&swatch.key))
                     .map(|swatch| self.swatch_tile(swatch))
                     .collect::<Vec<_>>(),
             );
-        // Accent: Prime's monochrome, then Oxyn's hues. Wired: the send button, primary buttons
+        // Accent: Prime's monochrome, then the kit's hues. Wired: the send button, primary buttons
         // and the approval card's main answer take it at once.
         let accents = div().flex().items_center().gap(px(8.)).children(Accent::ALL.iter().map(|&accent| {
             let selected = self.accent == accent;
@@ -1180,8 +1180,8 @@ impl SettingsView {
                     cx.notify();
                 }))
         }));
-        // Density: Oxyn's Compact / Cozy / Roomy. Not wired: the app's rows are fixed sizes and
-        // Oxyn's tokens carry no density scale (docs/oxyn-feedback.md).
+        // Density: The kit's Compact / Cozy / Roomy. Not wired: the app's rows are fixed sizes and
+        // The kit's tokens carry no density scale.
         let densities = div()
             .flex()
             .items_center()
@@ -1190,7 +1190,7 @@ impl SettingsView {
             .rounded(px(8.))
             .bg(p.strip)
             .opacity(0.55)
-            .children(oxyn_core::kit::themefid::densities().into_iter().map(|density| {
+            .children(prime_ui_core::kit::themefid::densities().into_iter().map(|density| {
                 div()
                     .h(px(24.))
                     .px(px(10.))
@@ -1202,8 +1202,8 @@ impl SettingsView {
                     .when(density.key == "compact", |d| d.bg(p.card).text_color(p.fg))
                     .child(density.label)
             }));
-        // Backgrounds: Oxyn's picker list. Only the plain default exists today.
-        let backgrounds = div().flex().flex_wrap().gap(px(10.)).children(oxyn_core::kit::themefid::backdrops().into_iter().map(|backdrop| {
+        // Backgrounds: The kit's picker list. Only the plain default exists today.
+        let backgrounds = div().flex().flex_wrap().gap(px(10.)).children(prime_ui_core::kit::themefid::backdrops().into_iter().map(|backdrop| {
             let current = backdrop.key == "default";
             div()
                 .flex()
@@ -1231,11 +1231,11 @@ impl SettingsView {
                         .child(if current { backdrop.label.to_owned() } else { format!("{} · Soon", backdrop.label) }),
                 )
         }));
-        // Display comfort: Oxyn's switches. Reduce motion is real (it follows Windows' "Show
+        // Display comfort: The kit's switches. Reduce motion is real (it follows Windows' "Show
         // animations" setting); the rest are not built yet.
         let reduced = motion::reduced();
         let mut comfort = card(p);
-        for (i, (key, label, what)) in oxyn_core::kit::themefid::comfort_opts().into_iter().enumerate() {
+        for (i, (key, label, what)) in prime_ui_core::kit::themefid::comfort_opts().into_iter().enumerate() {
             let control = if key == "motion" {
                 value_text(p, if reduced { "On · follows Windows" } else { "Off · follows Windows" }).into_any_element()
             } else {
@@ -1266,7 +1266,7 @@ impl SettingsView {
                                     div()
                                         .text_size(px(text::SMALL))
                                         .text_color(p.subtle)
-                                        .child("System follows Windows' app mode and changes with it. The dimmed themes are Oxyn's and come later."),
+                                        .child("System follows Windows' app mode and changes with it. The dimmed themes come later."),
                                 ),
                         )
                         .child(tiles),

@@ -1,9 +1,9 @@
-//! The Prime theme in oxyn-tokens terms: Oxyn's dark and light themes with the surface ladder
-//! sampled from the MiniMax reference (docs/plan/M1-oxyn-minimax-shell.md §1). Monochrome: the
-//! only colour left is diff green / red and status tones, which stay Oxyn's.
+//! The Prime theme in prime-ui-tokens terms: The kit's dark and light themes with the surface ladder
+//! sampled from the MiniMax reference (docs/plan/M1-pui-minimax-shell.md §1). Monochrome: the
+//! only colour left is diff green / red and status tones, which stay the kit's.
 
 use gpui::Hsla;
-use oxyn_tokens::{Color, ColorRole, Theme};
+use prime_ui_tokens::{Color, ColorRole, Theme};
 
 const fn with(mut theme: Theme, overrides: &[(ColorRole, Color)]) -> Theme {
     let mut i = 0;
@@ -70,7 +70,7 @@ pub static PRIME_LIGHT: Theme = {
 
 /// A token colour as GPUI's colour.
 pub fn role(theme: &'static Theme, role: ColorRole) -> Hsla {
-    oxyn_gpui::hsla(theme.color(role))
+    prime_ui::hsla(theme.color(role))
 }
 
 /// The colours the shell reads every frame, resolved once per theme.
@@ -157,7 +157,7 @@ impl Palette {
     }
 }
 
-/// Monospace family present on every Windows install (JetBrains Mono, which Oxyn parts ask
+/// Monospace family present on every Windows install (JetBrains Mono, which the kit parts ask
 /// for, is not).
 pub const MONO: &str = "Consolas";
 
@@ -189,7 +189,7 @@ mod tests {
         assert_eq!(d.color(ColorRole::SurfaceBase).hex(), *b"#1A1A1A");
         assert_eq!(d.color(ColorRole::SurfaceRaised).hex(), *b"#252525");
         assert_eq!(PRIME_LIGHT.color(ColorRole::BgBase).hex(), *b"#F9F9F9");
-        // Status and diff colours stay Oxyn's.
+        // Status and diff colours stay the kit's.
         assert_eq!(
             d.color(ColorRole::DiffAddFg),
             Theme::DARK.color(ColorRole::DiffAddFg)

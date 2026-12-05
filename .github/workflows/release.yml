@@ -32,12 +32,6 @@ jobs:
           }
           "version=$v" >> $env:GITHUB_OUTPUT
           "Prime Agent Desktop $v" >> $env:GITHUB_STEP_SUMMARY
-      - name: Oxyn + Pro overlay into vendor/oxyn
-        uses: ./.github/actions/oxyn
-        with:
-          rev: dc100259e577069321fb8020f01097ec1d6dc3a7
-          token: ${{ secrets.OXYN_PRO_TOKEN }}
-          require: "1"
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.99"

@@ -12,7 +12,7 @@
 //! ring and the Context tab fill from it with no other change; until then they say plainly that
 //! usage is not reported. Nothing here estimates tokens.
 
-use oxyn_core::{
+use prime_ui_core::{
     ClockMs,
     composer::context::{CategoryUsage, ContextCategory, ContextUsage},
 };
@@ -76,7 +76,7 @@ impl Ledger {
         self.usage.and_then(|u| u.window).or(catalog_window)
     }
 
-    /// The meter's report (Oxyn's `ContextUsage`), only when usage was reported. The engine
+    /// The meter's report (the kit's `ContextUsage`), only when usage was reported. The engine
     /// gives one total, so it is one "History" share; no breakdown is invented.
     pub fn meter(&self, catalog_window: Option<u64>, at: ClockMs) -> Option<ContextUsage> {
         let usage = self.usage?;
@@ -113,9 +113,9 @@ pub fn human_bytes(n: u64) -> String {
     }
 }
 
-/// Tokens as `128K`, `4M`, `1.05M` (Oxyn's `format_tokens`, upper-case `K`).
+/// Tokens as `128K`, `4M`, `1.05M` (the kit's `format_tokens`, upper-case `K`).
 pub fn tokens(n: u64) -> String {
-    oxyn_core::text::format_tokens(n, false).to_uppercase()
+    prime_ui_core::text::format_tokens(n, false).to_uppercase()
 }
 
 #[cfg(test)]

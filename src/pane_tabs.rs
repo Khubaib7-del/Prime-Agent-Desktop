@@ -2,14 +2,14 @@
 //! order, which one is showing, whether the pane is open and wide, plus the app-wide "Commonly
 //! used" pins of the `+` menu.
 //!
-//! Open / close / reorder go through Oxyn's `Tabs` model (`oxyn_core::primitives::layout`), so
-//! closing the showing tab picks its right neighbour (else the left one) the way Oxyn's editor
+//! Open / close / reorder go through the kit's `Tabs` model (`prime_ui_core::primitives::layout`), so
+//! closing the showing tab picks its right neighbour (else the left one) the way the kit's editor
 //! and terminal tabs do. A session's [`PaneTabs`] is stored in its history file
 //! (src/session.rs); the pins live in `%LOCALAPPDATA%\Prime Agent Desktop\pane.json`.
 
 use std::{env, fs, io, path::PathBuf};
 
-use oxyn_core::primitives::layout::{Tab, Tabs};
+use prime_ui_core::primitives::layout::{Tab, Tabs};
 use serde::{Deserialize, Serialize};
 
 /// The normal pane's narrowest and widest. Between them it takes [`NORMAL_SHARE`] of the room
@@ -122,7 +122,7 @@ impl Default for PaneTabs {
 }
 
 impl PaneTabs {
-    /// The tabs as Oxyn's model (every tab closable).
+    /// The tabs as the kit's model (every tab closable).
     pub fn model(&self) -> Tabs {
         let tabs = self
             .tabs

@@ -52,8 +52,8 @@ impl ThemeChoice {
 }
 
 /// The accent colour: the send button, primary buttons and the selected marks. `Mono` is
-/// Prime's own monochrome (Oxyn's accent token in the Prime themes); the hues are Oxyn's accent
-/// list (`oxyn_core::kit::themefid::accents`), without its grey Graphite, which Mono replaces.
+/// Prime's own monochrome (the kit's accent token in the Prime themes); the hues are the kit's accent
+/// list (`prime_ui_core::kit::themefid::accents`), without its grey Graphite, which Mono replaces.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Accent {
@@ -69,7 +69,7 @@ pub enum Accent {
 impl Accent {
     pub const ALL: [Accent; 6] = [Accent::Mono, Accent::Blue, Accent::Violet, Accent::Green, Accent::Rose, Accent::Orange];
 
-    /// Oxyn's key for the hue (`mono` is the app's own).
+    /// The kit's key for the hue (`mono` is the app's own).
     pub fn key(self) -> &'static str {
         match self {
             Accent::Mono => "mono",
@@ -92,12 +92,12 @@ impl Accent {
         }
     }
 
-    /// The hue as 0xRRGGBB from Oxyn's accent list; `None` for `Mono` (the theme's own).
+    /// The hue as 0xRRGGBB from the kit's accent list; `None` for `Mono` (the theme's own).
     pub fn hex(self) -> Option<u32> {
         if self == Accent::Mono {
             return None;
         }
-        oxyn_core::kit::themefid::accents()
+        prime_ui_core::kit::themefid::accents()
             .into_iter()
             .find(|accent| accent.key == self.key())
             .and_then(|accent| u32::from_str_radix(accent.hex, 16).ok())
@@ -181,11 +181,11 @@ mod tests {
     }
 
     #[test]
-    fn accents_come_from_oxyn_and_mono_keeps_the_theme() {
+    fn accents_come_from_kit_and_mono_keeps_the_theme() {
         assert_eq!(Accent::default(), Accent::Mono);
         assert_eq!(Accent::Mono.hex(), None);
         let hues: std::collections::HashSet<u32> = Accent::ALL.iter().filter_map(|a| a.hex()).collect();
-        assert_eq!(hues.len(), Accent::ALL.len() - 1, "every hue resolves in Oxyn's list");
+        assert_eq!(hues.len(), Accent::ALL.len() - 1, "every hue resolves in the kit's list");
         assert_eq!(Accent::Blue.hex(), Some(0x3b82f6));
         assert!(Accent::Green.dark_text() && !Accent::Blue.dark_text() && !Accent::Violet.dark_text());
     }

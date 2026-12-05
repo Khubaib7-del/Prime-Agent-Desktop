@@ -84,7 +84,7 @@ fn system_animations_on() -> bool {
 }
 
 /// An overlay fading and sliding in and out (the command palette, the `@` popover): 0 is hidden,
-/// 1 is fully shown. Opens with Oxyn's `ease.out` over `dur.base`, closes with `ease.in` over
+/// 1 is fully shown. Opens with the kit's `ease.out` over `dur.base`, closes with `ease.in` over
 /// `dur.fast`, and reverses from wherever it is. Under reduced motion it jumps.
 #[derive(Clone, Copy, Debug)]
 pub struct Reveal {
@@ -94,8 +94,8 @@ pub struct Reveal {
     reduced: bool,
 }
 
-pub const REVEAL_OPEN: Duration = oxyn_tokens::motion::dur::BASE;
-pub const REVEAL_CLOSE: Duration = oxyn_tokens::motion::dur::FAST;
+pub const REVEAL_OPEN: Duration = prime_ui_tokens::motion::dur::BASE;
+pub const REVEAL_CLOSE: Duration = prime_ui_tokens::motion::dur::FAST;
 
 impl Reveal {
     pub fn new(reduced: bool) -> Self {
@@ -131,11 +131,11 @@ impl Reveal {
         if t >= 1. {
             return (target, false);
         }
-        use oxyn_core::ease::Ease;
+        use prime_ui_core::ease::Ease;
         let curve = if self.shown {
-            oxyn_tokens::motion::ease::OUT
+            prime_ui_tokens::motion::ease::OUT
         } else {
-            oxyn_tokens::motion::ease::IN
+            prime_ui_tokens::motion::ease::IN
         };
         (self.from + (target - self.from) * curve.ease(t), true)
     }

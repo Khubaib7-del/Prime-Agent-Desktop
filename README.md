@@ -8,9 +8,8 @@
 # Prime Agent Desktop
 
 A native Windows client for [Prime Agent](https://github.com/PrimeIntellect-ai/prime-agent),
-written in Rust with [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui) and built
-on [Oxyn UI](https://github.com/ismailqureshi72/Oxyn) components. It starts the `prime-agent`
-executable and talks to it over the [Agent Client Protocol](https://agentclientprotocol.com) (ACP)
+written in Rust with [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui). It starts
+the `prime-agent` executable and talks to it over the [Agent Client Protocol](https://agentclientprotocol.com) (ACP)
 on stdio. Everything the window shows about a run comes from ACP events; the app never invents
 agent activity.
 
@@ -45,7 +44,26 @@ once while Prime Agent sets up its kernel.
 **Windows SmartScreen.** The exe is not code-signed yet, so Windows may say "Windows protected
 your PC". Choose **More info → Run anyway**.
 
-![Prime Agent Desktop on Windows, empty session](docs/screenshots/empty-state.png)
+![Prime Agent Desktop: a session with the Subagents tab open](docs/screenshots/main-window.png)
+
+| Composer with attachments | Model and effort picker | Settings › Providers |
+| --- | --- | --- |
+| ![Attachment strip with file-type icons](docs/screenshots/composer-attachments.png) | ![Model list grouped by provider, Effort row](docs/screenshots/model-picker.png) | ![Providers page](docs/screenshots/settings.png) |
+
+Screenshots from Windows CI, 2026-12-05 (v1.2.0).
+
+## Highlights (v1.2.0, released 2026-12-05)
+
+- **Composer** with attachments (images as thumbnails, other files with their kind's icon and a
+  type badge, links), `+` and `@` popovers, a model pill and a context ring.
+- **Popover toggles** that behave the same everywhere: click opens, a second click or Esc closes.
+- **Model and effort** from what Prime Agent advertises, grouped by provider with official logos.
+- **Providers** including SubQ, Prime Inference, OpenAI, Anthropic, OpenRouter and any
+  OpenAI-compatible endpoint; keys live only in Windows Credential Manager.
+- **Right pane tabs**: Review (Git changes), Subagents (live from ACP frames), Context, Files.
+- **Settings**, full-window, including every keyboard shortcut.
+- **In-app updates** checked against GitHub Releases and verified with SHA-256, and a per-user
+  **installer** that bundles the Prime Agent engine.
 
 ## Updates
 
@@ -109,7 +127,7 @@ The portable zip checks too, but its update installs the per-user installed vers
 - **Settings** (Ctrl+, or the sidebar's Settings entry). Full-window, MiniMax's pages in its three
   groups with a settings search: General (language, motion, app data and crash log, version),
   Appearance (Light / Dark / System theme and the accent colour, saved in `app.json`; System
-  follows Windows' app mode live; Oxyn's other themes, density, backgrounds and most display
+  follows Windows' app mode live; the other themes, density, backgrounds and most display
   comfort switches are listed as coming), Keyboard shortcuts (every shortcut, grouped: app,
   composer, palette and pickers), Providers and Connection (where Prime Agent is found, the agent
   folder, models.json) are wired; Voice, Personalization, Browser, Plugins, Skills, MCP, Agents,
@@ -185,35 +203,21 @@ Without any engine the window still opens and the composer says how to get one.
 ## Building from source
 
 You need Git, the Visual Studio C++ build tools (MSVC and the Windows SDK) and Rust. The
-toolchain is pinned in `rust-toolchain.toml` (Rust 1.99, the version Oxyn uses); `rustup` picks
-it up automatically.
-
-Oxyn is not vendored in this repository. Fetch it into the gitignored `vendor/oxyn` first:
+toolchain is pinned in `rust-toolchain.toml` (Rust 1.99); `rustup` picks it up automatically.
+Everything else is in this repository: the UI components are the `crates/prime-ui*` crates.
 
 ```powershell
-# Free Oxyn set only (anyone can build this):
-pwsh scripts/fetch-oxyn.ps1 -Free
-
-# Free set plus Oxyn Pro (collaborators with access to ismailqureshi72/oxyn-pro):
-pwsh scripts/fetch-oxyn.ps1
-
 cargo run --locked
 cargo test --locked
 ```
 
-`scripts/fetch-oxyn.ps1` checks out Oxyn at the revision pinned in `.github/workflows/windows.yml`.
-With Pro overlaid, Oxyn's build script turns on `cfg(oxyn_pro)` and the app uses Pro parts
-(keycaps, tooltips); without it the app falls back to its own versions of those parts. **Never
-commit `vendor/`**: it holds Oxyn Pro's private sources when the overlay is applied.
-
-GPUI comes from Zed at the revision Oxyn pins (`6ceb6fee`), so the first build downloads and
+GPUI comes from Zed at a pinned revision (`6ceb6fee`), so the first build downloads and
 compiles a large dependency tree.
 
 ## Continuous integration
 
 `.github/workflows/windows.yml` runs on every push and pull request on `windows-latest`: it
-checks out Oxyn at the pinned revision, overlays Pro with the `OXYN_PRO_TOKEN` secret (required on
-pushes), builds with `cargo build --locked`, launches the app without Prime Agent and uploads a
+builds with `cargo build --locked`, launches the app without Prime Agent and uploads a
 screenshot of the window (a 1280 x 720 window, MiniMax's reference size, when the runner's screen
 can be raised to 1920 x 1080; maximized otherwise), then again in the light theme
 (`PRIME_DESKTOP_THEME=light`), with the command palette and the `@` popover open
@@ -256,7 +260,7 @@ src/
   markdown.rs      answer rendering from parsed blocks
   splash.rs        the flying butterfly's layers and the working pulse (ported from the TUI)
   flight.rs        the butterfly's wingbeat and flight physics (pure, fixed-step, tested)
-  input.rs         multi-line prompt input on Oxyn's text buffer
+  input.rs         multi-line prompt input on the UI kit's text buffer
   config.rs        ACP config options (model, effort)
   approval.rs      session/request_permission read into a tool card model, the pager (tested)
   context_info.rs  context facts Prime Agent reports: compactions, usage when sent (tested)
@@ -273,15 +277,19 @@ src/
   subagents.rs     the Subagents pane's state, reduced from Prime Agent's ACP frames (tested)
   session.rs       saved sessions
   workspace.rs     attachments and Git changes
-  theme.rs         Prime dark and light in Oxyn token terms
+  theme.rs         Prime dark and light in design-token terms
   motion.rs        reduced-motion setting and the menus' gooey opening
   assets.rs        embedded icons and brand marks
+crates/
+  prime-ui/        GPUI components (buttons, menus, tabs, markdown, inputs, brand marks)
+  prime-ui-core/   their UI-free models (text buffer, command palette, tabs, context meter)
+  prime-ui-tokens/ design tokens: themes, colour roles, motion
 assets/
   icons/           Hugeicons stroke-rounded icons (MIT)
   brand/           Prime Agent butterfly (SVG, ICO), working-pulse diamonds
-docs/              plan, reference analysis, Oxyn feedback, brand notes, subagents over ACP
+docs/              plan, reference analysis, brand notes, subagents over ACP, screenshots
 packaging/         release packaging (bundled engine, Inno Setup installer, notices)
-scripts/           Oxyn fetch, CI screenshot, ACP smoke test
+scripts/           CI screenshot, ACP smoke test
 tests/fixtures/    ACP streams for the reducer tests and the replay: recorded (subagents) and
                    composed in Prime Agent's wire format (approvals, models), each labelled;
                    providers' /models answers (models/) for the catalog tests
@@ -299,10 +307,10 @@ replay, nothing can be sent from it and it is never saved. Normal runs never set
 
 ## Roadmap
 
-- **M1, Oxyn foundation and shell** (in progress). GPUI at Oxyn's revision, Oxyn parts, the
+- **M1, foundation and shell** (in progress). GPUI at a pinned revision, the UI components, the
   MiniMax-grade layout, icons, streaming trail, brand, Ctrl+K command palette, `@` mentions.
   Remaining: Terminal and Files tabs, file and edit result cards with Review / Undo, a diff viewer in
-  Review, side-by-side comparison screenshots. Plan: [docs/plan/M1-oxyn-minimax-shell.md](docs/plan/M1-oxyn-minimax-shell.md).
+  Review, side-by-side comparison screenshots. Plan: [docs/plan/M1-minimax-shell.md](docs/plan/M1-minimax-shell.md).
 - **M2, settings and providers.** Full-window settings; a provider list (SubQ Savant first, then
   any OpenAI-compatible endpoint) with keys in Windows Credential Manager, written to Prime Agent's
   `models.json`; a connection test.
@@ -312,8 +320,8 @@ replay, nothing can be sent from it and it is never saved. Normal runs never set
 
 ## Licence
 
-This repository does not include a licence file yet, so no licence is granted for its own code.
-Third-party material keeps its own licence:
+Prime Agent Desktop is released under the [MIT licence](LICENSE), © 2026 Khubaib Nazeer. That
+covers the app and the UI crates in `crates/`. Third-party material keeps its own licence:
 
 - **Prime Agent name and butterfly mark** belong to Prime Intellect. The SVGs in `assets/brand/`
   come from [PrimeIntellect-ai/prime-agent](https://github.com/PrimeIntellect-ai/prime-agent)
@@ -321,8 +329,6 @@ Third-party material keeps its own licence:
   is not affiliated with or endorsed by Prime Intellect.
 - **Icons** from [Hugeicons](https://hugeicons.com) free, stroke-rounded set, MIT
   (`assets/icons/LICENSE.hugeicons`).
-- **Oxyn UI** (free set MIT, © Muhammad Ismail Qureshi and Khubaib Nazeer), fetched at build
-  time and not redistributed here. Oxyn Pro is private and never committed.
 - **GPUI** from the Zed repository (Apache-2.0).
 - **Bundled in the release downloads, not in this repository:** Prime Agent's Windows build (MIT,
   © Prime Intellect Ltd; its `LICENSE` and `THIRD-PARTY-NOTICES.txt` ship in `prime-agent\`) and

@@ -1,0 +1,15 @@
+[package]
+name = "prime-ui-core"
+description = "UI-free core for Prime Agent Desktop's components: the agent state machine, the shared motion clock, easing and verb packs."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+publish = false
+
+[dependencies]
+prime-ui-tokens = { path = "../prime-ui-tokens" }
+qrcodegen = "1.8"
+serde = { version = "1", features = ["derive"] }
+toml = "0.9"
+unicode-segmentation = "1.13"
