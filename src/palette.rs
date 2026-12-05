@@ -1,10 +1,10 @@
 //! Ctrl+K command palette. Filtering, fuzzy ranking, sections and keyboard movement come from
-//! Oxyn's command model (`oxyn_core::primitives::command::Palette`); the shell draws it with the
-//! app's Hugeicons (Oxyn's `CommandPaletteEl` draws Unicode glyphs and ⌘ hints) and takes the
-//! query from Oxyn's `ImeInput`. Only commands the app can run right now are listed, plus the
+//! The kit's command model (`prime_ui_core::primitives::command::Palette`); the shell draws it with the
+//! app's Hugeicons (the kit's `CommandPaletteEl` draws Unicode glyphs and ⌘ hints) and takes the
+//! query from the kit's `ImeInput`. Only commands the app can run right now are listed, plus the
 //! other sessions to jump to.
 
-use oxyn_core::{
+use prime_ui_core::{
     ClockMs,
     primitives::command::{Command, Palette as Model, PaletteKey, PaletteOutcome, Section},
 };
@@ -210,7 +210,7 @@ impl CommandPalette {
     }
 }
 
-/// Converts Oxyn's char ranges into byte ranges of `text` (for `StyledText` highlights).
+/// Converts the kit's char ranges into byte ranges of `text` (for `StyledText` highlights).
 pub fn byte_ranges(text: &str, ranges: &[(usize, usize)]) -> Vec<std::ops::Range<usize>> {
     let offsets: Vec<usize> = text.char_indices().map(|(i, _)| i).chain([text.len()]).collect();
     let mut out: Vec<std::ops::Range<usize>> = Vec::new();

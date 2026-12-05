@@ -521,7 +521,7 @@ mod tests {
         let Step::Text(answer) = &turn.steps[3] else { unreachable!() };
         assert_eq!(
             answer.doc.blocks().cloned().collect::<Vec<_>>(),
-            oxyn_core::chat::markdown::parse(&answer.text),
+            prime_ui_core::chat::markdown::parse(&answer.text),
             "the streamed answer's blocks match a full parse"
         );
         let grouped = groups(&turn.steps);

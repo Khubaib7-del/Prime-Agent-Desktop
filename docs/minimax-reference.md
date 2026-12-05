@@ -102,7 +102,7 @@ The workspace preview comparison checked MiniMax Code’s installed attachment m
 - **Conversation and turn view** render streaming text, tool groups, input requests, output artifacts, and terminal states. Expanding a group preserves the rest of the turn and its position.
 - **Composer** owns draft and focus. Model, permissions, attachments, send, and stop are explicit actions with accessible labels and stable keyboard targets.
 - **Detail pane and terminal dock** own view-specific selection and scrolling. Workspace and session identity tie those views to the transcript.
-- **Oxyn evaluation** starts with its GPUI streaming, tool activity, and approval components. Test rendering, input access, and fit with Prime's event stream before adopting them. The recording establishes the visual behavior and the engine integration determines the available data and actions.
+- **the kit evaluation** starts with its GPUI streaming, tool activity, and approval components. Test rendering, input access, and fit with Prime's event stream before adopting them. The recording establishes the visual behavior and the engine integration determines the available data and actions.
 
 ### First implementation checks
 

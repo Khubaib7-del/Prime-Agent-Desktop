@@ -1,8 +1,8 @@
 //! `PromptInput`: the composer's multiline text field.
 //!
-//! Oxyn's `ImeInput` is single-line (it shapes one line and draws a line break as a space), so the
-//! composer needs its own field until Oxyn grows a wrapped layout (see docs/oxyn-feedback.md). This
-//! keeps Oxyn's editing model, `oxyn_core::kit::edit::TextBuffer`, and the platform input-handler
+//! The kit's `ImeInput` is single-line (it shapes one line and draws a line break as a space), so the
+//! composer needs its own field until the kit grows a wrapped layout. This
+//! keeps the kit's editing model, `prime_ui_core::kit::edit::TextBuffer`, and the platform input-handler
 //! plumbing `ImeInput` uses (IME composition, selection, clipboard), and adds:
 //!
 //! - soft-wrapped layout over hard line breaks (`TextSystem::shape_text` with a wrap width);
@@ -26,7 +26,7 @@ use gpui::{
     UTF16Selection, UnderlineStyle, Window, WrappedLine, actions, div, fill, point, prelude::*, px,
     relative, size,
 };
-use oxyn_core::kit::edit::TextBuffer;
+use prime_ui_core::kit::edit::TextBuffer;
 
 use crate::theme::Palette;
 

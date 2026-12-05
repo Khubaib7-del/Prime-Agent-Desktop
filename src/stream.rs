@@ -2,8 +2,8 @@
 //!
 //! - [`coalesce`] merges the text and thought chunks that queued up between two frames, so a burst
 //!   of `agent_message_chunk` frames costs one append and one redraw instead of one each.
-//! - [`StreamDoc`] parses an answer incrementally. Oxyn's markdown parser
-//!   (`oxyn_core::chat::markdown::parse`) is line based and every block it knows ends at a blank
+//! - [`StreamDoc`] parses an answer incrementally. The kit's markdown parser
+//!   (`prime_ui_core::chat::markdown::parse`) is line based and every block it knows ends at a blank
 //!   line outside a code fence, at a closing fence, or at a heading or rule line. Text before the
 //!   last such boundary is parsed once and kept ("sealed"); each new chunk only re-parses the open
 //!   block after it. The tests check that this always equals parsing the whole text.
@@ -12,7 +12,7 @@
 
 use std::ops::Range;
 
-use oxyn_core::chat::markdown::{Block, Inline, parse};
+use prime_ui_core::chat::markdown::{Block, Inline, parse};
 
 use crate::agent::Event;
 
@@ -250,7 +250,7 @@ mod tests {
 
     #[test]
     fn inline_runs_flatten_with_ranges() {
-        let runs = oxyn_core::chat::markdown::inline("Use **bold**, `code` and [docs](https://x.dev).");
+        let runs = prime_ui_core::chat::markdown::inline("Use **bold**, `code` and [docs](https://x.dev).");
         let flat = inline_runs(&runs);
         assert!(flat.text.starts_with("Use bold, "));
         let (range, _) = flat.styles.iter().find(|(_, s)| *s == RunStyle::Bold).unwrap();

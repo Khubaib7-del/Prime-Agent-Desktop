@@ -1,12 +1,12 @@
 //! App assets: Hugeicons stroke-rounded icons (MIT), the Prime Agent butterfly, the working
-//! pulse diamonds and the window chrome (caption glyphs, glass grain), all embedded, with Oxyn's
+//! pulse diamonds and the window chrome (caption glyphs, glass grain), all embedded, with the kit's
 //! brand marks behind them so `brand/<id>.svg` keeps resolving for model logos. Third-party
 //! colour logos (`brands/…`) are served by `crate::brands`.
 
 use std::borrow::Cow;
 
 use gpui::{AssetSource, Hsla, IntoElement, Result, SharedString, Styled, Svg, px, svg};
-use oxyn_gpui::BrandAssets;
+use prime_ui::BrandAssets;
 
 macro_rules! icons {
     ($($name:literal),* $(,)?) => {
@@ -119,7 +119,7 @@ const BRAND: &[(&str, &[u8])] = &[
 /// The butterfly's width over its height (the cropped mark's viewBox, 178 x 114).
 pub const MARK_ASPECT: f32 = 178. / 114.;
 
-/// Serves `icons/<name>.svg`, the app's `brand/*.svg`, then Oxyn's brand marks.
+/// Serves `icons/<name>.svg`, the app's `brand/*.svg`, then the kit's brand marks.
 pub struct Assets;
 
 impl AssetSource for Assets {

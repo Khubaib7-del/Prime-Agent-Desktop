@@ -24,5 +24,5 @@ Bundled third-party software
 - uv {UV_VERSION} (uv\), (c) Astral Software Inc., MIT OR Apache-2.0.
   Licences: uv\LICENSE-MIT, uv\LICENSE-APACHE. Source: https://github.com/astral-sh/uv
 - Compiled into prime-agent-desktop.exe: GPUI from Zed (Apache-2.0,
-  https://github.com/zed-industries/zed), Oxyn UI (https://github.com/ismailqureshi72/Oxyn),
+  https://github.com/zed-industries/zed),
   Hugeicons free icons (MIT, https://hugeicons.com), and Rust crates under their own licences.

@@ -1,0 +1,8 @@
+[package]
+name = "prime-ui-tokens"
+description = "Prime Agent Desktop design tokens as Rust values: themes, colour roles, semantic scales and motion."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+publish = false

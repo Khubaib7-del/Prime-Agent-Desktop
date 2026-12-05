@@ -29,8 +29,8 @@ Every feature section has the same five parts:
 | Desktop branch `m6/subagents-panel` | `4a4f15b` | Already merged into `main`. |
 | Desktop branch `m7/minimax-parity` | not on GitHub | Exists only as a local work tree (model catalog by category in progress). Not a source of truth. |
 | Prime Agent (`PrimeIntellect-ai/prime-agent`) | `3b8f40e` | ACP adapter in `crates/pa-daemon/src/acp/`, installer `install.ps1`. |
-| Oxyn (`ismailqureshi72/Oxyn`) | `dc10025` | Pinned by `.github/workflows/windows.yml`. Pro is overlaid from a private repo in CI only. |
-| GPUI (Zed) | `6ceb6fe` | Pinned in `Cargo.toml` exactly as Oxyn pins it. |
+| UI kit (`crates/prime-ui*`) | in tree | Vendored into this repository since 2026-12-05. |
+| GPUI (Zed) | `6ceb6fe` | Pinned in `Cargo.toml`. |
 
 ## 0.2 Implementer rules (non-negotiable)
 
@@ -45,9 +45,7 @@ Every feature section has the same five parts:
    through `windows-sys`/`windows` crates or well-known Rust crates (`keyring`, `portable-pty`,
    `notify`, `git2` is acceptable only if you decide against shelling out to `git.exe`, see open
    decisions). PowerShell is fine for CI and packaging scripts only.
-3. **Never commit Oxyn Pro source.** Pro is overlaid into the git-ignored `vendor/oxyn` by
-   `.github/actions/oxyn/action.yml`. Do not copy Pro files into `src/`, do not vendor them, do
-   not paste them into fixtures or docs. Backend crates must not depend on Oxyn at all.
+3. **UI components live in `crates/prime-ui*`.** Backend crates must not depend on them at all.
 4. **Windows CI gates every PR.** `.github/workflows/windows.yml` must stay green: `cargo build
    --locked`, `cargo test --locked`, the screenshot steps and the release build. New backend
    crates add their own `cargo test -p <crate>` and must pass on `windows-latest` with no network
@@ -56,7 +54,7 @@ Every feature section has the same five parts:
    service `Prime Agent Desktop`). Never in files, logs, command lines, crash reports, fixtures,
    the app MCP server or settings undo history.
 6. **Keep the GPUI-free split.** Backend logic goes in a new crate `crates/pad-core` with no GPUI
-   or Oxyn dependency. Views call it; it never calls views.
+   or the kit dependency. Views call it; it never calls views.
 
 # 1. Architecture
 
@@ -941,7 +939,7 @@ pattern; network allowed in this one job only).
 
 **Current state.** `windows.yml` builds, screenshots, tests and uploads a release exe per push
 (`.github/workflows/windows.yml`). `ci/release-v1` adds `release.yml` (tag `vX.Y.Z` must equal
-`Cargo.toml` version; Oxyn Pro required; release build; Inno Setup; `packaging/package.ps1`
+`Cargo.toml` version; release build; Inno Setup; `packaging/package.ps1`
 downloads Prime Agent 0.10.7 win32-x64 and uv 0.13.12 at pinned SHA-256s into `prime-agent\` and
 `uv\`; zip, `PrimeAgentDesktop-Setup-x64.exe` (per-user, `PrivilegesRequired=lowest`) and
 `SHA256SUMS.txt`; two smokes: bundled engine answers `initialize`, app stays up 10 s; publish on
@@ -956,8 +954,7 @@ tag). Branch pushes to `ci/release-*` do dry runs only.
 3. Code signing (Authenticode) for the exe and installer once a certificate exists (decision D1);
    until then, publish SHA256SUMS and say "unsigned" in the release notes.
 4. Licences: ship `NOTICE.txt` with Prime Agent's `LICENSE` and `THIRD-PARTY-NOTICES.txt` and uv's
-   licences (already checked by `package.ps1:59-60`). Oxyn Pro binaries are compiled in, its source
-   is never shipped or committed.
+   licences (already checked by `package.ps1:59-60`).
 5. Updates: v1 checks GitHub Releases `latest` on start (opt-out setting) and links to the
    download; no silent self-update.
 
@@ -1157,6 +1154,4 @@ loopback MCP server; they run single-threaded and clean up their temp targets.
 - Nothing shown about a run is synthesised (rule 1); new events cite the ACP frame they come from.
 - No secret in files, logs, command lines, fixtures or MCP responses; a test proves it where the
   feature touches keys.
-- `cargo build --locked`, `cargo test --locked` and the screenshot steps pass on `windows-latest`;
-  free-set Oxyn build passes when the Pro token is absent (pull requests), Pro build passes on push.
-- No Oxyn Pro source added anywhere in the repository.
+- `cargo build --locked`, `cargo test --locked` and the screenshot steps pass on `windows-latest`.

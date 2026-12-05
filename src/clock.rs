@@ -1,8 +1,8 @@
-//! One monotonic millisecond clock for the run, the epoch Oxyn's `ClockMs` values use here.
+//! One monotonic millisecond clock for the run, the epoch the kit's `ClockMs` values use here.
 
 use std::{sync::OnceLock, time::Instant};
 
-use oxyn_core::ClockMs;
+use prime_ui_core::ClockMs;
 
 fn start() -> Instant {
     static START: OnceLock<Instant> = OnceLock::new();
@@ -14,7 +14,7 @@ pub fn now_ms() -> u64 {
     start().elapsed().as_millis() as u64
 }
 
-/// The same instant as Oxyn's clock type.
+/// The same instant as the kit's clock type.
 pub fn now() -> ClockMs {
     ClockMs(now_ms())
 }
