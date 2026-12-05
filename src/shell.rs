@@ -112,8 +112,10 @@ const PLUS_MENU_W: f32 = 264.;
 const GOOEY_START: f32 = 30.;
 /// The effort row in the model popover.
 const EFFORT_ROW_H: f32 = 36.;
-/// One stop of the effort selector's track.
+/// One stop of the effort selector's track, at most; with more stops they share
+/// `EFFORT_TRACK_MAX` so the track fits the model popover beside its label.
 const EFFORT_SEG_W: f32 = 56.;
+const EFFORT_TRACK_MAX: f32 = 200.;
 /// The context menu, its submenu and Delete's confirmation.
 const CTX_MENU_W: f32 = 232.;
 const CTX_SUB_W: f32 = 204.;
@@ -1830,7 +1832,8 @@ impl Shell {
     /// agent's answer, else the current one).
     fn effort_track(&self) -> Option<(effort::Track, usize)> {
         let option = self.session().pickers.effort()?;
-        let track = effort::Track { count: option.options.len(), seg: EFFORT_SEG_W };
+        let count = option.options.len();
+        let track = effort::Track { count, seg: (EFFORT_TRACK_MAX / count.max(1) as f32).min(EFFORT_SEG_W) };
         let current = option.options.iter().position(|(value, _)| *value == option.current).unwrap_or(0);
         Some((track, self.effort_pending.filter(|&i| i < track.count).unwrap_or(current)))
     }
