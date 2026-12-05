@@ -88,7 +88,8 @@ impl Glide {
     /// Where `key`'s row was last painted (window coordinates).
     pub fn bounds(&self, key: &str) -> Option<Bounds<Pixels>> {
         let inner = self.0.borrow();
-        inner.rows.get(key).or_else(|| inner.previous.get(key)).copied()
+        let key = SharedString::from(key.to_owned());
+        inner.rows.get(&key).or_else(|| inner.previous.get(&key)).copied()
     }
 
     /// For a row's `on_hover`.
