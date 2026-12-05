@@ -112,6 +112,20 @@ jobs:
       - name: Screenshot (Settings > General, update ready)
         run: pwsh -File scripts/ci-screenshot.ps1 -Update ready -Open settings:general -Out screenshot-settings-updates.png
         shell: pwsh
+      # Motion and menus (M11): Settings open, the effort selector, a thread's row menu with its
+      # Copy submenu, and a project row's right-click menu.
+      - name: Screenshot (Settings open, Appearance with Reduce motion)
+        run: pwsh -File scripts/ci-screenshot.ps1 -Open settings:appearance -Out screenshot-m11-settings-open.png
+        shell: pwsh
+      - name: Screenshot (effort selector in the model popover, replay)
+        run: pwsh -File scripts/ci-screenshot.ps1 -Open composer:model -Replay tests/fixtures/acp/models.jsonl -Out screenshot-m11-effort.png
+        shell: pwsh
+      - name: Screenshot (thread row menu with Copy submenu, replay)
+        run: pwsh -File scripts/ci-screenshot.ps1 -Open rowmenu:copy -Replay tests/fixtures/acp/models.jsonl -Out screenshot-m11-row-menu.png
+        shell: pwsh
+      - name: Screenshot (project row right-click menu)
+        run: pwsh -File scripts/ci-screenshot.ps1 -Open projectmenu -Out screenshot-m11-project-menu.png
+        shell: pwsh
       - name: Upload screenshot
         if: always()
         uses: actions/upload-artifact@v4

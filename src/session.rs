@@ -6,7 +6,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::{conversation::Turn, pane_tabs::PaneTabs};
+use crate::{conversation::Turn, pane_tabs::PaneTabs, threads::Meta};
 
 #[derive(Serialize, Deserialize)]
 pub struct History {
@@ -17,6 +17,9 @@ pub struct History {
     /// The right pane's tabs for this session (files from before tabs get the default).
     #[serde(default)]
     pub pane: PaneTabs,
+    /// The sidebar's name, pin, archive and unread marks (src/threads.rs).
+    #[serde(default)]
+    pub meta: Meta,
 }
 
 impl History {
@@ -31,6 +34,7 @@ impl History {
             resume: None,
             turns: Vec::new(),
             pane: PaneTabs::default(),
+            meta: Meta::default(),
         }
     }
 
@@ -67,6 +71,7 @@ impl History {
             resume: &'a Option<String>,
             turns: &'a [Turn],
             pane: &'a PaneTabs,
+            meta: &'a Meta,
         }
         let dir = directory()?;
         fs::create_dir_all(&dir)?;
@@ -78,9 +83,20 @@ impl History {
             resume: &self.resume,
             turns,
             pane: &self.pane,
+            meta: &self.meta,
         })?;
         fs::write(&temporary, data)?;
         fs::rename(temporary, target)
+    }
+}
+
+impl History {
+    /// Deletes this session's history file (nothing to do when it was never saved).
+    pub fn delete(&self) -> io::Result<()> {
+        match fs::remove_file(directory()?.join(format!("{}.json", self.key))) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
     }
 }
 

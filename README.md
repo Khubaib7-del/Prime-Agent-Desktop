@@ -92,6 +92,19 @@ The portable zip checks too, but its update installs the per-user installed vers
   sessions under their project folders. New session (Ctrl+N), collapsible sidebar (Ctrl+B).
   Settled sessions are saved under `%LOCALAPPDATA%\Prime Agent Desktop\sessions` and resume
   through ACP `session/load`.
+- **Thread menu.** Hover a session for its ⋯ button, or right-click it: Rename (inline), Pin /
+  Unpin (a Pinned section at the top), Mark as unread, Open in File Explorer, Copy › (Session ID,
+  Working directory, the transcript as Markdown), Archive (a collapsed Archived section at the
+  bottom, with Unarchive), and Delete, which asks first. Names and marks are saved with the
+  session. Right-click a project folder for New session here, Open in File Explorer, Copy path
+  and Collapse. Menus open submenus on hover (a short intent delay, and a safe triangle so a
+  diagonal move toward the submenu keeps it open), on click or with →; ↑↓ Enter Esc work too.
+  See [docs/motion-and-menus.md](docs/motion-and-menus.md).
+- **Motion.** Settings opens with a fade, a short rise and a 0.98 to 1 scale (200 ms) and closes
+  faster (150 ms); the sidebar gear turns a quarter on hover. In every menu, picker and list the
+  hover and selected background glides between rows. The effort control's thumb slides to the
+  chosen level, can be dragged (it snaps to the nearest level) and steps with ← →. Settings ›
+  Appearance › Reduce motion holds all of it still (Windows' "Show animations" does too).
 - **Composer.** Multi-line input that grows from 2 to 8 lines, Enter to send, Shift+Enter for a
   new line, ↑ to recall earlier prompts. One row of controls under the text: on the left `+`
   (add files or photos, mention a file or folder, new session in a folder; the menu opens with a
@@ -278,7 +291,11 @@ src/
   session.rs       saved sessions
   workspace.rs     attachments and Git changes
   theme.rs         Prime dark and light in design-token terms
-  motion.rs        reduced-motion setting and the menus' gooey opening
+  motion.rs        reduced motion (Windows and the app's switch), tweens, the gooey opening
+  glide.rs         the gliding hover / selected highlight menus and lists share
+  menu.rs          context menus: rows, hover intent, the submenu safe triangle (tested)
+  effort.rs        the effort selector's track, drag and snap (tested)
+  threads.rs       thread names, pin, archive, unread; sidebar sections; Markdown copy (tested)
   assets.rs        embedded icons and brand marks
 crates/
   prime-ui/        GPUI components (buttons, menus, tabs, markdown, inputs, brand marks)
