@@ -2,6 +2,7 @@
 # sizes its window, captures it to a PNG and closes the app.
 # -Open palette | mention[:query] | settings[:<page>[/<provider>]] | pane:<tab>[+wide][+menu]
 # | composer:plus | composer:model | attach:<path>,<path>[;<draft text>][#plus]
+# | rowmenu[:copy] (the active thread's row menu, with its Copy submenu) | projectmenu
 # sets PRIME_DESKTOP_OPEN so the command palette, the @ popover, a Settings page (general,
 # appearance, ..., providers, providers/openrouter), the right pane (on review / files /
 # subagents / context, wide, with its + menu open, subagent rows expanded), a composer menu, or

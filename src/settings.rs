@@ -31,6 +31,7 @@ use crate::{
     agent,
     assets::icon,
     brands, clock, crash,
+    glide::Glide,
     model_catalog::{self, Catalog, Category, Model, Source},
     motion,
     prefs::{Accent, ThemeChoice},
@@ -59,6 +60,8 @@ pub enum SettingsEvent {
     Accent(Accent),
     /// General: "Check for updates automatically" turned on or off.
     CheckUpdates(bool),
+    /// Appearance: "Reduce motion" turned on or off.
+    ReduceMotion(bool),
 }
 
 impl EventEmitter<SettingsEvent> for SettingsView {}
@@ -298,6 +301,8 @@ pub struct SettingsView {
     flipped: HashSet<(&'static str, Category)>,
     /// The app's updater (General > About).
     updater: Entity<Updater>,
+    /// The page list's gliding highlight (src/glide.rs).
+    nav_glide: Glide,
 }
 
 impl SettingsView {
@@ -359,6 +364,7 @@ impl SettingsView {
         window.focus(&focus, cx);
         let mut view = Self {
             updater,
+            nav_glide: Glide::new(),
             focus,
             palette,
             theme,
@@ -741,7 +747,15 @@ impl SettingsView {
     fn nav(&self, cx: &Context<Self>) -> Div {
         let p = self.palette;
         let query = self.nav_search.read(cx).text().trim().to_lowercase();
-        let mut groups = div().flex().flex_col().gap(px(1.));
+        let glide = &self.nav_glide;
+        glide.select(Some(format!("page-{}", self.page.key()).into()));
+        let mut groups = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .gap(px(1.))
+            .child(glide.origin())
+            .child(glide.layer(p.hover, p.raised, radius::ROW));
         for (group, pages) in Page::GROUPS {
             let shown: Vec<Page> = pages
                 .iter()
@@ -767,9 +781,14 @@ impl SettingsView {
             );
             for page in shown {
                 let active = self.page == page;
+                let key: gpui::SharedString = format!("page-{}", page.key()).into();
+                let lit = active || glide.is_hovered(&key);
                 groups = groups.child(
                     div()
-                        .id(ElementId::Name(format!("page-{}", page.key()).into()))
+                        .id(ElementId::Name(key.clone()))
+                        .relative()
+                        .child(glide.row(key.clone()))
+                        .on_hover(glide.hover_listener(key))
                         // MiniMax's dense page list: all fifteen pages fit a 720 px window.
                         .h(px(30.))
                         .px(px(10.))
@@ -778,11 +797,9 @@ impl SettingsView {
                         .items_center()
                         .gap(px(10.))
                         .rounded(px(radius::ROW))
-                        .text_color(if active { p.fg } else { p.muted })
-                        .when(active, |row| row.bg(p.raised))
-                        .when(!active, |row| row.hover(|row| row.bg(p.hover).text_color(p.fg)))
+                        .text_color(if lit { p.fg } else { p.muted })
                         .cursor_pointer()
-                        .child(icon(page.icon(), 16., if active { p.fg } else { p.muted }))
+                        .child(icon(page.icon(), 16., if lit { p.fg } else { p.muted }))
                         .child(div().flex_1().min_w_0().truncate().child(page.label()))
                         .on_click(cx.listener(move |view, _, _, cx| view.go(page, cx))),
                 );
@@ -1231,13 +1248,22 @@ impl SettingsView {
                         .child(if current { backdrop.label.to_owned() } else { format!("{} · Soon", backdrop.label) }),
                 )
         }));
-        // Display comfort: The kit's switches. Reduce motion is real (it follows Windows' "Show
-        // animations" setting); the rest are not built yet.
-        let reduced = motion::reduced();
+        // Display comfort: The kit's switches. Reduce motion is real: a switch of the app's own,
+        // on by itself while Windows' "Show animations" is off; the rest are not built yet.
         let mut comfort = card(p);
         for (i, (key, label, what)) in prime_ui_core::kit::themefid::comfort_opts().into_iter().enumerate() {
             let control = if key == "motion" {
-                value_text(p, if reduced { "On · follows Windows" } else { "Off · follows Windows" }).into_any_element()
+                if motion::system_reduced() {
+                    value_text(p, "On · Windows animations are off").into_any_element()
+                } else {
+                    let on = motion::user_reduced();
+                    switch(p, "reduce-motion".into(), on)
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(SettingsEvent::ReduceMotion(!on));
+                            cx.notify();
+                        }))
+                        .into_any_element()
+                }
             } else {
                 soon()
             };
