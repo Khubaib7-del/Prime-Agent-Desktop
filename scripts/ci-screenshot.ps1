@@ -1,7 +1,7 @@
 # Launches the built app with no Prime Agent binary (the shell opens in its idle, empty state),
 # sizes its window, captures it to a PNG and closes the app.
 # -Open palette | mention[:query] | settings[:<page>[/<provider>]] | pane:<tab>[+wide][+menu]
-# | composer:plus | composer:model | attach:<path>,<path>[;<draft text>]
+# | composer:plus | composer:model | attach:<path>,<path>[;<draft text>][#plus]
 # sets PRIME_DESKTOP_OPEN so the command palette, the @ popover, a Settings page (general,
 # appearance, ..., providers, providers/openrouter), the right pane (on review / files /
 # subagents / context, wide, with its + menu open, subagent rows expanded), a composer menu, or

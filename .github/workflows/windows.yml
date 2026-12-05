@@ -47,8 +47,13 @@ jobs:
       - name: Screenshot (model and effort popover, replay)
         run: pwsh -File scripts/ci-screenshot.ps1 -Open composer:model -Replay tests/fixtures/acp/models.jsonl -Out screenshot-composer-model.png
         shell: pwsh
-      - name: Screenshot (attachment strip)
-        run: pwsh -File scripts/ci-screenshot.ps1 -Open "attach:README.md,docs/screenshots/empty-state.png,src/strip.rs;Compare the limits with https://docs.subq.ai/v1/models" -Out screenshot-composer-attachments.png
+      # Real files of several kinds (tests/fixtures/attachments): spreadsheet (CSV), markdown,
+      # Python, JSON, Rust, a picture, plus a link typed in the draft.
+      - name: Screenshot (attachment strip, several file types)
+        run: pwsh -File scripts/ci-screenshot.ps1 -Open "attach:tests/fixtures/attachments/q3-revenue-forecast-by-region.csv,tests/fixtures/attachments/meeting-notes.md,tests/fixtures/attachments/train_model.py,tests/fixtures/attachments/package.json,src/strip.rs,docs/screenshots/empty-state.png;Compare the limits with https://docs.subq.ai/v1/models" -Out screenshot-composer-attachments.png
+        shell: pwsh
+      - name: Screenshot (+ menu open over the attachment strip)
+        run: pwsh -File scripts/ci-screenshot.ps1 -Open "attach:tests/fixtures/attachments/q3-revenue-forecast-by-region.csv,src/strip.rs,docs/screenshots/empty-state.png;Summarise these#plus" -Out screenshot-composer-plus-attachments.png
         shell: pwsh
       - name: Screenshot (approval card, replay)
         run: pwsh -File scripts/ci-screenshot.ps1 -Replay tests/fixtures/acp/approvals.jsonl -Out screenshot-approval-replay.png

@@ -58,9 +58,16 @@ your PC". Choose **More info → Run anyway**.
   (add files or photos, mention a file or folder, new session in a folder; the menu opens with a
   gooey drop that settles 8 px clear of the composer) and `@`; on the right one model pill (the
   maker's logo and the model) that opens the model list and the effort control together, a small
-  context ring that opens the Context tab, and Send / Stop (Esc also stops). Attached files and
-  links typed in the message show in a strip above the text only when there are any: images as
-  thumbnails, other files with a type badge and size, links as host and path (not fetched).
+  context ring that opens the Context tab, and Send / Stop (Esc also stops). Every popover a
+  button opens (`+`, the model pill, the right pane's `+`) behaves the same way: a click opens
+  it, a second click on the same button closes it, a click anywhere else closes it without
+  reopening it, Esc closes it, and opening one closes any other (src/popover.rs, tested).
+  Attached files and links typed in the message show in a strip above the text only when there
+  are any: images as thumbnails, other files with their kind's icon (PDF, spreadsheet, document,
+  slides, code coloured by language, archive, audio, video, text, other), a coloured type badge
+  and the size, the name shortened in the middle so the extension stays; the remove button shows
+  on hover. Links show a globe, the host and the path (not fetched). The UI shows no inline
+  keyboard hints: every shortcut is listed in Settings › Keyboard shortcuts.
   Dragging files over the composer shows the drop target with the limits (UTF-8 text up to
   256 KB and images up to 5 MB, as the agent's prompt capabilities allow). See
   [docs/composer.md](docs/composer.md).
@@ -82,7 +89,8 @@ your PC". Choose **More info → Run anyway**.
   groups with a settings search: General (language, motion, app data and crash log, version),
   Appearance (Light / Dark / System theme and the accent colour, saved in `app.json`; System
   follows Windows' app mode live; Oxyn's other themes, density, backgrounds and most display
-  comfort switches are listed as coming), Keyboard shortcuts, Providers and Connection (where Prime Agent is found, the agent
+  comfort switches are listed as coming), Keyboard shortcuts (every shortcut, grouped: app,
+  composer, palette and pickers), Providers and Connection (where Prime Agent is found, the agent
   folder, models.json) are wired; Voice, Personalization, Browser, Plugins, Skills, MCP, Agents,
   Hooks, Usage and Account say plainly that they are coming and show nothing pretend.
 - **Providers and models.** SubQ, Prime Inference, OpenAI, Anthropic, OpenRouter and a custom
@@ -237,6 +245,7 @@ src/
   prefs.rs         app.json: the theme choice and the accent
   caption.rs       the window's own minimise / maximise / close
   glass.rs         popover surface (flat, 1 px border) and placement
+  popover.rs       the open / close state machine every button popover shares (tested)
   subagents.rs     the Subagents pane's state, reduced from Prime Agent's ACP frames (tested)
   session.rs       saved sessions
   workspace.rs     attachments and Git changes
