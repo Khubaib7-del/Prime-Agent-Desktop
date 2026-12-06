@@ -52,7 +52,11 @@ your PC". Choose **More info → Run anyway**.
 
 Screenshots from Windows CI, 2026-12-05 (v1.2.0).
 
-## Highlights (v1.3.0, released 2026-12-05)
+## Highlights (v1.3.1, released 2026-12-06)
+
+- **Tool-call reliability** (new in 1.3.1): fixes pre-epoch timestamps on bundled Prime Agent
+  runtime files that broke `uv` in positive UTC offsets, shows real tool errors inline instead of
+  generic text, and adds a **Retry** button on failed turns.
 
 - **Motion and menus** (new in 1.3.0): Settings opens and closes with motion, a gliding highlight in
   lists and menus, a draggable effort slider, hover submenus, right-click menus on projects, and a
