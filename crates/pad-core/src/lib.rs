@@ -9,6 +9,7 @@ pub mod approval;
 pub mod config;
 pub mod context_info;
 pub mod crash;
+pub mod doctor;
 pub mod mention;
 pub mod model_catalog;
 pub mod secret;

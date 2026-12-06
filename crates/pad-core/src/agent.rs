@@ -538,6 +538,98 @@ fn command_with_inputs(
     command
 }
 
+const STDERR_RING_BYTES: usize = 65_536;
+
+/// Byte-bounded ring buffer storing sanitized ACP child stderr lines (64 KB cap).
+#[derive(Debug)]
+pub struct StderrRing {
+    max_bytes: usize,
+    total_bytes: usize,
+    lines: VecDeque<String>,
+}
+
+impl Default for StderrRing {
+    fn default() -> Self {
+        Self::with_capacity(STDERR_RING_BYTES)
+    }
+}
+
+impl StderrRing {
+    pub fn with_capacity(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            total_bytes: 0,
+            lines: VecDeque::new(),
+        }
+    }
+
+    pub fn push_line(&mut self, raw: &str, secrets: &[&Secret]) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || self.max_bytes == 0 {
+            return;
+        }
+        let exact_redacted = crate::secret::redact(trimmed, secrets);
+        let mut safe = sanitize_stderr_line(&exact_redacted);
+        if safe.is_empty() {
+            return;
+        }
+        if safe.len() > self.max_bytes {
+            let mut cut = safe.len() - self.max_bytes;
+            while !safe.is_char_boundary(cut) {
+                cut += 1;
+            }
+            safe = safe[cut..].to_owned();
+        }
+        let add_bytes = safe.len() + usize::from(!self.lines.is_empty());
+        while self.total_bytes + add_bytes > self.max_bytes {
+            let Some(oldest) = self.lines.pop_front() else {
+                self.total_bytes = 0;
+                break;
+            };
+            let drop_bytes = oldest.len() + usize::from(!self.lines.is_empty());
+            self.total_bytes = self.total_bytes.saturating_sub(drop_bytes);
+        }
+        let sep = usize::from(!self.lines.is_empty());
+        self.total_bytes += safe.len() + sep;
+        self.lines.push_back(safe);
+    }
+
+    pub fn last_line(&self) -> Option<&str> {
+        self.lines.back().map(String::as_str)
+    }
+
+    pub fn tail_excerpt(&self, max_bytes: usize) -> String {
+        if self.lines.is_empty() || max_bytes == 0 {
+            return String::new();
+        }
+        let mut selected = Vec::new();
+        let mut used = 0usize;
+        for line in self.lines.iter().rev() {
+            let extra = line.len() + usize::from(!selected.is_empty());
+            if used + extra > max_bytes && !selected.is_empty() {
+                break;
+            }
+            if line.len() > max_bytes && selected.is_empty() {
+                let mut start = line.len() - max_bytes;
+                while !line.is_char_boundary(start) {
+                    start += 1;
+                }
+                selected.push(&line[start..]);
+                break;
+            }
+            selected.push(line.as_str());
+            used += extra;
+        }
+        selected.reverse();
+        selected.join("\n")
+    }
+
+    #[cfg(test)]
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+}
+
 fn run(
     cwd: &Path,
     resume: Option<String>,
@@ -558,7 +650,8 @@ fn run(
     );
     let mut command = command_with_engine(engine_path, cwd, &env);
     let spawned = command.spawn();
-    // The keys now live only in the child; drop (wipe) this side's copies.
+    let stderr_secrets: Vec<Secret> = env.iter().map(|(_, s)| s.clone()).collect();
+    // The keys now live only in the child (and briefly in the stderr redactor); drop this side's command.
     drop(command);
     drop(env);
     let mut engine = Engine(spawned.map_err(|error| {
@@ -571,26 +664,23 @@ fn run(
     let mut input = engine.0.stdin.take().expect("piped stdin");
     let output = engine.0.stdout.take().expect("piped stdout");
     let stderr = engine.0.stderr.take();
-    let stderr_tail = Arc::new(Mutex::new(VecDeque::<String>::new()));
+    let stderr_tail = Arc::new(Mutex::new(StderrRing::default()));
     if let Some(stderr) = stderr {
         let tail = stderr_tail.clone();
         let _ = thread::Builder::new()
             .name("prime-agent-acp-stderr".into())
             .spawn(move || {
+                let refs: Vec<&Secret> = stderr_secrets.iter().collect();
                 for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    let safe = sanitize_stderr_line(trimmed);
-                    if let Ok(mut buf) = tail.lock() {
-                        if buf.len() >= 8 {
-                            buf.pop_front();
-                        }
-                        buf.push_back(safe);
+                    if let Ok(mut ring) = tail.lock() {
+                        ring.push_line(&line, &refs);
                     }
                 }
+                drop(refs);
+                drop(stderr_secrets);
             });
+    } else {
+        drop(stderr_secrets);
     }
     let commands = commands.clone();
     thread::Builder::new()
@@ -660,11 +750,16 @@ fn run(
             }
             Message::Closed => {
                 let status = engine.0.try_wait().ok().flatten().and_then(|s| s.code());
-                let detail = stderr_tail
+                let (detail, full_tail) = stderr_tail
                     .lock()
                     .ok()
-                    .and_then(|buf| buf.back().cloned())
-                    .filter(|s| !s.is_empty());
+                    .map(|ring| {
+                        (
+                            ring.last_line().filter(|s| !s.is_empty()).map(str::to_owned),
+                            ring.tail_excerpt(4096),
+                        )
+                    })
+                    .unwrap_or((None, String::new()));
                 let msg = match (status, detail) {
                     (Some(code), Some(tail)) if code != 0 => {
                         format!("Prime Agent disconnected (exit {code}): {tail}")
@@ -675,6 +770,9 @@ fn run(
                     (_, Some(tail)) => format!("Prime Agent disconnected: {tail}"),
                     _ => "Prime Agent disconnected.".to_owned(),
                 };
+                if !full_tail.is_empty() {
+                    crate::crash::append(&format!("{msg}\n{full_tail}"));
+                }
                 for orphan in open_tools.drain_orphans("failed", &msg) {
                     let _ = emit(Event::Tool(orphan));
                 }
@@ -1026,18 +1124,29 @@ fn extract_tool_output(value: &Value) -> String {
 
 /// Masks common key/bearer-token patterns in child stderr before surfacing diagnostics.
 fn sanitize_stderr_line(line: &str) -> String {
-    let mut out = String::with_capacity(line.len().min(240));
+    let mut out = String::with_capacity(line.len().min(512));
+    let mut redact_next = false;
     for word in line.split_whitespace() {
         if !out.is_empty() {
             out.push(' ');
         }
         let lower = word.to_ascii_lowercase();
-        if lower.starts_with("sk-") || lower.starts_with("bearer ") || word.contains("API_KEY=") {
+        if redact_next {
+            out.push_str("[redacted]");
+            redact_next = false;
+        } else if lower == "bearer" {
+            out.push_str(word);
+            redact_next = true;
+        } else if lower.starts_with("sk-")
+            || lower.contains("api_key=")
+            || lower.contains("token=")
+            || lower.contains("secret=")
+        {
             out.push_str("[redacted]");
         } else {
             out.push_str(word);
         }
-        if out.chars().count() >= 220 {
+        if out.chars().count() >= 512 {
             out.push('…');
             break;
         }
@@ -1318,6 +1427,36 @@ mod tests {
         assert_eq!(orphans[0].status.as_deref(), Some("failed"));
         assert_eq!(orphans[0].output, "disconnected");
         assert!(tracker.drain_orphans("failed", "again").is_empty());
+    }
+
+    #[test]
+    fn stderr_ring_caps_at_64kb_and_drops_oldest() {
+        let mut ring = StderrRing::default();
+        let line = "x".repeat(400);
+        for i in 0..300 {
+            ring.push_line(&format!("line-{i:03} {line}"), &[]);
+        }
+        assert!(ring.total_bytes() <= STDERR_RING_BYTES);
+        let tail = ring.tail_excerpt(STDERR_RING_BYTES);
+        assert!(tail.contains("line-299"));
+        assert!(!tail.contains("line-000"));
+        assert!(ring.last_line().is_some_and(|l| l.starts_with("line-299")));
+    }
+
+    #[test]
+    fn stderr_ring_redacts_exact_secrets_and_bearer_tokens() {
+        let mut ring = StderrRing::default();
+        let s = Secret::parse("custom-secret-value-98765").unwrap();
+        ring.push_line(
+            "auth failed Authorization: Bearer supersecrettoken sk-abc123 MY_API_KEY=xyz key=custom-secret-value-98765",
+            &[&s],
+        );
+        let out = ring.last_line().unwrap();
+        assert!(!out.contains("supersecrettoken"));
+        assert!(!out.contains("sk-abc123"));
+        assert!(!out.contains("xyz"));
+        assert!(!out.contains(s.expose()));
+        assert!(out.contains("[redacted]"));
     }
 
     #[test]
