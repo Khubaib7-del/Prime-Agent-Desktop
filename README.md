@@ -52,9 +52,15 @@ your PC". Choose **More info → Run anyway**.
 
 Screenshots from Windows CI, 2026-12-05 (v1.2.0).
 
-## Highlights (v1.3.1, released 2026-12-06)
+## Highlights (v1.3.2, released 2026-12-07)
 
-- **Tool-call reliability** (new in 1.3.1): fixes pre-epoch timestamps on bundled Prime Agent
+- **Kernel & daemon reliability** (new in 1.3.2): extracts the GPUI-free `crates/pad-core`
+  backend, bootstraps bundled `uv.exe` to `~/.local/bin/uv.exe` when missing from `PATH` so
+  detached `prime-agent` daemon workers find it cleanly, repairs pre-epoch timestamps in both
+  `prime-agent-runtime/` and built-in `skills/`, adds `.cmd` launcher fallback and orphan tool
+  closure, captures a 64 KB redacted stderr ring on disconnects, and adds **Settings › Connection ›
+  Check tools / Repair kernel**.
+- **Tool-call reliability** (1.3.1): fixes pre-epoch timestamps on bundled Prime Agent
   runtime files that broke `uv` in positive UTC offsets, shows real tool errors inline instead of
   generic text, and adds a **Retry** button on failed turns.
 
