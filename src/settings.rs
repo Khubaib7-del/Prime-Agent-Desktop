@@ -30,7 +30,7 @@ use prime_ui::{ButtonEl, ImeEvent, ImeInput};
 use crate::{
     agent,
     assets::icon,
-    brands, clock, crash,
+    brands, clock, crash, doctor,
     glide::Glide,
     model_catalog::{self, Catalog, Category, Model, Source},
     motion,
@@ -303,6 +303,10 @@ pub struct SettingsView {
     updater: Entity<Updater>,
     /// The page list's gliding highlight (src/glide.rs).
     nav_glide: Glide,
+    /// Real local engine and Python kernel health check (Settings > Connection).
+    doctor_report: Option<doctor::DoctorReport>,
+    doctor_busy: bool,
+    doctor_note: Option<(bool, String)>,
 }
 
 impl SettingsView {
@@ -390,6 +394,9 @@ impl SettingsView {
             fetching: HashSet::new(),
             fetch_errors: HashMap::new(),
             flipped: HashSet::new(),
+            doctor_report: None,
+            doctor_busy: false,
+            doctor_note: None,
         };
         view.refresh_states();
         if let Some(id) = provider.and_then(providers::spec).map(|spec| spec.id) {
@@ -1358,6 +1365,63 @@ impl SettingsView {
 
     // ── Connection ──
 
+    fn run_doctor(&mut self, cx: &mut Context<Self>) {
+        if self.doctor_busy {
+            return;
+        }
+        self.doctor_busy = true;
+        self.doctor_note = None;
+        cx.notify();
+        cx.spawn(async move |view, cx| {
+            let report = cx.background_executor().spawn(async move { doctor::diagnose() }).await;
+            let _ = view.update(cx, |view, cx| {
+                view.doctor_busy = false;
+                view.doctor_note = Some((
+                    !report.needs_repair,
+                    if report.needs_repair {
+                        "Issues found below — click Repair kernel to fix them.".into()
+                    } else {
+                        "All engine and kernel checks passed.".into()
+                    },
+                ));
+                view.doctor_report = Some(report);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn repair_kernel(&mut self, cx: &mut Context<Self>) {
+        if self.doctor_busy {
+            return;
+        }
+        self.doctor_busy = true;
+        self.doctor_note = None;
+        cx.notify();
+        cx.spawn(async move |view, cx| {
+            let repaired = cx
+                .background_executor()
+                .spawn(async move { doctor::repair(false) })
+                .await;
+            let _ = view.update(cx, |view, cx| {
+                view.doctor_busy = false;
+                let summary = if repaired.actions.is_empty() {
+                    if repaired.doctor.needs_repair {
+                        "No automatic fix applied; see details below.".into()
+                    } else {
+                        "Everything is already healthy.".into()
+                    }
+                } else {
+                    repaired.actions.join(" ")
+                };
+                view.doctor_note = Some((!repaired.doctor.needs_repair, summary));
+                view.doctor_report = Some(repaired.doctor);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn connection_page(&self, cx: &Context<Self>) -> Div {
         let p = self.palette;
         let exe = agent::executable_path();
@@ -1420,6 +1484,48 @@ impl SettingsView {
                         div().into_any_element(),
                     )),
             )
+            .child(self.section("Engine & kernel tools"))
+            .child({
+                let summary = if self.doctor_busy {
+                    "Checking Prime Agent, uv, skills timestamps, and Python kernel…".to_owned()
+                } else if let Some((_, note)) = &self.doctor_note {
+                    note.clone()
+                } else {
+                    "Verify Prime Agent, uv, built-in skills timestamps, and the Python kernel.".to_owned()
+                };
+                let check_label = if self.doctor_busy { "Checking…" } else { "Check tools" };
+                let actions = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        self.button("check-tools".into(), check_label, ButtonVariant::Secondary)
+                            .on_click(cx.listener(|view, _, _, cx| view.run_doctor(cx))),
+                    )
+                    .child(
+                        self.button("repair-kernel".into(), "Repair kernel", ButtonVariant::Secondary)
+                            .on_click(cx.listener(|view, _, _, cx| view.repair_kernel(cx))),
+                    )
+                    .into_any_element();
+                let mut tools_card = card(p).child(setting_row(p, true, "Check tools", summary, actions));
+                if let Some(report) = &self.doctor_report {
+                    for item in &report.checks {
+                        let (dot, pill_label) = match item.status {
+                            doctor::CheckStatus::Ok => (p.success, "Ready"),
+                            doctor::CheckStatus::Warn => (p.warning, "Needs repair"),
+                            doctor::CheckStatus::Error => (p.danger, "Missing"),
+                        };
+                        tools_card = tools_card.child(setting_row(
+                            p,
+                            false,
+                            item.label,
+                            item.detail.clone(),
+                            status_pill(p, dot, pill_label).into_any_element(),
+                        ));
+                    }
+                }
+                tools_card
+            })
             .child(self.section("Remote"))
             .child(card(p).child(setting_row(
                 p,
