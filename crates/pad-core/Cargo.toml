@@ -1,7 +1,7 @@
 [package]
 name = "pad-core"
 description = "UI-free backend core for Prime Agent Desktop: ACP client, engine/kernel diagnostics, approvals, config, context, secrets, subagents, mentions and workspace helpers."
-version = "1.3.1"
+version = "1.3.2"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
