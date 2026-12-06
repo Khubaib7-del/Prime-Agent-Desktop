@@ -136,6 +136,8 @@ jobs:
           name: screenshot
           path: screenshot*.png
           if-no-files-found: warn
+      - name: Backend tests (pad-core)
+        run: cargo test --locked -p pad-core
       - name: Test
         run: cargo test --locked
       # The downloadable exe is a release build: gpui_windows debug builds compile their

@@ -1065,7 +1065,7 @@ mod tests {
 
     #[test]
     fn every_replay_fixture_parses() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/acp");
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/acp");
         let mut permissions = 0;
         for entry in std::fs::read_dir(&dir).unwrap() {
             let text = std::fs::read_to_string(entry.unwrap().path()).unwrap();

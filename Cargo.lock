@@ -3143,6 +3143,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "pad-core"
+version = "1.3.1"
+dependencies = [
+ "async-channel",
+ "base64",
+ "keyring",
+ "prime-ui-core",
+ "serde",
+ "serde_json",
+ "url",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "parking"
 version = "2.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3385,6 +3399,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "keyring",
+ "pad-core",
  "prime-ui",
  "prime-ui-core",
  "prime-ui-tokens",
