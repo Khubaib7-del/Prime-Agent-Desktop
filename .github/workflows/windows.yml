@@ -52,6 +52,9 @@ jobs:
       - name: Screenshot (approval card, replay)
         run: pwsh -File scripts/ci-screenshot.ps1 -Replay tests/fixtures/acp/approvals.jsonl -Out screenshot-approval-replay.png
         shell: pwsh
+      - name: Screenshot (tool error with real error text and Retry, replay)
+        run: pwsh -File scripts/ci-screenshot.ps1 -Replay tests/fixtures/acp/tool-error.jsonl -Out screenshot-tool-error.png
+        shell: pwsh
       - name: Screenshot (Context tab)
         run: pwsh -File scripts/ci-screenshot.ps1 -Open pane:context -Out screenshot-context.png
         shell: pwsh

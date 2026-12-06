@@ -115,6 +115,35 @@ impl Tool {
     pub fn live(&self) -> bool {
         matches!(self.status.as_str(), "pending" | "in_progress")
     }
+
+    pub fn failed(&self) -> bool {
+        matches!(self.status.as_str(), "failed" | "error")
+    }
+}
+
+/// Concise single-line summary of a failed tool's output for the inline error pill; the full
+/// output stays intact in `Tool::output` and shows when the row is expanded.
+pub fn tool_error_summary(output: &str) -> Option<String> {
+    let mut lines = output
+        .lines()
+        .map(|l| l.trim().replace(r"\\?\", ""))
+        .filter(|l| !l.is_empty());
+    let first = lines.next()?;
+    let cause = lines.find(|l| {
+        let lower = l.to_ascii_lowercase();
+        lower.starts_with("cause:") || lower.starts_with("error:")
+    });
+    let combined = match cause {
+        Some(c) if !first.contains(&c) => format!("{c} · {first}"),
+        _ => first,
+    };
+    let max = 240;
+    if combined.chars().count() <= max {
+        Some(combined)
+    } else {
+        let head: String = combined.chars().take(max.saturating_sub(1)).collect();
+        Some(format!("{head}…"))
+    }
 }
 
 impl Conversation {
@@ -570,5 +599,42 @@ mod tests {
         assert!(matches!(&turn.steps[0], Step::Text(a) if a.text == "a" && a.doc.blocks().count() == 1));
         let saved = serde_json::to_value(&turn).unwrap();
         assert_eq!(saved["steps"][0], json!({"Text":"a"}), "answers are stored as plain strings");
+    }
+
+    #[test]
+    fn tool_error_summary_picks_cause_and_caps_cleanly() {
+        assert_eq!(tool_error_summary("   \n  "), None);
+        assert_eq!(
+            tool_error_summary("kernel failed\ncause: SystemTime must be later than UNIX_EPOCH").as_deref(),
+            Some("cause: SystemTime must be later than UNIX_EPOCH · kernel failed")
+        );
+        let long = "x".repeat(300);
+        let capped = tool_error_summary(&long).unwrap();
+        assert_eq!(capped.chars().count(), 240);
+        assert!(capped.ends_with('…'));
+    }
+
+    #[test]
+    fn tool_error_fixture_preserves_real_error_text() {
+        let fixture = include_str!("../tests/fixtures/acp/tool-error.jsonl");
+        let mut conversation = Conversation::default();
+        conversation.submit("write Python code for Johnson's algorithm".into(), vec![], false);
+        for frame in crate::agent::fixture_frames(fixture) {
+            for event in crate::agent::replay_events(&frame) {
+                conversation.apply(event);
+            }
+        }
+        let turn = &conversation.turns[0];
+        assert!(!conversation.busy);
+        assert_eq!(turn.outcome, None);
+        let Step::Tool(tool) = &turn.steps[0] else {
+            panic!("expected tool step first");
+        };
+        assert!(tool.failed());
+        assert_eq!(tool.title, "Python cell");
+        assert!(tool.output.contains("SystemTime must be later than UNIX_EPOCH"));
+        let summary = tool_error_summary(&tool.output).unwrap();
+        assert!(summary.contains("kernel startup failed"));
+        assert!(summary.contains("SystemTime must be later than UNIX_EPOCH"));
     }
 }

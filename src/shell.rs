@@ -36,7 +36,7 @@ use crate::{
     caption, clock,
     config::{Pickers, split_provider},
     context_info::{self, Ledger},
-    conversation::{Conversation, Step, Tool, groups, summary},
+    conversation::{Conversation, Step, Tool, groups, summary, tool_error_summary},
     input::{PopupKey, PromptEvent, PromptInput},
     flight::{Flight, Pose},
     effort, glass, markdown,
@@ -945,6 +945,69 @@ impl Shell {
         }
     }
 
+    fn ensure_connected(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
+        if self.connect(index, cx) {
+            return true;
+        }
+        let session = &mut self.sessions[index];
+        if let Connection::Failed(message) = &session.connection {
+            session.status = Some(message.clone());
+        }
+        cx.notify();
+        false
+    }
+
+    fn toggle_tool_expanded(&mut self, turn: usize, index: usize, cx: &mut Context<Self>) {
+        let session = &mut self.sessions[self.active];
+        if let Some(Step::Tool(tool)) = session
+            .conversation
+            .turns
+            .get_mut(turn)
+            .and_then(|t| t.steps.get_mut(index))
+        {
+            tool.expanded = !tool.expanded;
+        }
+        self.remeasure(turn);
+        cx.notify();
+    }
+
+    fn dispatch_prompt(
+        &mut self,
+        index: usize,
+        prompt: String,
+        names: Vec<String>,
+        content: Vec<serde_json::Value>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.ensure_connected(index, cx) {
+            return false;
+        }
+        let session = &mut self.sessions[index];
+        let connecting = session.connection != Connection::Ready;
+        let turns = session.conversation.turns.len();
+        session.conversation.submit(prompt.clone(), names, connecting);
+        session.list.splice(turns..turns, 1);
+        // Sending jumps back to the latest turn and follows it again.
+        session.list.set_follow_mode(FollowMode::Tail);
+        session.sent.push(prompt);
+        session.recall = None;
+        if session
+            .agent
+            .as_ref()
+            .is_some_and(|agent| agent.prompt(content))
+        {
+            session.status = None;
+            true
+        } else {
+            self.agent_event(
+                index,
+                Event::Disconnected("Prime Agent disconnected.".into()),
+                cx,
+            );
+            false
+        }
+    }
+
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let index = self.active;
         if self.sessions[index].conversation.busy
@@ -958,25 +1021,10 @@ impl Shell {
         if prompt.trim().is_empty() && session.attachments.is_empty() {
             return;
         }
-        if !session.conversation.turns.is_empty()
-            && session.agent.is_none()
-            && session.history.resume.is_none()
-        {
-            self.sessions[index].status =
-                Some("Start a new session to reconnect to Prime Agent.".into());
-            cx.notify();
+        if !self.ensure_connected(index, cx) {
             return;
         }
-        if !self.connect(index, cx) {
-            let session = &mut self.sessions[index];
-            if let Connection::Failed(message) = &session.connection {
-                session.status = Some(message.clone());
-            }
-            cx.notify();
-            return;
-        }
-        let session = &mut self.sessions[index];
-        let connecting = session.connection != Connection::Ready;
+        let session = &self.sessions[index];
         let mut content = vec![serde_json::json!({"type":"text","text":prompt})];
         content.extend(
             session
@@ -993,21 +1041,10 @@ impl Shell {
             .iter()
             .map(|attachment| attachment.name.clone())
             .collect();
-        let turns = session.conversation.turns.len();
-        session.conversation.submit(prompt.clone(), names, connecting);
-        session.list.splice(turns..turns, 1);
-        // Sending jumps back to the latest turn and follows it again.
-        session.list.set_follow_mode(FollowMode::Tail);
-        session.sent.push(prompt);
-        session.recall = None;
-        if session
-            .agent
-            .as_ref()
-            .is_some_and(|agent| agent.prompt(content))
-        {
+        if self.dispatch_prompt(index, prompt, names, content, cx) {
+            let session = &mut self.sessions[index];
             session.attachments.clear();
             session.mentions.clear();
-            session.status = None;
             self.mention_popup = None;
             self.draft.update(cx, |draft, cx| {
                 draft.set_popup(false);
@@ -1016,14 +1053,54 @@ impl Shell {
                 draft.set_placeholder(PLACEHOLDER_FOLLOW, cx);
             });
             let handle = self.draft.read(cx).focus_handle().clone();
-        window.focus(&handle, cx);
-        } else {
-            self.agent_event(
-                index,
-                Event::Disconnected("Prime Agent disconnected.".into()),
-                cx,
-            );
+            window.focus(&handle, cx);
         }
+        cx.notify();
+    }
+
+    fn retry_turn(&mut self, turn_index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let index = self.active;
+        let session = &mut self.sessions[index];
+        if session.conversation.busy || self.picker_open {
+            return;
+        }
+        if session.replay.is_some() {
+            session.status = Some(
+                "Replay: cannot retry a test fixture (no Prime Agent is connected).".into(),
+            );
+            cx.notify();
+            return;
+        }
+        let Some(prompt) = session
+            .conversation
+            .turns
+            .get(turn_index)
+            .map(|turn| turn.prompt.clone())
+        else {
+            return;
+        };
+        if prompt.trim().is_empty() {
+            session.status = Some("Reattach files to retry a file-only prompt.".into());
+            cx.notify();
+            return;
+        }
+        let content = vec![serde_json::json!({"type":"text","text":prompt})];
+        if self.dispatch_prompt(index, prompt, Vec::new(), content, cx) {
+            let handle = self.draft.read(cx).focus_handle().clone();
+            window.focus(&handle, cx);
+        }
+        cx.notify();
+    }
+
+    fn reconnect(&mut self, index: usize, cx: &mut Context<Self>) {
+        let session = &mut self.sessions[index];
+        if session.conversation.busy || session.replay.is_some() {
+            return;
+        }
+        session.agent = None;
+        session.connection = Connection::Idle;
+        session.status = None;
+        let _ = self.ensure_connected(index, cx);
         cx.notify();
     }
 
@@ -3363,6 +3440,7 @@ impl Shell {
             .tooltip(tooltip(p, ring_note))
             .on_click(cx.listener(|shell, _, _, cx| shell.open_tab(TabKind::Context, cx)));
 
+        let connection_failed = matches!(session.connection, Connection::Failed(_)) && !busy && session.replay.is_none();
         let connection_note = match &session.connection {
             Connection::Connecting if model_label.is_none() => Some(("loader-circle", "Connecting to Prime Agent…".to_owned(), p.subtle)),
             Connection::Failed(message) if !busy => Some(("circle-alert", message.clone(), p.warning)),
@@ -3491,7 +3569,14 @@ impl Shell {
                                 .text_size(px(text::FOOTNOTE))
                                 .text_color(color)
                                 .child(icon(glyph, 13., color))
-                                .child(div().min_w_0().truncate().child(note)),
+                                .child(div().min_w_0().truncate().child(note))
+                                .when(connection_failed, |r| {
+                                    r.child(retry_button(
+                                        "connection-retry",
+                                        p,
+                                        cx.listener(|shell, _, _, cx| shell.reconnect(shell.active, cx)),
+                                    ))
+                                }),
                         )
                     })
                     .child(div().flex_1())
@@ -4399,8 +4484,11 @@ impl Shell {
                     let toggle_key = (key.clone(), turn_index, group.range.start);
                     let toggled = self.toggled_groups.contains(&toggle_key);
                     let steps = &turn.steps[group.range.clone()];
-                    // Live groups start open, settled multi-step groups start folded.
-                    let open = if live || steps.len() == 1 { !toggled } else { toggled };
+                    let has_failed = steps
+                        .iter()
+                        .any(|step| matches!(step, Step::Tool(tool) if tool.failed()));
+                    // Live groups, single-step groups, and groups with a failed tool start open.
+                    let open = if live || steps.len() == 1 || has_failed { !toggled } else { toggled };
                     let mut trail = div().flex().flex_col().gap(px(2.));
                     if steps.len() > 1 {
                         let k = toggle_key.clone();
@@ -4482,16 +4570,49 @@ impl Shell {
                     ),
             );
         } else if let Some(outcome) = &turn.outcome {
-            body = body.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .text_size(px(text::SMALL))
-                    .text_color(if outcome == "Stopped" { p.muted } else { p.danger })
-                    .child(icon(if outcome == "Stopped" { "ban" } else { "circle-alert" }, 14., p.subtle))
-                    .child(outcome.clone()),
-            );
+            if outcome == "Stopped" {
+                body = body.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .text_size(px(text::SMALL))
+                        .text_color(p.muted)
+                        .child(icon("ban", 14., p.subtle))
+                        .child(outcome.clone()),
+                );
+            } else {
+                body = body.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.))
+                        .px(px(12.))
+                        .py(px(8.))
+                        .rounded(px(radius::ROW))
+                        .bg(p.raised)
+                        .border_1()
+                        .border_color(p.border)
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .text_size(px(text::SMALL))
+                                .text_color(p.danger)
+                                .child(icon("circle-alert", 14., p.danger))
+                                .child(div().min_w_0().child(outcome.clone())),
+                        )
+                        .child(retry_button(
+                            ElementId::Name(format!("retry-turn-{turn_index}").into()),
+                            p,
+                            self.on(move |shell, _, window, cx| shell.retry_turn(turn_index, window, cx)),
+                        )),
+                );
+            }
         }
         if !live && !answer.is_empty() {
             let copy = answer.trim_end().to_owned();
@@ -4567,6 +4688,9 @@ impl Shell {
             }
             Step::Tool(tool) => {
                 let expanded = tool.expanded;
+                let failed = tool.failed();
+                let has_more_output = !tool.output.is_empty()
+                    && (tool.output.lines().count() > 1 || tool.output.chars().count() > 180);
                 // The call a subagent's "Show in transcript" jumped to.
                 let focused = self.focused_tool.as_ref().is_some_and(|(key, t, id)| {
                     *t == turn && *id == tool.id && *key == self.session().history.key
@@ -4578,7 +4702,7 @@ impl Shell {
                         div()
                             .id(ElementId::Name(format!("tool-{turn}-{index}").into()))
                             .flex()
-                            .items_center()
+                            .items_start()
                             .gap(px(2.))
                             .rounded(px(8.))
                             .border_1()
@@ -4586,7 +4710,14 @@ impl Shell {
                             .when(focused, |row| row.bg(p.raised))
                             .hover(|row| row.bg(p.hover))
                             .cursor_pointer()
-                            .child(div().pl(px(6.)).child(icon(tool_icon(&tool.kind), 15., p.subtle)))
+                            .child(
+                                div()
+                                    .h(px(32.))
+                                    .pl(px(6.))
+                                    .flex()
+                                    .items_center()
+                                    .child(icon(tool_icon(&tool.kind), 15., p.subtle)),
+                            )
                             .child(
                                 div()
                                     .flex_1()
@@ -4595,19 +4726,44 @@ impl Shell {
                                     .child(ToolCallRowEl::new(kit_call(tool), clock::now()).theme(p.theme)),
                             )
                             .on_click(self.on(move |shell, _: &ClickEvent, _, cx| {
-                                let session = &mut shell.sessions[shell.active];
-                                if let Some(Step::Tool(t)) = session
-                                    .conversation
-                                    .turns
-                                    .get_mut(turn)
-                                    .and_then(|t| t.steps.get_mut(index))
-                                {
-                                    t.expanded = !t.expanded;
-                                }
-                                shell.remeasure(turn);
-                                cx.notify();
+                                shell.toggle_tool_expanded(turn, index, cx);
                             })),
                     )
+                    .when(failed && !live, |c| {
+                        c.child(
+                            div()
+                                .ml(px(55.))
+                                .mt(px(4.))
+                                .mb(px(2.))
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(retry_button(
+                                    ElementId::Name(format!("retry-tool-{turn}-{index}").into()),
+                                    p,
+                                    self.on(move |shell, _, window, cx| shell.retry_turn(turn, window, cx)),
+                                ))
+                                .when(has_more_output, |row| {
+                                    row.child(
+                                        div()
+                                            .id(ElementId::Name(format!("tool-details-{turn}-{index}").into()))
+                                            .h(px(24.))
+                                            .px(px(8.))
+                                            .flex()
+                                            .items_center()
+                                            .rounded(px(radius::CHIP))
+                                            .text_size(px(text::FOOTNOTE))
+                                            .text_color(p.muted)
+                                            .hover(|b| b.bg(p.hover).text_color(p.fg))
+                                            .cursor_pointer()
+                                            .child(if expanded { "Hide details" } else { "Show details" })
+                                            .on_click(self.on(move |shell, _: &ClickEvent, _, cx| {
+                                                shell.toggle_tool_expanded(turn, index, cx);
+                                            })),
+                                    )
+                                }),
+                        )
+                    })
                     .when(expanded, |c| {
                         let body = if tool.output.is_empty() {
                             tool.target.clone().unwrap_or_else(|| tool.title.clone())
@@ -6085,10 +6241,10 @@ fn kit_call(tool: &Tool) -> ToolCall {
         "pending" => ToolCallState::Pending,
         "in_progress" => ToolCallState::Running,
         "completed" => ToolCallState::Succeeded { summary: None },
-        "failed" => ToolCallState::Failed {
+        "failed" | "error" => ToolCallState::Failed {
             kind: ToolErrorKind::Tool,
             code: None,
-            message: None,
+            message: tool_error_summary(&tool.output),
         },
         "cancelled" => ToolCallState::Cancelled { by: CancelledBy::User },
         _ => ToolCallState::Cancelled {
@@ -6246,6 +6402,32 @@ fn menu_heading(p: Palette, label: String) -> Div {
         .text_size(px(text::FOOTNOTE))
         .text_color(p.subtle)
         .child(label)
+}
+
+fn retry_button(
+    id: impl Into<ElementId>,
+    p: Palette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(px(24.))
+        .px(px(9.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(5.))
+        .rounded(px(radius::CHIP))
+        .bg(p.raised)
+        .border_1()
+        .border_color(p.border)
+        .text_size(px(text::FOOTNOTE))
+        .text_color(p.fg)
+        .hover(|b| b.bg(p.hover))
+        .cursor_pointer()
+        .child(icon("refresh-cw", 12., p.muted))
+        .child("Retry")
+        .on_click(on_click)
 }
 
 fn icon_button(
@@ -6466,5 +6648,31 @@ mod tests {
         assert_eq!(call.target, Some(Target::Command("cargo test".into())));
         assert!(matches!(call.state, ToolCallState::Succeeded { .. }));
         assert_eq!(call.duration(ClockMs(5_000)), Some(Duration::from_millis(400)));
+    }
+
+    #[test]
+    fn failed_acp_tool_maps_real_error_text_to_kit_row_model() {
+        let tool = Tool {
+            id: "call_1".into(),
+            title: "Python cell".into(),
+            status: "failed".into(),
+            output: "kernel startup failed after 15997ms: uv pip install failed\ncause: SystemTime must be later than UNIX_EPOCH".into(),
+            expanded: false,
+            kind: "execute".into(),
+            target: Some("import heapq".into()),
+            locations: Vec::new(),
+            code: None,
+            started_at: Some(1_000),
+            ended_at: Some(16_997),
+        };
+        let call = kit_call(&tool);
+        assert!(matches!(
+            call.state,
+            ToolCallState::Failed {
+                kind: ToolErrorKind::Tool,
+                code: None,
+                message: Some(ref msg),
+            } if msg.contains("kernel startup failed") && msg.contains("SystemTime must be later than UNIX_EPOCH")
+        ));
     }
 }

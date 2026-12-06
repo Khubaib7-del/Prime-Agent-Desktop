@@ -244,8 +244,8 @@ OpenRouter's live public model list (`settings:providers/openrouter`), the right
 (`pane:<tab>[+wide][+menu][+expand]`) and the Subagents tab populated by a replayed recording
 (`PRIME_DESKTOP_REPLAY=tests/fixtures/acp/subagents-live.jsonl`), the composer (idle with its
 model pill, `+` menu, model and effort popover, attachment strip: `composer:plus`,
-`composer:model`, `attach:<paths>[;<text>]`), an approval card and the Context tab from labelled
-replays (`approvals.jsonl`, `models.jsonl`), the title bar's Update pill and Settings' update
+`composer:model`, `attach:<paths>[;<text>]`), an approval card, a failed tool call with its real error and Retry, and the Context tab from labelled
+replays (`approvals.jsonl`, `tool-error.jsonl`, `models.jsonl`), the title bar's Update pill and Settings' update
 section with a made-up v9.9.9 (`PRIME_DESKTOP_SCREENSHOT_UPDATE=available|downloading|ready|failed`,
 read by debug builds only, nothing fetched or run), as the `screenshot` artifact,
 runs `cargo test --locked`, then builds the release exe and packages it with the bundled engine (`packaging/package.ps1`). It checks that the bundled
@@ -312,9 +312,9 @@ assets/
 docs/              plan, reference analysis, brand notes, subagents over ACP, screenshots
 packaging/         release packaging (bundled engine, Inno Setup installer, notices)
 scripts/           CI screenshot, ACP smoke test
-tests/fixtures/    ACP streams for the reducer tests and the replay: recorded (subagents) and
-                   composed in Prime Agent's wire format (approvals, models), each labelled;
-                   providers' /models answers (models/) for the catalog tests
+tests/fixtures/    ACP streams for the reducer tests and the replay: recorded (subagents,
+                   tool-error) and composed in Prime Agent's wire format (approvals, models),
+                   each labelled; providers' /models answers (models/) for the catalog tests
 ```
 
 ### Replaying a recorded ACP stream

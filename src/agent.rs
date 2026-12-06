@@ -1,15 +1,17 @@
 use std::{
+    collections::VecDeque,
     env,
+    fs::{self, OpenOptions},
     io::{self, BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Sender},
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use async_channel::Receiver;
@@ -222,17 +224,24 @@ fn bundled_dir(exe_dir: &Path) -> PathBuf {
 }
 
 /// Prime Agent needs `uv` to set up its Python kernel and looks for it only on PATH and in
-/// `~/.local/bin`. The release bundles `uv\uv.exe` beside the desktop exe; when the user has no uv
-/// of their own, that directory is appended to the child's PATH. `None` leaves PATH untouched.
+/// `~/.local/bin`. The release bundles `uv\uv.exe` beside the desktop exe; during development
+/// `PRIME_AGENT_PATH` may also point inside an installed bundle (`...\prime-agent\prime-agent.exe`
+/// with `...\uv\uv.exe` beside `prime-agent\`). When the user has no uv of their own, the first
+/// matching bundled `uv\` directory is appended to the child's PATH. `None` leaves PATH untouched.
 fn child_path_with_bundled_uv(
     exe_dir: Option<&Path>,
+    engine_dir: Option<&Path>,
     home: Option<&Path>,
     path_var: Option<&std::ffi::OsStr>,
 ) -> Option<std::ffi::OsString> {
-    let bundled = exe_dir?.join("uv");
-    if !bundled.join(UV_EXE).is_file() {
-        return None;
-    }
+    let bundled = [
+        exe_dir.map(|d| d.join("uv")),
+        engine_dir.map(|d| d.join("uv")),
+        engine_dir.and_then(Path::parent).map(|d| d.join("uv")),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|dir| dir.join(UV_EXE).is_file())?;
     let paths: Vec<PathBuf> = path_var.map(|v| env::split_paths(v).collect()).unwrap_or_default();
     let has_own = paths.iter().any(|dir| dir.join(UV_EXE).is_file())
         || home.is_some_and(|home| home.join(".local").join("bin").join(UV_EXE).is_file());
@@ -242,6 +251,62 @@ fn child_path_with_bundled_uv(
     env::join_paths(paths.into_iter().chain([bundled])).ok()
 }
 
+/// Minimum valid timestamp for `prime-agent-runtime` files (1970-01-02 UTC). Files extracted on
+/// Windows east of UTC from an epoch-0 archive land in 1969, which breaks `uv`'s cache serializer
+/// with `SystemTime must be later than UNIX_EPOCH`.
+fn min_runtime_mtime() -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(86_400)
+}
+
+/// Repairs pre-epoch modification times in `prime-agent-runtime` beside `engine` (best-effort;
+/// never panics or aborts launch if permissions disallow touching installed files).
+pub fn sanitize_runtime_timestamps(engine: &Path) {
+    let Some(engine_dir) = engine.parent() else {
+        return;
+    };
+    let runtime_dir = engine_dir.join("prime-agent-runtime");
+    if !runtime_dir.is_dir() {
+        return;
+    }
+    let cutoff = min_runtime_mtime();
+    let now = SystemTime::now();
+    let mut stack = vec![runtime_dir];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                let stale = meta.modified().map_or(true, |t| t < cutoff);
+                if stale {
+                    let _ = set_file_mtime(&path, now);
+                }
+            }
+        }
+    }
+}
+
+fn set_file_mtime(path: &Path, time: SystemTime) -> io::Result<()> {
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+        OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .open(path)
+            .or_else(|_| OpenOptions::new().write(true).open(path))?
+    };
+    #[cfg(not(windows))]
+    let file = OpenOptions::new().write(true).open(path)?;
+    file.set_modified(time)
+}
+
 fn send(input: &mut impl Write, message: &Value) -> io::Result<()> {
     serde_json::to_writer(&mut *input, message)?;
     input.write_all(b"\n")?;
@@ -249,21 +314,25 @@ fn send(input: &mut impl Write, message: &Value) -> io::Result<()> {
 }
 
 /// The child's command line and environment (no I/O; tested).
-fn command(cwd: &Path, env: &[(&'static str, Secret)]) -> Command {
-    let mut command = Command::new(executable());
+fn command_with_engine(engine: PathBuf, cwd: &Path, env: &[(&'static str, Secret)]) -> Command {
+    let engine_dir = engine.parent().map(Path::to_path_buf);
+    let mut command = Command::new(engine);
     command
         .args(["--mode", "acp"])
         .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     for (name, key) in env {
         command.env(name, key.expose());
     }
     let exe_dir = env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf));
-    if let Some(path) =
-        child_path_with_bundled_uv(exe_dir.as_deref(), home().as_deref(), env::var_os("PATH").as_deref())
-    {
+    if let Some(path) = child_path_with_bundled_uv(
+        exe_dir.as_deref(),
+        engine_dir.as_deref(),
+        home().as_deref(),
+        env::var_os("PATH").as_deref(),
+    ) {
         command.env("PATH", path);
     }
     #[cfg(windows)]
@@ -283,7 +352,9 @@ fn run(
     events: &async_channel::Sender<Event>,
     embeds: &AtomicBool,
 ) -> io::Result<()> {
-    let mut command = command(cwd, &env);
+    let engine_path = executable();
+    sanitize_runtime_timestamps(&engine_path);
+    let mut command = command_with_engine(engine_path, cwd, &env);
     let spawned = command.spawn();
     // The keys now live only in the child; drop (wipe) this side's copies.
     drop(command);
@@ -297,6 +368,28 @@ fn run(
     })?);
     let mut input = engine.0.stdin.take().expect("piped stdin");
     let output = engine.0.stdout.take().expect("piped stdout");
+    let stderr = engine.0.stderr.take();
+    let stderr_tail = Arc::new(Mutex::new(VecDeque::<String>::new()));
+    if let Some(stderr) = stderr {
+        let tail = stderr_tail.clone();
+        let _ = thread::Builder::new()
+            .name("prime-agent-acp-stderr".into())
+            .spawn(move || {
+                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let safe = sanitize_stderr_line(trimmed);
+                    if let Ok(mut buf) = tail.lock() {
+                        if buf.len() >= 8 {
+                            buf.pop_front();
+                        }
+                        buf.push_back(safe);
+                    }
+                }
+            });
+    }
     let commands = commands.clone();
     thread::Builder::new()
         .name("prime-agent-acp-reader".into())
@@ -363,10 +456,23 @@ fn run(
                 break;
             }
             Message::Closed => {
-                return Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "Prime Agent disconnected.",
-                ));
+                let status = engine.0.try_wait().ok().flatten().and_then(|s| s.code());
+                let detail = stderr_tail
+                    .lock()
+                    .ok()
+                    .and_then(|buf| buf.back().cloned())
+                    .filter(|s| !s.is_empty());
+                let msg = match (status, detail) {
+                    (Some(code), Some(tail)) if code != 0 => {
+                        format!("Prime Agent disconnected (exit {code}): {tail}")
+                    }
+                    (Some(code), None) if code != 0 => {
+                        format!("Prime Agent disconnected (exit {code}).")
+                    }
+                    (_, Some(tail)) => format!("Prime Agent disconnected: {tail}"),
+                    _ => "Prime Agent disconnected.".to_owned(),
+                };
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, msg));
             }
             Message::Prompt(content) if active.is_none() && queued.is_none() => {
                 queued = Some(content)
@@ -444,7 +550,8 @@ fn run(
                     continue;
                 }
                 let id = frame["id"].as_u64();
-                let error = frame["error"]["message"].as_str();
+                let error_text = rpc_error_message(&frame["error"]);
+                let error = error_text.as_deref();
                 match id {
                     Some(1) => {
                         if frame["result"]["protocolVersion"].as_u64() != Some(1) {
@@ -605,13 +712,7 @@ pub fn updates(value: &Value) -> Vec<Event> {
                     .flatten()
                     .filter_map(|location| location["path"].as_str().map(str::to_owned))
                     .collect(),
-                output: value["content"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|part| part["content"]["text"].as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n"),
+                output: extract_tool_output(value),
             })]
         }
         "config_option_update" => vec![Event::Config(ConfigOption::parse_list(
@@ -630,6 +731,91 @@ pub fn updates(value: &Value) -> Vec<Event> {
         }
         _ => Vec::new(),
     }
+}
+
+/// Combines JSON-RPC `error.message` with any non-empty `error.data` detail so generic
+/// `-32603` ("Internal error") replies preserve their underlying cause.
+fn rpc_error_message(error: &Value) -> Option<String> {
+    let message = error["message"].as_str().map(str::trim).filter(|s| !s.is_empty())?;
+    let data = &error["data"];
+    let detail = data
+        .as_str()
+        .or_else(|| data["message"].as_str())
+        .or_else(|| data["error"].as_str())
+        .or_else(|| data["detail"].as_str())
+        .or_else(|| data["details"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !message.contains(*s));
+    Some(match detail {
+        Some(detail) => format!("{message}: {detail}"),
+        None => message.to_owned(),
+    })
+}
+
+/// Extracts text output or error details from an ACP `tool_call` / `tool_call_update` payload.
+fn extract_tool_output(value: &Value) -> String {
+    let mut parts: Vec<String> = value["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|part| {
+            part["content"]["text"]
+                .as_str()
+                .or_else(|| part["text"].as_str())
+                .map(str::to_owned)
+        })
+        .collect();
+    if parts.is_empty() {
+        if let Some(err) = value["error"]
+            .as_str()
+            .or_else(|| value["error"]["message"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(err.to_owned());
+        }
+    }
+    if parts.is_empty() {
+        let raw = &value["rawOutput"];
+        if let Some(text) = raw.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            parts.push(text.to_owned());
+        } else if raw.is_object() {
+            for key in ["error", "stderr", "message", "output", "stdout"] {
+                if let Some(text) = raw[key].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    parts.push(text.to_owned());
+                }
+            }
+            if parts.is_empty()
+                && matches!(value["status"].as_str(), Some("failed" | "error"))
+                && let Ok(json) = serde_json::to_string(raw)
+                && json != "{}"
+            {
+                parts.push(json);
+            }
+        }
+    }
+    parts.join("\n")
+}
+
+/// Masks common key/bearer-token patterns in child stderr before surfacing diagnostics.
+fn sanitize_stderr_line(line: &str) -> String {
+    let mut out = String::with_capacity(line.len().min(240));
+    for word in line.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        let lower = word.to_ascii_lowercase();
+        if lower.starts_with("sk-") || lower.starts_with("bearer ") || word.contains("API_KEY=") {
+            out.push_str("[redacted]");
+        } else {
+            out.push_str(word);
+        }
+        if out.chars().count() >= 220 {
+            out.push('…');
+            break;
+        }
+    }
+    out
 }
 
 /// The JSON-RPC frames of a replay fixture (tests/fixtures/acp/*.jsonl): one per line, `//`
@@ -674,7 +860,11 @@ mod tests {
     #[test]
     fn provider_keys_ride_the_child_env_not_its_arguments() {
         let key = Secret::parse("sk-subq-envtest-0123456789").unwrap();
-        let command = command(Path::new("."), &[("SUBQ_API_KEY", key.clone())]);
+        let command = command_with_engine(
+            PathBuf::from("prime-agent.exe"),
+            Path::new("."),
+            &[("SUBQ_API_KEY", key.clone())],
+        );
         let envs: Vec<_> = command.get_envs().collect();
         assert_eq!(envs.len(), 1);
         assert_eq!(envs[0].0, "SUBQ_API_KEY");
@@ -745,16 +935,31 @@ mod tests {
     fn bundled_uv_joins_the_child_path_only_without_an_own_uv() {
         let root = scratch("uv");
         let app = root.join("app");
+        let engine = root.join("bundle").join("prime-agent");
         let home = root.join("home");
         let path_dir = root.join("path");
         std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(&engine).unwrap();
         std::fs::create_dir_all(&path_dir).unwrap();
         let path_var = env::join_paths([&path_dir]).unwrap();
-        let child = || child_path_with_bundled_uv(Some(&app), Some(&home), Some(&path_var));
+        let child = || {
+            child_path_with_bundled_uv(
+                Some(&app),
+                Some(&engine),
+                Some(&home),
+                Some(&path_var),
+            )
+        };
 
         assert_eq!(child(), None, "nothing bundled");
+        let engine_parent_uv = root.join("bundle").join("uv");
+        touch(&engine_parent_uv.join(UV_EXE));
+        let joined_engine = child().expect("engine-adjacent uv appended");
+        let dirs: Vec<PathBuf> = env::split_paths(&joined_engine).collect();
+        assert_eq!(dirs, [path_dir.clone(), engine_parent_uv]);
+
         touch(&app.join("uv").join(UV_EXE));
-        let joined = child().expect("bundled uv appended");
+        let joined = child().expect("bundled uv next to app wins");
         let dirs: Vec<PathBuf> = env::split_paths(&joined).collect();
         assert_eq!(dirs, [path_dir.clone(), app.join("uv")]);
         touch(&home.join(".local").join("bin").join(UV_EXE));
@@ -763,6 +968,71 @@ mod tests {
         touch(&path_dir.join(UV_EXE));
         assert_eq!(child(), None, "the user's PATH uv wins");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sanitize_runtime_timestamps_advances_pre_epoch_files() {
+        let root = scratch("mtime");
+        let engine = root.join("prime-agent").join(AGENT_EXE);
+        let runtime_file = root.join("prime-agent").join("prime-agent-runtime").join("pyproject.toml");
+        let modern_file = root.join("prime-agent").join("prime-agent-runtime").join("modern.py");
+        touch(&engine);
+        touch(&runtime_file);
+        touch(&modern_file);
+
+        let modern_before = fs::metadata(&modern_file).unwrap().modified().unwrap();
+        let stale_time = SystemTime::UNIX_EPOCH
+            .checked_sub(Duration::from_secs(5 * 3600))
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        if set_file_mtime(&runtime_file, stale_time).is_ok() {
+            sanitize_runtime_timestamps(&engine);
+            let repaired = fs::metadata(&runtime_file).unwrap().modified().unwrap();
+            assert!(repaired >= min_runtime_mtime());
+            let modern_after = fs::metadata(&modern_file).unwrap().modified().unwrap();
+            assert_eq!(modern_before, modern_after);
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rpc_error_message_includes_data_detail() {
+        let err = json!({"code": -32603, "message": "Internal error", "data": "401 Unauthorized"});
+        assert_eq!(
+            rpc_error_message(&err).as_deref(),
+            Some("Internal error: 401 Unauthorized")
+        );
+        let nested = json!({"code": -32603, "message": "Internal error", "data": {"detail": "upstream timeout"}});
+        assert_eq!(
+            rpc_error_message(&nested).as_deref(),
+            Some("Internal error: upstream timeout")
+        );
+    }
+
+    #[test]
+    fn tool_call_update_reads_error_from_content_or_raw_output() {
+        let raw_err = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "c1",
+            "status": "failed",
+            "rawOutput": {"stderr": "uv pip install failed with exit code 2"}
+        });
+        assert!(matches!(
+            update(&raw_err),
+            Some(Event::Tool(ToolPatch { id, status: Some(s), output, .. }))
+            if id == "c1" && s == "failed" && output == "uv pip install failed with exit code 2"
+        ));
+
+        let direct_text = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "c2",
+            "status": "failed",
+            "content": [{"type": "text", "text": "Direct error line"}]
+        });
+        assert!(matches!(
+            update(&direct_text),
+            Some(Event::Tool(ToolPatch { id, output, .. }))
+            if id == "c2" && output == "Direct error line"
+        ));
     }
 
     #[test]
