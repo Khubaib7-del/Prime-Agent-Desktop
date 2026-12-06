@@ -56,6 +56,15 @@ $paTar = Join-Path $work "prime-agent.tar.gz"
 Get-Pinned "https://github.com/PrimeIntellect-ai/prime-agent/releases/download/v$PrimeAgentVersion/prime-agent-$PrimeAgentVersion-win32-x64.tar.gz" $paTar $PrimeAgentSha256
 tar -xzf $paTar -C (Join-Path $stage "prime-agent")
 if ($LASTEXITCODE -ne 0) { throw "tar exited $LASTEXITCODE" }
+# The upstream tarball stores epoch-0 timestamps on some runtime files; Inno Setup converts
+# local timestamps on install, which pushes them before 1970-01-01 east of UTC and makes uv
+# fail with "SystemTime must be later than UNIX_EPOCH". Normalize pre-2020 timestamps now.
+$nowUtc = [DateTime]::UtcNow
+$minUtc = [DateTime]::new(2020, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
+Get-ChildItem -Path (Join-Path $stage "prime-agent") -Recurse -Force | ForEach-Object {
+  if ($_.LastWriteTimeUtc -lt $minUtc) { $_.LastWriteTimeUtc = $nowUtc }
+  if ($_.CreationTimeUtc -lt $minUtc) { $_.CreationTimeUtc = $nowUtc }
+}
 foreach ($f in "prime-agent.exe", "LICENSE", "THIRD-PARTY-NOTICES.txt", "prime-agent-runtime/pyproject.toml") {
   if (-not (Test-Path (Join-Path $stage "prime-agent/$f"))) { throw "Prime Agent payload lacks $f" }
 }
