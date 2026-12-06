@@ -2,16 +2,16 @@
 
 use gpui::{App, AppContext as _, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 
-mod agent;
-mod approval;
+pub(crate) use pad_core::{
+    agent, approval, config, context_info, crash, doctor, mention, model_catalog, secret, subagents,
+    workspace,
+};
+
 mod assets;
 mod brands;
 mod caption;
 mod clock;
-mod config;
-mod context_info;
 mod conversation;
-mod crash;
 mod effort;
 mod flight;
 mod glass;
@@ -19,8 +19,6 @@ mod glide;
 mod input;
 mod markdown;
 mod menu;
-mod mention;
-mod model_catalog;
 mod motion;
 mod palette;
 mod pane_tabs;
@@ -28,7 +26,6 @@ mod popover;
 mod provider_test;
 mod prefs;
 mod providers;
-mod secret;
 mod secret_input;
 mod session;
 mod settings;
@@ -36,11 +33,9 @@ mod shell;
 mod splash;
 mod stream;
 mod strip;
-mod subagents;
 mod theme;
 mod threads;
 mod update;
-mod workspace;
 
 fn main() {
     crash::install();

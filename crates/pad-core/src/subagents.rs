@@ -654,9 +654,9 @@ mod tests {
         roster
     }
 
-    const RUN: &str = include_str!("../tests/fixtures/acp/subagents-run.jsonl");
-    const LOAD: &str = include_str!("../tests/fixtures/acp/subagents-load.jsonl");
-    const LIVE: &str = include_str!("../tests/fixtures/acp/subagents-live.jsonl");
+    const RUN: &str = include_str!("../../../tests/fixtures/acp/subagents-run.jsonl");
+    const LOAD: &str = include_str!("../../../tests/fixtures/acp/subagents-load.jsonl");
+    const LIVE: &str = include_str!("../../../tests/fixtures/acp/subagents-live.jsonl");
 
     #[test]
     fn rows_parse_exactly_what_prime_agent_sends() {
