@@ -130,7 +130,7 @@ impl Drop for Agent {
     }
 }
 
-struct Engine(Child);
+pub(crate) struct Engine(pub(crate) Child);
 
 impl Drop for Engine {
     fn drop(&mut self) {
@@ -157,7 +157,7 @@ pub fn executable_path() -> PathBuf {
 ///
 /// The bundled engine wins over any other install, so the version the app was tested with runs.
 /// With no match the bare name is returned and the spawn reports [`NOT_FOUND`].
-fn executable() -> PathBuf {
+pub(crate) fn executable() -> PathBuf {
     let override_path = env::var_os("PRIME_AGENT_PATH").filter(|path| !path.is_empty());
     let exe_dir = env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf));
     let prefix = env::var_os("PRIME_AGENT_RUST_PREFIX")
@@ -178,12 +178,12 @@ const AGENT_EXE: &str = if cfg!(windows) { "prime-agent.exe" } else { "prime-age
 const UV_EXE: &str = if cfg!(windows) { "uv.exe" } else { "uv" };
 
 /// The error shown when no Prime Agent executable is found.
-const NOT_FOUND: &str = "Prime Agent was not found. The release download bundles it in \
+pub(crate) const NOT_FOUND: &str = "Prime Agent was not found. The release download bundles it in \
     prime-agent\\ beside the app; reinstall Prime Agent Desktop, or install Prime Agent with \
     `irm https://app.primeintellect.ai/prime-agent/install.ps1 | iex` in PowerShell, \
     then start a new session.";
 
-fn home() -> Option<PathBuf> {
+pub(crate) fn home() -> Option<PathBuf> {
     env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         .filter(|h| !h.is_empty())
         .map(PathBuf::from)
@@ -501,7 +501,7 @@ fn set_file_mtime(path: &Path, time: SystemTime) -> io::Result<()> {
     file.set_modified(time)
 }
 
-fn send(input: &mut impl Write, message: &Value) -> io::Result<()> {
+pub(crate) fn send(input: &mut impl Write, message: &Value) -> io::Result<()> {
     serde_json::to_writer(&mut *input, message)?;
     input.write_all(b"\n")?;
     input.flush()
@@ -544,7 +544,7 @@ impl OpenToolTracker {
 }
 
 /// The child's command line and environment (no I/O; tested).
-fn command_with_engine(engine: PathBuf, cwd: &Path, env: &[(&'static str, Secret)]) -> Command {
+pub(crate) fn command_with_engine(engine: PathBuf, cwd: &Path, env: &[(&'static str, Secret)]) -> Command {
     let exe_dir = env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf));
     command_with_inputs(
         engine,
@@ -1156,7 +1156,7 @@ pub fn updates(value: &Value) -> Vec<Event> {
 
 /// Combines JSON-RPC `error.message` with any non-empty `error.data` detail so generic
 /// `-32603` ("Internal error") replies preserve their underlying cause.
-fn rpc_error_message(error: &Value) -> Option<String> {
+pub(crate) fn rpc_error_message(error: &Value) -> Option<String> {
     let message = error["message"].as_str().map(str::trim).filter(|s| !s.is_empty())?;
     let data = &error["data"];
     let detail = data
@@ -1174,7 +1174,7 @@ fn rpc_error_message(error: &Value) -> Option<String> {
 }
 
 /// Extracts text output or error details from an ACP `tool_call` / `tool_call_update` payload.
-fn extract_tool_output(value: &Value) -> String {
+pub(crate) fn extract_tool_output(value: &Value) -> String {
     let mut parts: Vec<String> = value["content"]
         .as_array()
         .into_iter()
