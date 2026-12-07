@@ -16,13 +16,14 @@ use prime_ui_core::{
     ClockMs,
     composer::context::{CategoryUsage, ContextCategory, ContextUsage},
 };
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Prime Agent's `_meta` namespace.
 pub const NAMESPACE: &str = "ai.primeintellect.prime-agent";
 
 /// One compaction Prime Agent reported.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Compaction {
     pub tokens_before: Option<u64>,
     pub summary: Option<String>,
@@ -30,7 +31,7 @@ pub struct Compaction {
 
 /// Token usage reported with a turn (U10's proposed shape:
 /// `result._meta["ai.primeintellect.prime-agent"].usage`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
     /// Tokens sent with the last request: what the window held.
     pub input: u64,
@@ -64,7 +65,8 @@ pub fn usage(result: &Value) -> Option<Usage> {
 }
 
 /// A session's context facts as they arrived.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Ledger {
     pub compactions: Vec<Compaction>,
     pub usage: Option<Usage>,

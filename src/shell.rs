@@ -365,6 +365,10 @@ impl Session {
     fn new(mut history: History) -> Self {
         let turns = std::mem::take(&mut history.turns);
         let sent = turns.iter().map(|turn| turn.prompt.clone()).collect();
+        let pickers = history.pickers.clone();
+        let ledger = history.ledger.clone();
+        let draft = history.draft.clone();
+        let window = model_window(&pickers);
         let list = ListState::new(turns.len(), ListAlignment::Top, px(800.));
         list.set_follow_mode(FollowMode::Tail);
         Self {
@@ -375,9 +379,9 @@ impl Session {
                 turns,
                 ..Conversation::default()
             },
-            pickers: Pickers::default(),
+            pickers,
             list,
-            draft: String::new(),
+            draft,
             sent,
             recall: None,
             attachments: Vec::new(),
@@ -385,8 +389,8 @@ impl Session {
             status: None,
             permissions: Vec::new(),
             pager: Pager::default(),
-            ledger: Ledger::default(),
-            window: None,
+            ledger,
+            window,
             replay: None,
             deleted: false,
         }
@@ -422,7 +426,60 @@ impl Shell {
         let check_updates = prefs.check_updates;
         let updater = cx.new(|cx| Updater::new(check_updates, cx));
         cx.observe(&updater, |_, _, cx| cx.notify()).detach();
-        let draft = cx.new(|cx| PromptInput::new(cx, PLACEHOLDER_NEW, palette));
+        let replay = std::env::var("PRIME_DESKTOP_REPLAY").ok().filter(|path| !path.trim().is_empty());
+        let (mut history, mut storage_error) = match History::read_all_lenient() {
+            Ok((history, skipped)) => {
+                let err = (!skipped.is_empty()).then(|| {
+                    format!(
+                        "History · skipped {} unreadable session {}",
+                        skipped.len(),
+                        if skipped.len() == 1 { "file" } else { "files" }
+                    )
+                });
+                (history, err)
+            }
+            Err(error) => (Vec::new(), Some(format!("History · {error}"))),
+        };
+        // Ignore legacy untouched 0-turn ghost sessions on disk so the sidebar stays clean.
+        history.retain(|h| h.should_persist(&h.turns, &h.draft));
+        let fallback_dir = prefs
+            .last_workspace
+            .clone()
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        let active = if replay.is_some() {
+            let idx = history.len();
+            history.push(History::new(std::env::current_dir().unwrap_or_default()));
+            idx
+        } else if let Some(idx) = prefs
+            .last_active_session
+            .as_deref()
+            .and_then(|k| history.iter().position(|h| h.key == k && !h.meta.archived))
+        {
+            idx
+        } else if let Some(idx) = history.iter().rposition(|h| !h.meta.archived) {
+            idx
+        } else {
+            let idx = history.len();
+            history.push(History::new(fallback_dir));
+            idx
+        };
+        let initial_draft = history[active].draft.clone();
+        let initial_placeholder = if history[active].turns.is_empty() {
+            PLACEHOLDER_NEW
+        } else {
+            PLACEHOLDER_FOLLOW
+        };
+        let sidebar_open = prefs.sidebar_open;
+        let collapsed_projects: BTreeSet<PathBuf> = prefs.collapsed_projects.iter().cloned().collect();
+        let archived_open = prefs.archived_open;
+        let draft = cx.new(|cx| {
+            let mut input = PromptInput::new(cx, initial_placeholder, palette);
+            if !initial_draft.is_empty() {
+                input.set_text(&initial_draft, cx);
+            }
+            input
+        });
         let handle = draft.read(cx).focus_handle().clone();
         window.focus(&handle, cx);
         cx.subscribe_in(&draft, window, Self::prompt_event).detach();
@@ -445,17 +502,11 @@ impl Shell {
             }
         })
         .detach();
-        let (mut history, storage_error) = match History::read_all() {
-            Ok(history) => (history, None),
-            Err(error) => (Vec::new(), Some(format!("History · {error}"))),
-        };
-        let active = history.len();
-        history.push(History::new(std::env::current_dir().unwrap_or_default()));
         let mut shell = Self {
             weak: cx.weak_entity(),
             focus: cx.focus_handle(),
             palette,
-            sidebar: Pane::new(SIDEBAR_WIDTH, true),
+            sidebar: Pane::new(SIDEBAR_WIDTH, sidebar_open),
             details: Pane::new(pane_tabs::NORMAL_MIN, false),
             details_wide: false,
             pins: Pins::load(),
@@ -471,9 +522,9 @@ impl Shell {
             changes: None,
             selected_change: None,
             patch: None,
-            storage_error,
+            storage_error: storage_error.take(),
             toggled_groups: BTreeSet::new(),
-            collapsed_projects: BTreeSet::new(),
+            collapsed_projects,
             full_groups: BTreeSet::new(),
             expanded_subagents: HashSet::new(),
             subagents_expand_all: false,
@@ -512,15 +563,18 @@ impl Shell {
             ctx_closed: None,
             renaming: None,
             rename_input,
-            archived_open: false,
+            archived_open,
         };
         if let Some(problem) = providers::sync_at_launch(secret::store()) {
             shell.storage_error = Some(format!("Providers · {problem}"));
         }
-        match std::env::var("PRIME_DESKTOP_REPLAY").ok().filter(|path| !path.trim().is_empty()) {
+        match replay {
             Some(path) => shell.start_replay(active, PathBuf::from(path), cx),
             None => {
                 shell.connect(active, cx);
+                if shell.session().history.pane.shown {
+                    shell.sync_pane(true, cx);
+                }
             }
         }
         Self::start_ticker(cx);
@@ -771,6 +825,7 @@ impl Shell {
     }
 
     fn agent_event(&mut self, index: usize, event: Event, cx: &mut Context<Self>) {
+        let mut save_after = false;
         let session = &mut self.sessions[index];
         let event = match event {
             Event::Permission(permission) if !session.conversation.stopping => {
@@ -798,21 +853,34 @@ impl Shell {
                     }
                 }
                 session.window = model_window(&session.pickers);
+                save_after = session.history.should_persist(&session.conversation.turns, &session.draft);
                 Event::Ready(id, Vec::new())
             }
             Event::Config(options) => {
                 session.pickers.options = options;
                 session.window = model_window(&session.pickers);
+                let persist = session.history.should_persist(&session.conversation.turns, &session.draft);
+                if persist {
+                    self.save_session(index, cx);
+                }
                 cx.notify();
                 return;
             }
             Event::Compaction(compaction) => {
                 session.ledger.compactions.push(compaction);
+                let persist = session.history.should_persist(&session.conversation.turns, &session.draft);
+                if persist {
+                    self.save_session(index, cx);
+                }
                 cx.notify();
                 return;
             }
             Event::Usage(usage) => {
                 session.ledger.usage = Some(usage);
+                let persist = session.history.should_persist(&session.conversation.turns, &session.draft);
+                if persist {
+                    self.save_session(index, cx);
+                }
                 cx.notify();
                 return;
             }
@@ -832,10 +900,13 @@ impl Shell {
         if was_busy && !session.conversation.busy {
             session.permissions.clear();
             session.pager = Pager::default();
-            self.save_session(index);
+            save_after = true;
             if index == self.active && self.visible_tab() == Some(TabKind::Review) {
                 self.refresh_changes(cx);
             }
+        }
+        if save_after {
+            self.save_session(index, cx);
         }
         cx.notify();
     }
@@ -846,12 +917,15 @@ impl Shell {
         if index == self.active || self.picker_open {
             return;
         }
-        self.sessions[self.active].draft = self.draft.read(cx).text().to_owned();
+        let prev = self.active;
+        let prev_draft = self.draft.read(cx).text().to_owned();
+        self.sessions[prev].draft = prev_draft;
+        self.save_session(prev, cx);
         self.active = index;
         self.menu.close();
         self.effort_pending = None;
         if self.sessions[index].history.meta.unread {
-            self.update_meta(index, |m| m.set_unread(false));
+            self.update_meta(index, cx, |m| m.set_unread(false));
         }
         self.close_mentions(cx);
         self.mention_dismissed = None;
@@ -863,7 +937,6 @@ impl Shell {
         } else {
             PLACEHOLDER_FOLLOW
         };
-        next.list.set_follow_mode(FollowMode::Tail);
         self.draft.update(cx, |input, cx| {
             input.set_chips(chips, cx);
             input.set_text(&draft, cx);
@@ -871,11 +944,12 @@ impl Shell {
         });
         let handle = self.draft.read(cx).focus_handle().clone();
         window.focus(&handle, cx);
-        if self.session().conversation.turns.is_empty() {
+        if self.sessions[index].agent.is_none() && self.sessions[index].replay.is_none() {
             self.connect(index, cx);
         }
         // The pane follows the session: its tabs, open or closed, normal or wide.
         self.sync_pane(true, cx);
+        self.save_prefs();
         cx.notify();
     }
 
@@ -991,7 +1065,7 @@ impl Shell {
         session.list.set_follow_mode(FollowMode::Tail);
         session.sent.push(prompt);
         session.recall = None;
-        if session
+        let ok = if session
             .agent
             .as_ref()
             .is_some_and(|agent| agent.prompt(content))
@@ -1005,7 +1079,10 @@ impl Shell {
                 cx,
             );
             false
-        }
+        };
+        self.save_session(index, cx);
+        self.save_prefs();
+        ok
     }
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1043,6 +1120,7 @@ impl Shell {
             .collect();
         if self.dispatch_prompt(index, prompt, names, content, cx) {
             let session = &mut self.sessions[index];
+            session.draft.clear();
             session.attachments.clear();
             session.mentions.clear();
             self.mention_popup = None;
@@ -1052,6 +1130,7 @@ impl Shell {
                 draft.set_text("", cx);
                 draft.set_placeholder(PLACEHOLDER_FOLLOW, cx);
             });
+            self.save_session(index, cx);
             let handle = self.draft.read(cx).focus_handle().clone();
             window.focus(&handle, cx);
         }
@@ -1126,13 +1205,19 @@ impl Shell {
     /// Sends a model or effort choice; `close` closes the popover (a model pick does, an effort
     /// pick leaves it open).
     fn set_config(&mut self, config_id: String, value: String, close: bool, cx: &mut Context<Self>) {
+        if self.sessions[self.active].agent.is_none() && self.sessions[self.active].replay.is_none() {
+            let _ = self.connect(self.active, cx);
+        }
         let session = &mut self.sessions[self.active];
         if let Some(agent) = &session.agent
             && agent.set_config(config_id.clone(), value.clone())
         {
-            // The agent answers with the refreshed options (and republishes them).
+            // The agent answers with the refreshed options (and republishes them), or queues while connecting.
             session.pickers.select(&config_id, &value);
             session.window = model_window(&session.pickers);
+            if session.history.should_persist(&session.conversation.turns, &session.draft) {
+                self.save_session(self.active, cx);
+            }
         }
         if close {
             self.menu.close();
@@ -1356,7 +1441,7 @@ impl Shell {
     fn update_pane(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut PaneTabs) -> bool) {
         let before = self.visible_tab();
         if change(&mut self.sessions[self.active].history.pane) {
-            self.save_session(self.active);
+            self.save_session(self.active, cx);
         }
         self.sync_pane(false, cx);
         if self.visible_tab() != before {
@@ -1392,16 +1477,60 @@ impl Shell {
         self.update_pane(cx, |pane| pane.open(kind));
     }
 
-    /// Writes a session that has been stored before (a new session is first written when its
-    /// first turn ends).
-    fn save_session(&mut self, index: usize) {
+    fn save_prefs(&mut self) {
+        let workspace = self.sessions[self.active].history.workspace.clone();
+        let active_key = {
+            let session = &self.sessions[self.active];
+            (session.replay.is_none()
+                && !session.deleted
+                && session.history.should_persist(&session.conversation.turns, &session.draft))
+            .then(|| session.history.key.clone())
+        };
+        let active_key = active_key.or_else(|| {
+            self.prefs.last_active_session.clone().filter(|k| {
+                self.sessions
+                    .iter()
+                    .any(|s| !s.deleted && s.replay.is_none() && s.history.key == *k)
+            })
+        });
+        self.prefs.last_active_session = active_key;
+        self.prefs.last_workspace = Some(workspace);
+        self.prefs.sidebar_open = self.sidebar.open;
+        self.prefs.collapsed_projects = self.collapsed_projects.iter().cloned().collect();
+        self.prefs.archived_open = self.archived_open;
+        if let Err(error) = self.prefs.save()
+            && self.storage_error.is_none()
+        {
+            self.storage_error = Some(format!("Preferences · {error}"));
+        }
+    }
+
+    /// Writes a session when it holds turns, a non-empty draft, or user metadata (name/pin/archive).
+    /// Untouched empty 0-turn shells are never persisted.
+    fn save_session(&mut self, index: usize, cx: &App) {
+        if index == self.active {
+            self.sessions[index].draft = self.draft.read(cx).text().to_owned();
+        }
         let session = &self.sessions[index];
-        if session.history.resume.is_some() && session.replay.is_none() && !session.deleted {
-            self.storage_error = session
-                .history
-                .save(&session.conversation.turns)
-                .err()
-                .map(|error| format!("History · {error}"));
+        if session.replay.is_none()
+            && !session.deleted
+            && session.history.should_persist(&session.conversation.turns, &session.draft)
+        {
+            match session.history.save(
+                &session.conversation.turns,
+                &session.pickers,
+                &session.ledger,
+                &session.draft,
+            ) {
+                Ok(()) => {
+                    if self.storage_error.as_deref().is_some_and(|e| e.starts_with("History · ")) {
+                        self.storage_error = None;
+                    }
+                }
+                Err(error) => {
+                    self.storage_error = Some(format!("History · {error}"));
+                }
+            }
         }
     }
 
@@ -1788,9 +1917,9 @@ impl Shell {
         let copy = |cx: &mut Context<Self>, text: String| cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
         match act {
             Act::Rename => self.start_rename(index, window, cx),
-            Act::Pin | Act::Unpin => self.update_meta(index, |m| m.toggle_pin()),
-            Act::MarkUnread => self.update_meta(index, |m| m.set_unread(true)),
-            Act::MarkRead => self.update_meta(index, |m| m.set_unread(false)),
+            Act::Pin | Act::Unpin => self.update_meta(index, cx, |m| m.toggle_pin()),
+            Act::MarkUnread => self.update_meta(index, cx, |m| m.set_unread(true)),
+            Act::MarkRead => self.update_meta(index, cx, |m| m.set_unread(false)),
             Act::OpenInExplorer => open_in_explorer(&session.history.workspace),
             Act::CopySessionId => {
                 if let Some(id) = session.history.resume.clone() {
@@ -1802,8 +1931,8 @@ impl Shell {
                 let title = session.history.meta.title_or(session.title());
                 copy(cx, threads::transcript_markdown(&title, &session.conversation.turns));
             }
-            Act::Archive => self.update_meta(index, |m| m.set_archived(true)),
-            Act::Unarchive => self.update_meta(index, |m| m.set_archived(false)),
+            Act::Archive => self.update_meta(index, cx, |m| m.set_archived(true)),
+            Act::Unarchive => self.update_meta(index, cx, |m| m.set_archived(false)),
             Act::Delete => self.delete_thread(index, window, cx),
             Act::Copy | Act::NewSessionHere | Act::Collapse | Act::Expand => {}
         }
@@ -1817,18 +1946,20 @@ impl Shell {
             Act::CopyWorkdir => cx.write_to_clipboard(gpui::ClipboardItem::new_string(path.display().to_string())),
             Act::Collapse => {
                 self.collapsed_projects.insert(path);
+                self.save_prefs();
             }
             Act::Expand => {
                 self.collapsed_projects.remove(&path);
+                self.save_prefs();
             }
             _ => {}
         }
     }
 
     /// Changes a thread's sidebar marks and saves them with its history.
-    fn update_meta(&mut self, index: usize, change: impl FnOnce(&mut threads::Meta)) {
+    fn update_meta(&mut self, index: usize, cx: &App, change: impl FnOnce(&mut threads::Meta)) {
         change(&mut self.sessions[index].history.meta);
-        self.save_session(index);
+        self.save_session(index, cx);
     }
 
     fn start_rename(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -1850,7 +1981,7 @@ impl Shell {
             // Leaving the shown title as it was keeps following the first prompt.
             let unchanged = session.history.meta.title.is_none() && text.trim() == session.title();
             if !unchanged && session.history.meta.rename(&text) {
-                self.save_session(index);
+                self.save_session(index, cx);
             }
         }
         if self.ctx.is_none() {
@@ -1887,6 +2018,7 @@ impl Shell {
                 None => self.new_session(workspace, window, cx),
             }
         }
+        self.save_prefs();
         cx.notify();
     }
 
@@ -2648,6 +2780,7 @@ impl Shell {
                         if !shell.collapsed_projects.remove(&toggle) {
                             shell.collapsed_projects.insert(toggle.clone());
                         }
+                        shell.save_prefs();
                         cx.notify();
                     }))
                     .on_mouse_down(
@@ -2682,6 +2815,7 @@ impl Shell {
                     .child(icon(if open { "chevron-down" } else { "chevron-right" }, 12., p.subtle))
                     .on_click(cx.listener(|shell, _, _, cx| {
                         shell.archived_open = !shell.archived_open;
+                        shell.save_prefs();
                         cx.notify();
                     })),
             );
@@ -3044,6 +3178,7 @@ impl Shell {
             if open { "Hide sidebar" } else { "Show sidebar" },
             cx.listener(|shell, _, _, cx| {
                 shell.sidebar.toggle(std::time::Instant::now());
+                shell.save_prefs();
                 cx.notify();
             }),
         )
@@ -3242,6 +3377,26 @@ impl Shell {
         let effort = session.pickers.effort();
         let model_label = model.map(|m| split_provider(m.current_name()).0.to_owned());
         let effort_label = effort.map(|e| capitalize(e.current_name()));
+        let fallback_model = if model_label.is_none() {
+            self.providers_file.default_model.as_ref().map(|d| {
+                self.sessions
+                    .iter()
+                    .filter_map(|s| s.pickers.model())
+                    .find_map(|opt| {
+                        providers::find_model_value(opt.options.iter().map(|(v, _)| v.as_str()), d)
+                            .and_then(|val| opt.options.iter().find(|(v, _)| v == val))
+                            .map(|(_, name)| split_provider(name).0.to_owned())
+                    })
+                    .unwrap_or_else(|| d.model.clone())
+            })
+        } else {
+            None
+        };
+        let model_display = model_label.clone().or(fallback_model);
+        let connecting_chip = model_display.is_none()
+            && effort_label.is_none()
+            && session.replay.is_none()
+            && matches!(session.connection, Connection::Connecting | Connection::Idle);
         let menu_open = self.menu.open();
 
         // ── the strip above the text field: attached files, then links typed in the draft ──
@@ -3392,8 +3547,12 @@ impl Shell {
             }));
 
         // ── one model pill: the maker's logo and the model; effort lives in its popover ──
-        let picker = (model_label.is_some() || effort_label.is_some()).then(|| {
-            let label = model_label.clone().or(effort_label.clone()).unwrap_or_default();
+        let has_live_picker = model.is_some() || effort.is_some();
+        let picker = (model_display.is_some() || effort_label.is_some() || connecting_chip).then(|| {
+            let label = model_display
+                .clone()
+                .or(effort_label.clone())
+                .unwrap_or_else(|| "Model…".into());
             div()
                 .id("model-picker")
                 .h(px(30.))
@@ -3404,17 +3563,29 @@ impl Shell {
                 .gap(px(6.))
                 .rounded(px(radius::CHIP))
                 .text_size(px(text::SMALL))
-                .text_color(p.muted)
+                .text_color(if connecting_chip { p.subtle } else { p.muted })
                 .hover(|b| b.bg(p.hover).text_color(p.fg))
                 .when(menu_open == Some(Menu::Model), |b| b.bg(p.hover).text_color(p.fg))
                 .cursor_pointer()
-                .when(model_label.is_some(), |b| b.child(model_glyph(&label, p)))
+                .when_some(model_display.as_ref(), |b, name| b.child(model_glyph(name, p)))
+                .when(connecting_chip, |b| b.child(icon("cpu", 13., p.subtle)))
                 .child(div().max_w(px(170.)).truncate().child(label))
                 .child(icon("chevron-down", 13., p.subtle))
                 .relative()
                 .child(self.triggers.track(Menu::Model))
                 .tooltip(tooltip(p, "Model and effort"))
-                .on_click(cx.listener(|shell, _, _, cx| shell.toggle_menu(Menu::Model, cx)))
+                .on_click(cx.listener(move |shell, _, _, cx| {
+                    if shell.sessions[shell.active].agent.is_none()
+                        && shell.sessions[shell.active].replay.is_none()
+                    {
+                        let _ = shell.connect(shell.active, cx);
+                    }
+                    if has_live_picker {
+                        shell.toggle_menu(Menu::Model, cx);
+                    } else {
+                        cx.notify();
+                    }
+                }))
         });
 
         // ── the context ring: opens the Context tab ──
@@ -6016,6 +6187,7 @@ impl Render for Shell {
             .on_action(cx.listener(|shell, _: &AttachFiles, window, cx| shell.choose_paths(false, window, cx)))
             .on_action(cx.listener(|shell, _: &ToggleSidebar, _, cx| {
                 shell.sidebar.toggle(std::time::Instant::now());
+                shell.save_prefs();
                 cx.notify();
             }))
             .on_action(cx.listener(|shell, _: &ToggleRightPane, _, cx| shell.toggle_details(cx)))

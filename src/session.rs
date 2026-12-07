@@ -1,12 +1,15 @@
 use std::{
     env, fs, io,
-    path::PathBuf,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
 
-use crate::{conversation::Turn, pane_tabs::PaneTabs, threads::Meta};
+use crate::{config::Pickers, context_info::Ledger, conversation::Turn, pane_tabs::PaneTabs, threads::Meta};
+
+static NEXT_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Serialize, Deserialize)]
 pub struct History {
@@ -20,6 +23,15 @@ pub struct History {
     /// The sidebar's name, pin, archive and unread marks (src/threads.rs).
     #[serde(default)]
     pub meta: Meta,
+    /// Cached model and effort options so reopened sessions never open with an empty picker.
+    #[serde(default)]
+    pub pickers: Pickers,
+    /// Cached context window usage and compactions for this session.
+    #[serde(default)]
+    pub ledger: Ledger,
+    /// Unsent composer draft text saved per session.
+    #[serde(default)]
+    pub draft: String,
 }
 
 impl History {
@@ -28,42 +40,88 @@ impl History {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
+        let seq = NEXT_SEQ.fetch_add(1, Ordering::Relaxed);
         Self {
-            key: format!("{timestamp:020}-{}", std::process::id()),
+            key: format!("{timestamp:020}-{}-{seq}", std::process::id()),
             workspace,
             resume: None,
             turns: Vec::new(),
             pane: PaneTabs::default(),
             meta: Meta::default(),
+            pickers: Pickers::default(),
+            ledger: Ledger::default(),
+            draft: String::new(),
         }
     }
 
-    pub fn read_all() -> io::Result<Vec<Self>> {
-        let mut entries = match fs::read_dir(directory()?) {
+    /// True when the session holds user-meaningful state that should survive restarts. Untouched
+    /// empty 0-turn shells never spam disk or the sidebar.
+    pub fn should_persist(&self, turns: &[Turn], draft: &str) -> bool {
+        !turns.is_empty()
+            || !draft.trim().is_empty()
+            || self.meta.title.is_some()
+            || self.meta.pinned
+            || self.meta.archived
+    }
+
+    /// Reads all readable sessions from `%LOCALAPPDATA%\Prime Agent Desktop\sessions`, isolating
+    /// individual corrupt files instead of discarding healthy history.
+    pub fn read_all_lenient() -> io::Result<(Vec<Self>, Vec<String>)> {
+        Self::read_all_from(&directory()?)
+    }
+
+    pub fn read_all_from(dir: &Path) -> io::Result<(Vec<Self>, Vec<String>)> {
+        let mut entries = match fs::read_dir(dir) {
             Ok(entries) => entries.collect::<io::Result<Vec<_>>>()?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), Vec::new())),
             Err(error) => return Err(error),
         };
         entries.sort_unstable_by_key(|entry| entry.file_name());
-        entries
-            .into_iter()
-            .filter_map(|entry| {
-                let path = entry.path();
-                (path.extension()? == "json").then_some(path)
-            })
-            .map(|path| {
-                let mut history: Self = serde_json::from_slice(&fs::read(&path)?)?;
-                history.key = path
-                    .file_stem()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned();
-                Ok(history)
-            })
-            .collect()
+        let mut sessions = Vec::new();
+        let mut skipped = Vec::new();
+        for entry in entries {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            let bytes = match fs::read(&path) {
+                Ok(b) => b,
+                Err(error) => {
+                    skipped.push(format!("{name}: {error}"));
+                    continue;
+                }
+            };
+            match serde_json::from_slice::<Self>(&bytes) {
+                Ok(mut history) => {
+                    history.key = path
+                        .file_stem()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned();
+                    sessions.push(history);
+                }
+                Err(error) => skipped.push(format!("{name}: {error}")),
+            }
+        }
+        Ok((sessions, skipped))
     }
 
-    pub fn save(&self, turns: &[Turn]) -> io::Result<()> {
+    pub fn save(&self, turns: &[Turn], pickers: &Pickers, ledger: &Ledger, draft: &str) -> io::Result<()> {
+        self.save_to(&directory()?, turns, pickers, ledger, draft)
+    }
+
+    pub fn save_to(
+        &self,
+        dir: &Path,
+        turns: &[Turn],
+        pickers: &Pickers,
+        ledger: &Ledger,
+        draft: &str,
+    ) -> io::Result<()> {
         #[derive(Serialize)]
         struct Stored<'a> {
             key: &'a str,
@@ -72,9 +130,11 @@ impl History {
             turns: &'a [Turn],
             pane: &'a PaneTabs,
             meta: &'a Meta,
+            pickers: &'a Pickers,
+            ledger: &'a Ledger,
+            draft: &'a str,
         }
-        let dir = directory()?;
-        fs::create_dir_all(&dir)?;
+        fs::create_dir_all(dir)?;
         let target = dir.join(format!("{}.json", self.key));
         let temporary = dir.join(format!("{}.{}.tmp", self.key, std::process::id()));
         let data = serde_json::to_vec(&Stored {
@@ -84,6 +144,9 @@ impl History {
             turns,
             pane: &self.pane,
             meta: &self.meta,
+            pickers,
+            ledger,
+            draft,
         })?;
         fs::write(&temporary, data)?;
         fs::rename(temporary, target)
@@ -105,4 +168,72 @@ fn directory() -> io::Result<PathBuf> {
         .map(PathBuf::from)
         .map(|dir| dir.join("Prime Agent Desktop").join("sessions"))
         .ok_or_else(|| io::Error::other("Windows local application data is unavailable."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{config::ConfigOption, context_info::Compaction};
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = env::temp_dir().join(format!("pad-session-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn unique_keys_and_should_persist_guards_empty_sessions() {
+        let dir = PathBuf::from(r"D:\repo");
+        let a = History::new(dir.clone());
+        let b = History::new(dir);
+        assert_ne!(a.key, b.key);
+        assert!(!a.should_persist(&[], ""));
+        assert!(!a.should_persist(&[], "   \n"));
+        assert!(a.should_persist(&[], "draft note"));
+
+        let mut titled = History::new(PathBuf::from(r"D:\repo"));
+        titled.meta.rename("Custom");
+        assert!(titled.should_persist(&[], ""));
+    }
+
+    #[test]
+    fn corrupt_session_file_does_not_wipe_healthy_history() {
+        let dir = scratch("corrupt");
+        let mut h = History::new(PathBuf::from(r"D:\repo"));
+        h.resume = Some("sess-1".into());
+        let pickers = Pickers {
+            options: vec![ConfigOption {
+                id: "model".into(),
+                name: "Model".into(),
+                category: "model".into(),
+                current: "m1".into(),
+                options: vec![("m1".into(), "Model One (subq)".into())],
+            }],
+        };
+        let ledger = Ledger {
+            compactions: vec![Compaction { tokens_before: Some(12000), summary: Some("ok".into()) }],
+            usage: None,
+        };
+        h.save_to(&dir, &[], &pickers, &ledger, "work in progress").unwrap();
+        fs::write(dir.join("00000000000000000001-broken.json"), b"{not valid json").unwrap();
+
+        let (loaded, skipped) = History::read_all_from(&dir).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(skipped.len(), 1);
+        assert!(skipped[0].contains("broken.json"));
+        assert_eq!(loaded[0].pickers, pickers);
+        assert_eq!(loaded[0].ledger, ledger);
+        assert_eq!(loaded[0].draft, "work in progress");
+
+        // Legacy session JSON without new fields still deserializes cleanly.
+        fs::write(
+            dir.join("legacy.json"),
+            r#"{"key":"legacy","workspace":"D:\\repo","resume":null,"turns":[]}"#,
+        )
+        .unwrap();
+        let (loaded2, _) = History::read_all_from(&dir).unwrap();
+        assert_eq!(loaded2.len(), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
