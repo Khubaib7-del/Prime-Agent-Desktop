@@ -3,7 +3,7 @@ members = [".", "crates/pad-core", "crates/pad-fake-engine"]
 
 [package]
 name = "prime-agent-desktop"
-version = "1.3.3"
+version = "1.3.4"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
