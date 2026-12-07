@@ -17,6 +17,8 @@ pub struct Conversation {
     pub busy: bool,
     pub stopping: bool,
     pub connecting: bool,
+    /// Non-blocking mid-turn/idle connection recovery attempt `(attempt, max_attempts)`.
+    pub reconnecting: Option<(u32, u32)>,
     /// The session's subagents, reduced from `session_info_update` frames (src/subagents.rs).
     pub roster: Roster,
 }
@@ -165,6 +167,7 @@ impl Conversation {
         self.busy = true;
         self.stopping = false;
         self.connecting = connecting;
+        self.reconnecting = None;
     }
 
     /// The step the live row describes, from the last event that arrived.
@@ -174,6 +177,9 @@ impl Conversation {
         }
         if self.stopping {
             return "Stopping…";
+        }
+        if self.reconnecting.is_some() {
+            return "Reconnecting…";
         }
         if self.connecting {
             return "Connecting to Prime Agent…";
@@ -226,12 +232,31 @@ impl Conversation {
     }
 
     pub fn apply(&mut self, event: AcpEvent) {
+        match &event {
+            AcpEvent::Reconnecting {
+                attempt,
+                max_attempts,
+                ..
+            } => {
+                // Keep `busy` and live tools intact while transport reconnects in the background.
+                self.reconnecting = Some((*attempt, *max_attempts));
+                return;
+            }
+            AcpEvent::Reconnected => {
+                self.reconnecting = None;
+                return;
+            }
+            _ => {}
+        }
         match event {
             AcpEvent::Subagents(inputs) => {
                 self.apply_subagents(inputs);
                 return;
             }
-            AcpEvent::Disconnected { .. } => self.roster.stop_clocks(clock::now_ms()),
+            AcpEvent::Disconnected { .. } => {
+                self.reconnecting = None;
+                self.roster.stop_clocks(clock::now_ms());
+            }
             _ => {}
         }
         let Some(turn) = self.turns.last_mut() else {
@@ -249,7 +274,10 @@ impl Conversation {
             self.connecting = false;
         }
         match event {
-            AcpEvent::SessionReady { .. } if self.busy => self.connecting = false,
+            AcpEvent::SessionReady { .. } if self.busy => {
+                self.connecting = false;
+                self.reconnecting = None;
+            }
             AcpEvent::Thought { text, .. } if self.busy => {
                 if let Some(Step::Thought(previous)) = turn.steps.last_mut() {
                     previous.text.push_str(&text);
@@ -295,6 +323,7 @@ impl Conversation {
                 turn.worked_ms = turn.started_at.map(|start| now.saturating_sub(start));
                 self.busy = false;
                 self.stopping = false;
+                self.reconnecting = None;
             }
             AcpEvent::TurnFailed { message }
             | AcpEvent::Disconnected { message, .. }
@@ -307,6 +336,7 @@ impl Conversation {
                 self.busy = false;
                 self.stopping = false;
                 self.connecting = false;
+                self.reconnecting = None;
             }
             _ => {}
         }
@@ -747,5 +777,46 @@ mod tests {
         let summary = tool_error_summary(&tool.output).unwrap();
         assert!(summary.contains("kernel startup failed"));
         assert!(summary.contains("SystemTime must be later than UNIX_EPOCH"));
+    }
+
+    #[test]
+    fn mid_turn_reconnect_keeps_busy_and_completes_cleanly() {
+        let mut conversation = Conversation::default();
+        conversation.submit("Continue analysis".into(), vec![], false);
+        conversation.apply(AcpEvent::Text {
+            message_id: None,
+            text: "First part. ".into(),
+        });
+        assert!(conversation.busy);
+
+        conversation.apply(AcpEvent::Reconnecting {
+            attempt: 1,
+            max_attempts: 4,
+            retry_in_ms: 400,
+            reason: "connection reset".into(),
+        });
+        assert!(conversation.busy, "reconnecting must keep turn alive");
+        assert_eq!(conversation.reconnecting, Some((1, 4)));
+        assert_eq!(conversation.activity(), "Reconnecting…");
+        assert_eq!(conversation.turns[0].outcome, None);
+
+        conversation.apply(AcpEvent::Reconnected);
+        assert!(conversation.busy);
+        assert_eq!(conversation.reconnecting, None);
+
+        conversation.apply(AcpEvent::Text {
+            message_id: None,
+            text: "Second part.".into(),
+        });
+        conversation.apply(AcpEvent::TurnEnded {
+            stop_reason: StopReason::EndTurn,
+        });
+        assert!(!conversation.busy);
+        assert_eq!(conversation.reconnecting, None);
+        assert_eq!(conversation.turns[0].outcome, None);
+        assert!(matches!(
+            &conversation.turns[0].steps[0],
+            Step::Text(answer) if answer.text == "First part. Second part."
+        ));
     }
 }

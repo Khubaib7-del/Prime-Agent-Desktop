@@ -404,6 +404,11 @@ enum Connection {
     Idle,
     Connecting,
     Ready,
+    Reconnecting {
+        attempt: u32,
+        max_attempts: u32,
+        reason: String,
+    },
     Failed(String),
 }
 
@@ -1084,6 +1089,7 @@ impl Shell {
             } => {
                 session.history.resume = Some(session_id.clone());
                 session.connection = Connection::Ready;
+                session.status = None;
                 session.pickers.options = config;
                 if replaying {
                     if session.conversation.turns.is_empty() && !session.conversation.busy {
@@ -1165,6 +1171,30 @@ impl Shell {
                 session.status = Some(message);
                 cx.notify();
                 return;
+            }
+            AcpEvent::Reconnecting {
+                attempt,
+                max_attempts,
+                retry_in_ms,
+                reason,
+            } => {
+                // Keep `session.agent` and `connection_gen` intact during non-blocking backoff.
+                session.connection = Connection::Reconnecting {
+                    attempt,
+                    max_attempts,
+                    reason: reason.clone(),
+                };
+                AcpEvent::Reconnecting {
+                    attempt,
+                    max_attempts,
+                    retry_in_ms,
+                    reason,
+                }
+            }
+            AcpEvent::Reconnected => {
+                session.connection = Connection::Ready;
+                session.status = None;
+                AcpEvent::Reconnected
             }
             AcpEvent::UserChunk { .. }
             | AcpEvent::Text { .. }
@@ -1529,6 +1559,25 @@ impl Shell {
         session.status = None;
         let _ = self.ensure_connected(index, cx);
         cx.notify();
+    }
+
+    /// Triggers an immediate retry when reconnecting in the background, or reconnects if failed.
+    fn reconnect_now(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(session) = self.sessions.get(index) else {
+            return;
+        };
+        if session.replay.is_some() || session.origin == SessionOrigin::LocalOnly {
+            return;
+        }
+        if matches!(session.connection, Connection::Reconnecting { .. })
+            && let Some(agent) = &session.agent
+        {
+            if agent.reconnect_now() {
+                cx.notify();
+            }
+            return;
+        }
+        self.reconnect(index, cx);
     }
 
     fn stop(&mut self, cx: &mut Context<Self>) {
@@ -4056,6 +4105,9 @@ impl Shell {
 
         let connection_failed =
             !read_only && matches!(session.connection, Connection::Failed(_)) && !busy && session.replay.is_none();
+        let reconnecting_now = !read_only
+            && session.replay.is_none()
+            && matches!(session.connection, Connection::Reconnecting { .. });
         let connection_note = if read_only {
             Some((
                 "file-text",
@@ -4064,6 +4116,15 @@ impl Shell {
             ))
         } else {
             match &session.connection {
+                Connection::Reconnecting {
+                    attempt,
+                    max_attempts,
+                    reason,
+                } => Some((
+                    "refresh-cw",
+                    format!("Reconnecting… ({attempt}/{max_attempts}) · {reason}"),
+                    p.warning,
+                )),
                 Connection::Connecting if model_label.is_none() => {
                     Some(("loader-circle", "Connecting to Prime Agent…".to_owned(), p.subtle))
                 }
@@ -4201,6 +4262,31 @@ impl Shell {
                                         p,
                                         cx.listener(|shell, _, _, cx| shell.reconnect(shell.active, cx)),
                                     ))
+                                })
+                                .when(reconnecting_now, |r| {
+                                    r.child(
+                                        div()
+                                            .id("connection-reconnect-now")
+                                            .h(px(22.))
+                                            .px(px(8.))
+                                            .flex_none()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .rounded(px(radius::CHIP))
+                                            .bg(p.card)
+                                            .border_1()
+                                            .border_color(p.border)
+                                            .text_size(px(11.5))
+                                            .text_color(p.fg)
+                                            .hover(|b| b.bg(p.hover))
+                                            .cursor_pointer()
+                                            .child(icon("refresh-cw", 11., p.fg))
+                                            .child("Reconnect now")
+                                            .on_click(cx.listener(|shell, _, _, cx| {
+                                                shell.reconnect_now(shell.active, cx)
+                                            })),
+                                    )
                                 }),
                         )
                     })
@@ -5109,6 +5195,50 @@ impl Shell {
                         })
                         .theme(p.theme)
                         .font_size(text::SMALL),
+                    )
+                    .when_some(
+                        live.then_some(session.conversation.reconnecting).flatten(),
+                        |row, (attempt, max_attempts)| {
+                            row.child(div().flex_1()).child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .text_size(px(text::FOOTNOTE))
+                                            .text_color(p.warning)
+                                            .child(icon("refresh-cw", 12., p.warning))
+                                            .child(format!("Reconnecting… ({attempt}/{max_attempts})")),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(ElementId::Name(
+                                                format!("turn-reconnect-now-{turn_index}").into(),
+                                            ))
+                                            .h(px(22.))
+                                            .px(px(8.))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .rounded(px(radius::CHIP))
+                                            .bg(p.raised)
+                                            .border_1()
+                                            .border_color(p.border)
+                                            .text_size(px(11.5))
+                                            .text_color(p.fg)
+                                            .hover(|b| b.bg(p.hover))
+                                            .cursor_pointer()
+                                            .child("Reconnect now")
+                                            .on_click(self.on(move |shell, _, _, cx| {
+                                                shell.reconnect_now(shell.active, cx);
+                                            })),
+                                    ),
+                            )
+                        },
                     ),
             );
         }
