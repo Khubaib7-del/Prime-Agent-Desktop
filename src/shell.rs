@@ -424,6 +424,17 @@ impl Session {
         let context_window = model_window(&pickers);
         let list = ListState::new(turns.len(), ListAlignment::Top, px(800.));
         list.set_follow_mode(FollowMode::Tail);
+        let last_top = Cell::new(turns.len().saturating_sub(1));
+        let last_following = Cell::new(true);
+        list.set_scroll_handler(move |event, window, _| {
+            let top = event.visible_range.start;
+            let following = event.is_following_tail;
+            if top != last_top.get() || following != last_following.get() {
+                last_top.set(top);
+                last_following.set(following);
+                window.refresh();
+            }
+        });
         Self {
             id,
             history,
@@ -6260,6 +6271,97 @@ impl Shell {
                 ),
         }
     }
+
+    /// Vertically centered right-edge navigation ticks showing each query in the active chat.
+    fn turn_rail(&self, cx: &Context<Self>) -> Option<Div> {
+        let p = self.palette;
+        let session = self.session();
+        let turns = &session.conversation.turns;
+        if turns.is_empty() {
+            return None;
+        }
+        let active_turn = active_turn_index(
+            turns.len(),
+            session.list.is_following_tail(),
+            session.list.logical_scroll_top().item_ix,
+        );
+        let last_ix = turns.len() - 1;
+        Some(
+            div()
+                .absolute()
+                .right(px(8.))
+                .top_0()
+                .bottom_0()
+                .flex()
+                .items_center()
+                .child(
+                    div()
+                        .id("turn-rail")
+                        .occlude()
+                        .max_h(px(280.))
+                        .overflow_y_scroll()
+                        .py(px(6.))
+                        .px(px(4.))
+                        .flex()
+                        .flex_col()
+                        .items_end()
+                        .gap(px(2.))
+                        .children(turns.iter().enumerate().map(|(i, turn)| {
+                            let running = session.conversation.busy && i == last_ix;
+                            let is_active = active_turn == Some(i);
+                            let has_error = !running && turn_has_error(turn);
+                            let preview = turn_tick_preview(turn, i, running);
+                            let group_name: SharedString = format!("turn-tick-row-{i}").into();
+                            let bar = if running {
+                                div().w(px(18.)).h(px(3.)).rounded_full().bg(p.accent)
+                            } else if is_active {
+                                div().w(px(18.)).h(px(3.)).rounded_full().bg(p.fg)
+                            } else if has_error {
+                                div()
+                                    .w(px(12.))
+                                    .h(px(3.))
+                                    .rounded_full()
+                                    .bg(p.danger.opacity(0.8))
+                                    .group_hover(group_name.clone(), |b| b.w(px(18.)).bg(p.danger))
+                            } else {
+                                div()
+                                    .w(px(10.))
+                                    .h(px(3.))
+                                    .rounded_full()
+                                    .bg(p.muted.opacity(0.45))
+                                    .group_hover(group_name.clone(), |b| b.w(px(16.)).bg(p.fg))
+                            };
+                            div()
+                                .id(("turn-tick", i))
+                                .group(group_name)
+                                .h(px(12.))
+                                .w(px(24.))
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .justify_end()
+                                .cursor_pointer()
+                                .child(bar)
+                                .tooltip(tooltip(p, preview))
+                                .on_click(cx.listener(move |shell, _, _, cx| {
+                                    let session = &shell.sessions[shell.active];
+                                    let count = session.conversation.turns.len();
+                                    if i + 1 == count {
+                                        session.list.scroll_to_end();
+                                        session.list.set_follow_mode(FollowMode::Tail);
+                                    } else if i < count {
+                                        session.list.set_follow_mode(FollowMode::Normal);
+                                        session.list.scroll_to(ListOffset {
+                                            item_ix: i,
+                                            offset_in_item: px(0.),
+                                        });
+                                    }
+                                    cx.notify();
+                                }))
+                        })),
+                ),
+        )
+    }
 }
 
 impl Focusable for Shell {
@@ -6357,6 +6459,7 @@ impl Render for Shell {
                     .min_h_0()
                     .relative()
                     .child(transcript)
+                    .children(self.turn_rail(cx))
                     .when(away, |area| {
                         area.child(
                             div().absolute().bottom(px(12.)).w_full().flex().justify_center().child(
@@ -6525,6 +6628,53 @@ fn palette_for(prefs: &Prefs, window: &Window) -> Palette {
     let system_dark = matches!(window.appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark);
     let palette = if prefs.theme.is_dark(system_dark) { Palette::dark() } else { Palette::light() };
     palette.with_accent(prefs.accent)
+}
+
+fn active_turn_index(turn_count: usize, following_tail: bool, scroll_top_ix: usize) -> Option<usize> {
+    if turn_count == 0 {
+        return None;
+    }
+    if following_tail {
+        Some(turn_count - 1)
+    } else {
+        Some(scroll_top_ix.min(turn_count - 1))
+    }
+}
+
+fn turn_has_error(turn: &crate::conversation::Turn) -> bool {
+    let outcome_err = turn
+        .outcome
+        .as_deref()
+        .is_some_and(|o| !matches!(o, "" | "end_turn" | "Stopped"));
+    outcome_err
+        || turn
+            .steps
+            .iter()
+            .any(|step| matches!(step, Step::Tool(tool) if tool.failed()))
+}
+
+fn turn_tick_preview(turn: &crate::conversation::Turn, index: usize, running: bool) -> String {
+    let raw = turn
+        .prompt
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .map(str::trim)
+        .or_else(|| (!turn.attachments.is_empty()).then_some("Attached files"))
+        .unwrap_or("Empty prompt");
+    let snippet = if raw.chars().count() > 52 {
+        let head: String = raw.chars().take(51).collect();
+        format!("{head}…")
+    } else {
+        raw.to_owned()
+    };
+    let suffix = if running {
+        " · Running"
+    } else if turn_has_error(turn) {
+        " · Error"
+    } else {
+        ""
+    };
+    format!("Query {} · {snippet}{suffix}", index + 1)
 }
 
 /// The current model's context window, from its provider's saved model list
@@ -7117,5 +7267,57 @@ mod tests {
         assert_eq!(a, b);
         #[cfg(windows)]
         assert_eq!(a, normalize_workspace_key(Path::new(r"d:\prime agent dektop\app/")));
+    }
+
+    #[test]
+    fn turn_rail_tracks_active_errors_and_previews() {
+        assert_eq!(active_turn_index(0, true, 0), None);
+        assert_eq!(active_turn_index(4, true, 1), Some(3));
+        assert_eq!(active_turn_index(4, false, 1), Some(1));
+        assert_eq!(active_turn_index(4, false, 99), Some(3));
+
+        let ok_turn = crate::conversation::Turn {
+            prompt: "Write Johnson's algorithm in Python".into(),
+            attachments: Vec::new(),
+            steps: Vec::new(),
+            outcome: Some("end_turn".into()),
+            worked_ms: Some(1200),
+            started_at: None,
+        };
+        assert!(!turn_has_error(&ok_turn));
+        assert_eq!(
+            turn_tick_preview(&ok_turn, 0, false),
+            "Query 1 · Write Johnson's algorithm in Python"
+        );
+        assert_eq!(
+            turn_tick_preview(&ok_turn, 1, true),
+            "Query 2 · Write Johnson's algorithm in Python · Running"
+        );
+
+        let err_turn = crate::conversation::Turn {
+            prompt: "Run failing cell".into(),
+            attachments: Vec::new(),
+            steps: vec![Step::Tool(Tool {
+                id: "1".into(),
+                title: "Python".into(),
+                status: "failed".into(),
+                output: "error".into(),
+                expanded: false,
+                kind: "execute".into(),
+                target: None,
+                locations: Vec::new(),
+                code: None,
+                started_at: None,
+                ended_at: None,
+            })],
+            outcome: None,
+            worked_ms: None,
+            started_at: None,
+        };
+        assert!(turn_has_error(&err_turn));
+        assert_eq!(
+            turn_tick_preview(&err_turn, 2, false),
+            "Query 3 · Run failing cell · Error"
+        );
     }
 }
