@@ -38,6 +38,12 @@ SolidCompression=yes
 WizardStyle=modern
 CloseApplications=yes
 RestartApplications=no
+; Inno Setup 6.7+ enables Windows RedirectionGuard by default, which is inherited by
+; child processes under PrivilegesRequired=lowest (even on 6.7.4+) and breaks uv's
+; user-owned Python NTFS junctions with WinError 448 / uv trampoline os error 2.
+#if VER >= EncodeVer(6, 7)
+RedirectionGuard=no
+#endif
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -58,7 +64,7 @@ Name: "{autoprograms}\Prime Agent Desktop"; Filename: "{app}\prime-agent-desktop
 Name: "{autodesktop}\Prime Agent Desktop"; Filename: "{app}\prime-agent-desktop.exe"; WorkingDir: "{%USERPROFILE}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\prime-agent-desktop.exe"; WorkingDir: "{%USERPROFILE}"; Description: "{cm:LaunchProgram,Prime Agent Desktop}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\prime-agent-desktop.exe"; WorkingDir: "{%USERPROFILE}"; Description: "{cm:LaunchProgram,Prime Agent Desktop}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 ; The in-app updater (src/update.rs) runs this installer with /SILENT ... /RELAUNCH=1 and quits:
 ; start the new version when the silent install is done.
 Filename: "{app}\prime-agent-desktop.exe"; WorkingDir: "{%USERPROFILE}"; Flags: nowait runasoriginaluser; Check: RelaunchRequested

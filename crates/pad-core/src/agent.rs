@@ -292,6 +292,59 @@ pub fn default_agent_dir() -> Option<PathBuf> {
         .or_else(|| home().map(|h| h.join(".prime").join("agent")))
 }
 
+/// Returns `true` if the current Windows process has `ProcessRedirectionTrustPolicy`
+/// (`EnforceRedirectionTrust`) enabled — typically inherited from an unelevated Inno Setup
+/// 6.7+ launcher — which rejects `uv`'s user-owned Python NTFS junctions with `os error 448`.
+pub fn redirection_guard_enforced() -> bool {
+    #[cfg(windows)]
+    {
+        use std::mem::size_of;
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcess, GetProcessMitigationPolicy, ProcessRedirectionTrustPolicy,
+        };
+        #[repr(C)]
+        struct RedirectionTrustPolicy {
+            flags: u32,
+        }
+        let mut policy = RedirectionTrustPolicy { flags: 0 };
+        let ok = unsafe {
+            GetProcessMitigationPolicy(
+                GetCurrentProcess(),
+                ProcessRedirectionTrustPolicy,
+                (&raw mut policy).cast(),
+                size_of::<RedirectionTrustPolicy>(),
+            )
+        };
+        ok != 0 && (policy.flags & 1) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Appends an actionable recovery hint when a Python kernel tool failure matches a Windows `uv`
+/// trampoline / NTFS junction error (`os error 448` or `uv trampoline failed`).
+pub(crate) fn annotate_kernel_error(output: String, redirection_guard: bool) -> String {
+    let lower = output.to_ascii_lowercase();
+    let is_trampoline_error = lower.contains("uv trampoline failed to spawn python child process")
+        || lower.contains("untrusted mount point")
+        || lower.contains("os error 448");
+    if !is_trampoline_error || output.contains("\n\nHint:") {
+        return output;
+    }
+    let hint = if redirection_guard {
+        "Hint: Prime Agent Desktop inherited Windows RedirectionGuard (typically from an installer auto-launch), which blocks uv's Python junction. Close the app completely and reopen it from the Start Menu."
+    } else {
+        "Hint: Open Settings > Connection and click Repair kernel to rebuild the Python kernel environment."
+    };
+    if output.is_empty() {
+        hint.to_owned()
+    } else {
+        format!("{output}\n\n{hint}")
+    }
+}
+
 /// Where the release zip and installer put Prime Agent: `prime-agent\` beside the desktop exe.
 fn bundled_dir(exe_dir: &Path) -> PathBuf {
     exe_dir.join("prime-agent")
@@ -716,6 +769,7 @@ fn run(
     let mut prompt_capabilities = Value::Null;
     let mut permissions = Vec::new();
     let mut config_requests = Vec::new();
+    let mut pending_configs: Vec<(String, String)> = Vec::new();
     let mut open_tools = OpenToolTracker::default();
 
     loop {
@@ -740,11 +794,31 @@ fn run(
                     if active.is_some() {
                         let _ = send(&mut input, &cancel(id));
                     }
-                    let _ = send(
+                    let close_id = next_id;
+                    if send(
                         &mut input,
-                        &json!({"jsonrpc":"2.0","id":next_id,
+                        &json!({"jsonrpc":"2.0","id":close_id,
                         "method":"session/close","params":{"sessionId":id}}),
-                    );
+                    )
+                    .is_ok()
+                    {
+                        let close_deadline = Instant::now() + Duration::from_secs(2);
+                        loop {
+                            let rem = close_deadline.saturating_duration_since(Instant::now());
+                            if rem.is_zero() {
+                                break;
+                            }
+                            match inbox.recv_timeout(rem) {
+                                Ok(Message::Frame(frame))
+                                    if frame["id"].as_u64() == Some(close_id) =>
+                                {
+                                    break;
+                                }
+                                Ok(Message::Closed) | Err(_) => break,
+                                Ok(_) => continue,
+                            }
+                        }
+                    }
                 }
                 break;
             }
@@ -797,6 +871,12 @@ fn run(
                     )?;
                     config_requests.push(next_id);
                     next_id += 1;
+                } else if let Some(existing) =
+                    pending_configs.iter_mut().find(|(id, _)| *id == config_id)
+                {
+                    existing.1 = value;
+                } else {
+                    pending_configs.push((config_id, value));
                 }
                 continue;
             }
@@ -835,8 +915,12 @@ fn run(
                             )?;
                         }
                     } else if method == "session/update"
-                        && frame["params"]["sessionId"].as_str() == session.as_deref()
-                        && session.is_some()
+                        && session
+                            .as_deref()
+                            .or(resume.as_deref())
+                            .is_some_and(|expected| {
+                                frame["params"]["sessionId"].as_str() == Some(expected)
+                            })
                     {
                         let value = &frame["params"]["update"];
                         // Turn output only while a prompt runs; session-scoped updates (pickers,
@@ -905,7 +989,16 @@ fn run(
                         session = Some(id.clone());
                         deadline = None;
                         let config = ConfigOption::parse_list(&frame["result"]["configOptions"]);
-                        emit(Event::Ready(id, config))?;
+                        emit(Event::Ready(id.clone(), config))?;
+                        for (config_id, value) in pending_configs.drain(..) {
+                            send(
+                                &mut input,
+                                &json!({"jsonrpc":"2.0","id":next_id,"method":"session/set_config_option",
+                                "params":{"sessionId":id,"configId":config_id,"value":value}}),
+                            )?;
+                            config_requests.push(next_id);
+                            next_id += 1;
+                        }
                     }
                     Some(id) if config_requests.contains(&id) => {
                         config_requests.retain(|pending| *pending != id);
@@ -1037,7 +1130,10 @@ pub fn updates(value: &Value) -> Vec<Event> {
                     .flatten()
                     .filter_map(|location| location["path"].as_str().map(str::to_owned))
                     .collect(),
-                output: extract_tool_output(value),
+                output: annotate_kernel_error(
+                    extract_tool_output(value),
+                    redirection_guard_enforced(),
+                ),
             })]
         }
         "config_option_update" => vec![Event::Config(ConfigOption::parse_list(
@@ -1498,6 +1594,20 @@ mod tests {
             Some(Event::Tool(ToolPatch { id, output, .. }))
             if id == "c2" && output == "Direct error line"
         ));
+    }
+
+    #[test]
+    fn kernel_error_annotation_guides_recovery() {
+        let raw = "error: uv trampoline failed to spawn Python child process\n  Caused by: entity not found (os error 2)".to_owned();
+        let guarded = annotate_kernel_error(raw.clone(), true);
+        assert!(guarded.contains("RedirectionGuard"));
+        assert!(guarded.contains("Start Menu"));
+        // Calling twice does not duplicate the hint.
+        assert_eq!(annotate_kernel_error(guarded.clone(), true), guarded);
+
+        let normal = annotate_kernel_error(raw, false);
+        assert!(normal.contains("Repair kernel"));
+        assert_eq!(annotate_kernel_error("ok output".into(), true), "ok output");
     }
 
     #[test]
