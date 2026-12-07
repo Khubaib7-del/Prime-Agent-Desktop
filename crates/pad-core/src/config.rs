@@ -2,10 +2,11 @@
 //! meta.rs). Values are opaque: a model value is a serialized `[provider, model-id]` pair that is
 //! round-tripped to `session/set_config_option`, never parsed.
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// One ACP `SessionConfigOption` of the select form.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigOption {
     pub id: String,
     pub name: String,
@@ -58,7 +59,8 @@ impl ConfigOption {
 }
 
 /// The picker options the composer shows, found by category (falling back to the id).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Pickers {
     pub options: Vec<ConfigOption>,
 }

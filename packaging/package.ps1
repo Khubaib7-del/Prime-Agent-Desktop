@@ -100,6 +100,11 @@ if (-not $SkipInstaller) {
       Where-Object { Test-Path $_ } | Select-Object -First 1
   }
   if (-not $iscc) { throw "ISCC.exe (Inno Setup 6) not found; install it or pass -SkipInstaller." }
+  if (-not (Select-String -Path "packaging/prime-agent-desktop.iss" -Pattern '^\s*RedirectionGuard\s*=\s*no\b' -Quiet)) {
+    throw "packaging/prime-agent-desktop.iss must set RedirectionGuard=no (required for uv Python junctions on Windows)."
+  }
+  $isccVer = (Get-Item $iscc).VersionInfo.ProductVersion
+  Write-Host "ISCC $isccVer"
   & $iscc /Qp "/DAppVersion=$version" "/DSourceDir=$((Resolve-Path $stage).Path)" "/DOutputDir=$((Resolve-Path $Out).Path)" "/DIconFile=$((Resolve-Path assets/brand/prime-agent.ico).Path)" packaging/prime-agent-desktop.iss
   if ($LASTEXITCODE -ne 0) { throw "ISCC exited $LASTEXITCODE" }
   $setup = Join-Path $Out "PrimeAgentDesktop-Setup-x64.exe"

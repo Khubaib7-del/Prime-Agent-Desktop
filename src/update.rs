@@ -39,7 +39,14 @@ pub const SUMS: &str = "SHA256SUMS.txt";
 /// Inno Setup's switches: no wizard pages but its progress window (`/SILENT`), no message
 /// boxes, no reboot, close apps holding its files, and `/RELAUNCH=1`, which the installer
 /// script (packaging/prime-agent-desktop.iss) reads to start the new version when it is done.
-pub const INSTALLER_ARGS: [&str; 5] = ["/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS", "/RELAUNCH=1"];
+pub const INSTALLER_ARGS: [&str; 6] = [
+    "/SILENT",
+    "/SUPPRESSMSGBOXES",
+    "/NORESTART",
+    "/CLOSEAPPLICATIONS",
+    "/RELAUNCH=1",
+    "/NOREDIRECTIONGUARD",
+];
 const FIRST_CHECK: Duration = Duration::from_secs(5);
 const CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 const POLL: Duration = Duration::from_millis(250);
@@ -604,9 +611,18 @@ mod tests {
 
     #[test]
     fn installer_runs_silently_and_relaunches() {
-        assert!(INSTALLER_ARGS.contains(&"/SILENT") && INSTALLER_ARGS.contains(&"/RELAUNCH=1"));
+        assert!(
+            INSTALLER_ARGS.contains(&"/SILENT")
+                && INSTALLER_ARGS.contains(&"/RELAUNCH=1")
+                && INSTALLER_ARGS.contains(&"/NOREDIRECTIONGUARD")
+        );
         let iss = include_str!("../packaging/prime-agent-desktop.iss");
         assert!(iss.contains("{param:relaunch|0}"), "the installer reads /RELAUNCH");
+        assert!(iss.contains("RedirectionGuard=no"), "installer disables RedirectionGuard for uv Python junctions");
+        assert!(
+            iss.contains("skipifsilent runasoriginaluser"),
+            "interactive postinstall relaunch drops elevation"
+        );
     }
 
     #[test]

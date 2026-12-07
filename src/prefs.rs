@@ -125,11 +125,31 @@ pub struct Prefs {
     /// Settings > Appearance > "Reduce motion" (src/motion.rs). Off by default; Windows'
     /// "Show animations" being off reduces motion either way.
     pub reduce_motion: bool,
+    /// Session key that was active when the app closed, restored at next launch.
+    pub last_active_session: Option<String>,
+    /// Workspace directory of the last active session.
+    pub last_workspace: Option<PathBuf>,
+    /// Whether the left sidebar is open.
+    pub sidebar_open: bool,
+    /// Project folders currently collapsed in the sidebar.
+    pub collapsed_projects: Vec<PathBuf>,
+    /// Whether the sidebar's Archived section is expanded.
+    pub archived_open: bool,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Self { theme: ThemeChoice::default(), accent: Accent::default(), check_updates: true, reduce_motion: false }
+        Self {
+            theme: ThemeChoice::default(),
+            accent: Accent::default(),
+            check_updates: true,
+            reduce_motion: false,
+            last_active_session: None,
+            last_workspace: None,
+            sidebar_open: true,
+            collapsed_projects: Vec::new(),
+            archived_open: false,
+        }
     }
 }
 
@@ -197,17 +217,27 @@ mod tests {
     fn prefs_round_trip() {
         let dir = std::env::temp_dir().join(format!("prime-prefs-{}", std::process::id()));
         let path = dir.join("app.json");
-        let prefs = Prefs { theme: ThemeChoice::System, accent: Accent::Violet, check_updates: false, reduce_motion: true };
+        let prefs = Prefs {
+            theme: ThemeChoice::System,
+            accent: Accent::Violet,
+            check_updates: false,
+            reduce_motion: true,
+            last_active_session: Some("12345-99-0".into()),
+            last_workspace: Some(PathBuf::from(r"D:\repo")),
+            sidebar_open: false,
+            collapsed_projects: vec![PathBuf::from(r"D:\other")],
+            archived_open: true,
+        };
         prefs.save_to(&path).unwrap();
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("\"system\"") && text.contains("\"violet\"") && text.contains("\"checkUpdates\": false"));
+        assert!(text.contains("\"lastActiveSession\": \"12345-99-0\"") && text.contains("\"sidebarOpen\": false"));
         assert_eq!(Prefs::load_from(&path), Some(prefs));
-        // An app.json from before the accent and update settings still loads, on the defaults
-        // (update checks on).
+        // An app.json from before the accent, update and UI layout settings still loads cleanly.
         fs::write(&path, r#"{"theme":"light"}"#).unwrap();
         assert_eq!(
             Prefs::load_from(&path),
-            Some(Prefs { theme: ThemeChoice::Light, accent: Accent::Mono, check_updates: true, reduce_motion: false })
+            Some(Prefs { theme: ThemeChoice::Light, ..Prefs::default() })
         );
         assert_eq!(Prefs::load_from(&dir.join("missing.json")), None);
         let _ = fs::remove_dir_all(dir);

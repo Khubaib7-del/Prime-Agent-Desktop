@@ -65,6 +65,112 @@ fn kernel_python_path(agent_dir: &Path) -> PathBuf {
     }
 }
 
+/// Parses `home = <path>` from a `pyvenv.cfg` file.
+pub(crate) fn parse_pyvenv_home(pyvenv_cfg: &Path) -> Option<PathBuf> {
+    let text = fs::read_to_string(pyvenv_cfg).ok()?;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let Some((key, val)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if key.trim().eq_ignore_ascii_case("home") {
+            let cleaned = val.trim().trim_matches('"').trim_matches('\'').trim();
+            if !cleaned.is_empty() {
+                return Some(PathBuf::from(cleaned));
+            }
+        }
+    }
+    None
+}
+
+fn broken_pyvenv_home(venv: &Path) -> Option<PathBuf> {
+    let cfg = venv.join("pyvenv.cfg");
+    if !cfg.is_file() {
+        return None;
+    }
+    let home = parse_pyvenv_home(&cfg)?;
+    let python = home.join(if cfg!(windows) { "python.exe" } else { "python3" });
+    (!home.is_dir() || (!python.is_file() && !home.join("python").is_file())).then_some(home)
+}
+
+fn probe_kernel_python(py: &Path) -> Result<String, String> {
+    let mut cmd = Command::new(py);
+    cmd.args(["-c", "import sys; print(sys.version.split()[0])"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let output = child.wait_with_output().map_err(|e| e.to_string())?;
+                let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+                if status.success() && !stdout.is_empty() {
+                    return Ok(stdout);
+                }
+                let detail = stderr
+                    .lines()
+                    .find(|l| !l.trim().is_empty())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("exit {status}"));
+                return Err(detail);
+            }
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(25)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("timed out starting python.exe".into());
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e.to_string());
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn stop_lingering_engine_processes(engine: &Path) {
+    let Some(dir) = engine.parent() else {
+        return;
+    };
+    let escaped = dir.to_string_lossy().replace('\'', "''");
+    let script = format!(
+        "Get-Process prime-agent -ErrorAction SilentlyContinue | Where-Object {{ $_.Path -like '{escaped}\\*' }} | Stop-Process -Force"
+    );
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    use std::os::windows::process::CommandExt;
+    cmd.creation_flags(0x0800_0000);
+    if let Ok(mut child) = cmd.spawn() {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) | Err(_) => break,
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(25)),
+                Ok(None) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+            }
+        }
+    }
+}
+
 fn probe_engine_version(engine: &Path) -> Option<String> {
     let mut cmd = Command::new(engine);
     cmd.arg("--version")
@@ -249,7 +355,53 @@ pub fn diagnose_with(
         Some(dir) => {
             let py = kernel_python_path(dir);
             let venv = kernel_venv_dir(dir);
-            if py.is_file() {
+            if probe_version && agent::redirection_guard_enforced() {
+                needs_repair = true;
+                CheckItem {
+                    id: "kernel",
+                    label: "Python kernel",
+                    status: CheckStatus::Error,
+                    detail: "Windows RedirectionGuard is active on this process (usually from an installer launch), which blocks uv's Python junction. Close the app completely and reopen it from the Start Menu.".into(),
+                }
+            } else if py.is_file() {
+                if let Some(missing_home) = broken_pyvenv_home(&venv) {
+                    needs_repair = true;
+                    CheckItem {
+                        id: "kernel",
+                        label: "Python kernel",
+                        status: CheckStatus::Error,
+                        detail: format!(
+                            "Broken uv Python target in pyvenv.cfg ({}). Click Repair kernel.",
+                            missing_home.display()
+                        ),
+                    }
+                } else if probe_version {
+                    match probe_kernel_python(&py) {
+                        Ok(ver) => CheckItem {
+                            id: "kernel",
+                            label: "Python kernel",
+                            status: CheckStatus::Ok,
+                            detail: format!("Ready · Python {ver} · {}", py.display()),
+                        },
+                        Err(err) => {
+                            needs_repair = true;
+                            CheckItem {
+                                id: "kernel",
+                                label: "Python kernel",
+                                status: CheckStatus::Error,
+                                detail: format!("Python kernel failed to start ({err}). Click Repair kernel."),
+                            }
+                        }
+                    }
+                } else {
+                    CheckItem {
+                        id: "kernel",
+                        label: "Python kernel",
+                        status: CheckStatus::Ok,
+                        detail: format!("Ready · {}", py.display()),
+                    }
+                }
+            } else if venv.is_dir() {
                 CheckItem {
                     id: "kernel",
                     label: "Python kernel",
@@ -376,7 +528,13 @@ pub fn repair_with(
         let venv = kernel_venv_dir(dir);
         let py = kernel_python_path(dir);
         let incomplete = venv.is_dir() && !py.is_file();
-        if (reset_kernel_venv || incomplete) && venv.is_dir() {
+        let broken_home = py.is_file() && broken_pyvenv_home(&venv).is_some();
+        let broken_probe = probe_version && py.is_file() && probe_kernel_python(&py).is_err();
+        if (reset_kernel_venv || incomplete || broken_home || broken_probe) && venv.is_dir() {
+            #[cfg(windows)]
+            if probe_version {
+                stop_lingering_engine_processes(engine);
+            }
             match fs::remove_dir_all(&venv) {
                 Ok(()) => actions.push(format!("Removed stale kernel environment at {}.", venv.display())),
                 Err(err) => actions.push(format!("Could not remove {}: {err}", venv.display())),
@@ -533,6 +691,55 @@ mod tests {
         assert!(!kernel_venv_dir(&agent_dir).exists());
         assert!(!reset.actions.is_empty());
         assert!(!reset.doctor.needs_repair);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn diagnose_and_repair_detect_broken_pyvenv_home() {
+        let root = scratch("broken-pyvenv");
+        let app_dir = root.join("app");
+        let engine = app_dir.join(if cfg!(windows) { "prime-agent.exe" } else { "prime-agent" });
+        let home = root.join("home");
+        let agent_dir = home.join(".prime").join("agent");
+        let path_dir = root.join("bin");
+        let path_uv = path_dir.join(if cfg!(windows) { "uv.exe" } else { "uv" });
+        let venv = kernel_venv_dir(&agent_dir);
+        let missing_python = root.join("missing-cpython-3.11");
+
+        touch(&engine);
+        touch(&path_uv);
+        touch(&kernel_python_path(&agent_dir));
+        fs::write(
+            venv.join("pyvenv.cfg"),
+            format!("home = {}\nimplementation = CPython\n", missing_python.display()),
+        )
+        .unwrap();
+        let path_var = env::join_paths([&path_dir]).unwrap();
+
+        let before = diagnose_with(
+            Some(&app_dir),
+            &engine,
+            Some(&home),
+            Some(&path_var),
+            Some(&agent_dir),
+            false,
+        );
+        assert!(before.needs_repair);
+        assert_eq!(check(&before, "kernel").status, CheckStatus::Error);
+        assert!(check(&before, "kernel").detail.contains("pyvenv.cfg"));
+
+        let after = repair_with(
+            Some(&app_dir),
+            &engine,
+            Some(&home),
+            Some(&path_var),
+            Some(&agent_dir),
+            false,
+            false,
+        );
+        assert!(!venv.exists());
+        assert!(!after.doctor.needs_repair);
+        assert_eq!(check(&after.doctor, "kernel").status, CheckStatus::Ok);
         let _ = fs::remove_dir_all(&root);
     }
 }
