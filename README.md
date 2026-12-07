@@ -52,9 +52,10 @@ your PC". Choose **More info → Run anyway**.
 
 Screenshots from Windows CI, 2026-12-05 (v1.2.0).
 
-## Highlights (v1.3.3, released 2026-12-07)
+## Highlights (v1.3.4, released 2026-12-08)
 
-- **Kernel, UI & session stability** (new in 1.3.3): disables Inno Setup `RedirectionGuard` so Windows `uv` trampolines spawn Python cleanly without access errors, switches kernel readiness to a real Python execution probe with session cleanup, replaces GPUI sidebar hover/active flicker with spring-eased glide and steady active rows, adds atomic debounced session & layout persistence with full per-chat state isolation, and adds a right-edge Turn-Tick Navigation Rail for jumping between turns.
+- **ACP client, connection recovery & message chrome** (new in 1.3.4): replaces the single-loop client with typed `pad-core::acp` events, `session/load` replay, `session/list` engine-and-local merge, and an offline `pad-fake-engine` Windows CI suite; keeps active turns alive across transient drops with visual `Reconnecting…` indicators and `Reconnect now`; launches on one clean `New session` without duplicate ghost chats; starts the right pane empty with a working center `+` and quick-open pills; and adds user/assistant Copy (`✓ Copied`), inline prompt Edit with a `Prompt edited` divider, WhatsApp-style Reply/Quote, Retry, and `.md` / language-matched code file Export.
+- **Kernel, UI & session stability** (1.3.3): disables Inno Setup `RedirectionGuard` so Windows `uv` trampolines spawn Python cleanly without access errors, switches kernel readiness to a real Python execution probe with session cleanup, replaces GPUI sidebar hover/active flicker with spring-eased glide and steady active rows, adds atomic debounced session & layout persistence with full per-chat state isolation, and adds a right-edge Turn-Tick Navigation Rail for jumping between turns.
 - **Kernel & daemon reliability** (1.3.2): extracts the GPUI-free `crates/pad-core`
   backend, bootstraps bundled `uv.exe` to `~/.local/bin/uv.exe` when missing from `PATH` so
   detached `prime-agent` daemon workers find it cleanly, repairs pre-epoch timestamps in both
