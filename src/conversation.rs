@@ -1,9 +1,9 @@
-//! A session's transcript, built only from ACP events (`crate::agent::Event`). Nothing here
+//! A session's transcript, built only from ACP events (`crate::acp::AcpEvent`). Nothing here
 //! invents activity: a step exists because a frame said so, and the live state ends with the
 //! prompt response.
 
 use crate::{
-    agent::{Event, ToolPatch},
+    acp::{AcpEvent, StopReason, ToolContent, ToolPatch},
     clock,
     stream::StreamDoc,
     subagents::{self, LiveTool, Roster},
@@ -90,6 +90,12 @@ pub struct Tool {
     pub target: Option<String>,
     #[serde(default)]
     pub locations: Vec<String>,
+    /// Python-cell diff count reported via `_meta["ai.primeintellect.prime-agent"].diffCount`.
+    #[serde(default)]
+    pub diff_count: Option<u64>,
+    /// Real structured diffs emitted via ACP `ToolContent::Diff` (not serialised in compact summary).
+    #[serde(skip)]
+    pub diffs: Vec<(String, Option<String>, String)>,
     /// A Python cell's whole `rawInput.code` (not stored): the Subagents pane reads the
     /// `rlm.spawn(…)` calls in it.
     #[serde(skip)]
@@ -219,25 +225,32 @@ impl Conversation {
             .position(|step| matches!(step, Step::Tool(tool) if tool.id == id))
     }
 
-    pub fn apply(&mut self, event: Event) {
+    pub fn apply(&mut self, event: AcpEvent) {
         match event {
-            Event::Subagents(inputs) => {
+            AcpEvent::Subagents(inputs) => {
                 self.apply_subagents(inputs);
                 return;
             }
-            Event::Disconnected(_) => self.roster.stop_clocks(clock::now_ms()),
+            AcpEvent::Disconnected { .. } => self.roster.stop_clocks(clock::now_ms()),
             _ => {}
         }
         let Some(turn) = self.turns.last_mut() else {
             return;
         };
         let now = clock::now_ms();
-        if !matches!(event, Event::Ready(..) | Event::Config(_) | Event::ConfigError(_)) {
+        if !matches!(
+            event,
+            AcpEvent::Connected { .. }
+                | AcpEvent::SessionReady { .. }
+                | AcpEvent::ReplayDone
+                | AcpEvent::Config(_)
+                | AcpEvent::ConfigError { .. }
+        ) {
             self.connecting = false;
         }
         match event {
-            Event::Ready(..) if self.busy => self.connecting = false,
-            Event::Thought(text) if self.busy => {
+            AcpEvent::SessionReady { .. } if self.busy => self.connecting = false,
+            AcpEvent::Thought { text, .. } if self.busy => {
                 if let Some(Step::Thought(previous)) = turn.steps.last_mut() {
                     previous.text.push_str(&text);
                 } else {
@@ -248,7 +261,7 @@ impl Conversation {
                     }));
                 }
             }
-            Event::Text(text) if self.busy => {
+            AcpEvent::Text { text, .. } if self.busy => {
                 close_thought(&mut turn.steps, now);
                 if let Some(Step::Text(previous)) = turn.steps.last_mut() {
                     previous.push_str(&text);
@@ -256,34 +269,37 @@ impl Conversation {
                     turn.steps.push(Step::Text(Answer::new(text)));
                 }
             }
-            Event::Tool(patch) if self.busy => {
+            AcpEvent::Tool(patch) if self.busy => {
                 close_thought(&mut turn.steps, now);
-                apply_tool(&mut turn.steps, patch, now);
+                apply_tool(&mut turn.steps, patch, Some(now));
             }
-            Event::Finished(reason) if self.busy => {
+            AcpEvent::TurnEnded { stop_reason } if self.busy => {
                 close_thought(&mut turn.steps, now);
                 settle_tools(
                     &mut turn.steps,
-                    if reason == "cancelled" {
+                    if stop_reason == StopReason::Cancelled {
                         "cancelled"
                     } else {
                         "incomplete"
                     },
                     now,
                 );
-                turn.outcome = match reason.as_str() {
-                    "end_turn" => None,
-                    "cancelled" => Some("Stopped".into()),
-                    "max_tokens" => Some("Output limit reached".into()),
-                    "max_turn_requests" => Some("Turn request limit reached".into()),
-                    "refusal" => Some("Prime Agent declined this request".into()),
-                    _ => Some(format!("Turn ended ({reason})")),
+                turn.outcome = match stop_reason {
+                    StopReason::EndTurn => None,
+                    StopReason::Cancelled => Some("Stopped".into()),
+                    StopReason::MaxTokens => Some("Output limit reached".into()),
+                    StopReason::MaxTurnRequests => Some("Turn request limit reached".into()),
+                    StopReason::Refusal => Some("Prime Agent declined this request".into()),
+                    StopReason::Other(reason) => Some(format!("Turn ended ({reason})")),
                 };
                 turn.worked_ms = turn.started_at.map(|start| now.saturating_sub(start));
                 self.busy = false;
                 self.stopping = false;
             }
-            Event::PromptError(message) | Event::Disconnected(message) if self.busy => {
+            AcpEvent::TurnFailed { message }
+            | AcpEvent::Disconnected { message, .. }
+                if self.busy =>
+            {
                 close_thought(&mut turn.steps, now);
                 settle_tools(&mut turn.steps, "interrupted", now);
                 turn.outcome = Some(message);
@@ -294,6 +310,78 @@ impl Conversation {
             }
             _ => {}
         }
+    }
+
+    /// Replays a `session/load` history event into a non-live turn (never starts clocks, timers, or
+    /// running rows).
+    pub fn apply_replay(&mut self, event: AcpEvent) {
+        match event {
+            AcpEvent::Subagents(inputs) => {
+                let cx = subagents::Context {
+                    now_ms: clock::now_ms(),
+                    prompting: false,
+                    live_tools: &[],
+                };
+                for input in inputs {
+                    self.roster.apply(input, cx);
+                }
+            }
+            AcpEvent::UserChunk { text, .. } => {
+                if let Some(last) = self.turns.last_mut()
+                    && last.steps.is_empty()
+                    && last.outcome.is_none()
+                {
+                    last.prompt.push_str(&text);
+                } else {
+                    self.turns.push(Turn {
+                        prompt: text,
+                        attachments: Vec::new(),
+                        steps: Vec::new(),
+                        outcome: None,
+                        worked_ms: None,
+                        started_at: None,
+                    });
+                }
+            }
+            AcpEvent::Thought { text, .. } => {
+                let turn = self.ensure_replay_turn();
+                if let Some(Step::Thought(prev)) = turn.steps.last_mut() {
+                    prev.text.push_str(&text);
+                } else {
+                    turn.steps.push(Step::Thought(Thought {
+                        text,
+                        ..Thought::default()
+                    }));
+                }
+            }
+            AcpEvent::Text { text, .. } => {
+                let turn = self.ensure_replay_turn();
+                if let Some(Step::Text(prev)) = turn.steps.last_mut() {
+                    prev.push_str(&text);
+                } else {
+                    turn.steps.push(Step::Text(Answer::new(text)));
+                }
+            }
+            AcpEvent::Tool(patch) => {
+                let turn = self.ensure_replay_turn();
+                apply_tool(&mut turn.steps, patch, None);
+            }
+            _ => {}
+        }
+    }
+
+    fn ensure_replay_turn(&mut self) -> &mut Turn {
+        if self.turns.is_empty() {
+            self.turns.push(Turn {
+                prompt: "Resumed session".into(),
+                attachments: Vec::new(),
+                steps: Vec::new(),
+                outcome: None,
+                worked_ms: None,
+                started_at: None,
+            });
+        }
+        self.turns.last_mut().expect("at least one replay turn")
     }
 }
 
@@ -316,7 +404,8 @@ pub fn input_target(raw: &Value) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-fn apply_tool(steps: &mut Vec<Step>, patch: ToolPatch, now: u64) {
+fn apply_tool(steps: &mut Vec<Step>, patch: ToolPatch, now: Option<u64>) {
+    let diff_count = patch.diff_count();
     let index = steps
         .iter()
         .position(|step| matches!(step, Step::Tool(tool) if tool.id == patch.id));
@@ -324,14 +413,16 @@ fn apply_tool(steps: &mut Vec<Step>, patch: ToolPatch, now: u64) {
         steps.push(Step::Tool(Tool {
             id: patch.id.clone(),
             title: "Tool call".into(),
-            status: "pending".into(),
+            status: if now.is_some() { "pending" } else { "completed" }.into(),
             output: String::new(),
             expanded: false,
             kind: String::new(),
             target: None,
             locations: Vec::new(),
+            diff_count: None,
+            diffs: Vec::new(),
             code: None,
-            started_at: Some(now),
+            started_at: now,
             ended_at: None,
         }));
         steps.len() - 1
@@ -354,11 +445,27 @@ fn apply_tool(steps: &mut Vec<Step>, patch: ToolPatch, now: u64) {
         }
     }
     if !patch.locations.is_empty() {
-        tool.locations = patch.locations;
+        tool.locations = patch.locations.into_iter().map(|l| l.path).collect();
+    }
+    if let Some(count) = diff_count {
+        tool.diff_count = Some(count);
+    }
+    for item in patch.content {
+        if let ToolContent::Diff {
+            path,
+            old_text,
+            new_text,
+        } = item
+        {
+            tool.diffs.push((path, old_text, new_text));
+        }
     }
     if let Some(status) = patch.status {
         tool.status = status;
-        if !tool.live() && tool.ended_at.is_none() {
+        if let Some(now) = now
+            && !tool.live()
+            && tool.ended_at.is_none()
+        {
             tool.ended_at = Some(now);
         }
     }
@@ -468,11 +575,11 @@ pub fn summary(steps: &[Step]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::updates;
+    use crate::acp::wire::{parse_updates as updates, replay_events};
     use serde_json::json;
 
-    fn tool(id: &str, title: Option<&str>, status: Option<&str>, output: &str) -> Event {
-        Event::Tool(ToolPatch {
+    fn tool(id: &str, title: Option<&str>, status: Option<&str>, output: &str) -> AcpEvent {
+        AcpEvent::Tool(ToolPatch {
             id: id.into(),
             title: title.map(Into::into),
             status: status.map(Into::into),
@@ -485,12 +592,12 @@ mod tests {
     fn partial_output_and_tool_result_survive_stop() {
         let mut conversation = Conversation::default();
         conversation.submit("Inspect".into(), vec![], false);
-        conversation.apply(Event::Text("Part".into()));
-        conversation.apply(Event::Text("ial".into()));
+        conversation.apply(AcpEvent::Text { message_id: None, text: "Part".into() });
+        conversation.apply(AcpEvent::Text { message_id: None, text: "ial".into() });
         conversation.apply(tool("a", Some("Read"), Some("in_progress"), ""));
         conversation.apply(tool("a", None, Some("completed"), "Hello"));
         conversation.apply(tool("b", Some("Check"), Some("in_progress"), "Started"));
-        conversation.apply(Event::Finished("cancelled".into()));
+        conversation.apply(AcpEvent::TurnEnded { stop_reason: StopReason::Cancelled });
         let turn = &conversation.turns[0];
         assert!(matches!(&turn.steps[0], Step::Text(value) if value.text=="Partial"));
         assert!(
@@ -528,7 +635,11 @@ mod tests {
         let mut conversation = Conversation::default();
         conversation.submit("Fix stale reads".into(), vec![], true);
         assert_eq!(conversation.activity(), "Connecting to Prime Agent…");
-        conversation.apply(Event::Ready("s1".into(), Vec::new()));
+        conversation.apply(AcpEvent::SessionReady {
+            session_id: "s1".into(),
+            config: Vec::new(),
+            replaying: false,
+        });
         assert_eq!(conversation.activity(), "Working…");
         for frame in captured_turn() {
             for event in updates(&frame) {
@@ -570,7 +681,7 @@ mod tests {
         assert!(roster.agents[0].started_ms.is_some() && roster.agents[0].ended_ms.is_some());
         assert_eq!(roster.outstanding, Some(0));
         assert!(conversation.busy, "only the prompt response ends the turn");
-        conversation.apply(Event::Finished("end_turn".into()));
+        conversation.apply(AcpEvent::TurnEnded { stop_reason: StopReason::EndTurn });
         assert!(!conversation.busy);
         assert!(conversation.turns[0].worked_ms.is_some());
         assert_eq!(conversation.activity(), "");
@@ -582,8 +693,8 @@ mod tests {
         conversation.submit("Hi".into(), vec![], false);
         assert!(conversation.turns[0].steps.is_empty());
         // Events after the turn ended are not drawn into it.
-        conversation.apply(Event::Finished("end_turn".into()));
-        conversation.apply(Event::Text("late".into()));
+        conversation.apply(AcpEvent::TurnEnded { stop_reason: StopReason::EndTurn });
+        conversation.apply(AcpEvent::Text { message_id: None, text: "late".into() });
         conversation.apply(tool("x", Some("late"), Some("in_progress"), ""));
         assert!(conversation.turns[0].steps.is_empty());
     }
@@ -620,7 +731,7 @@ mod tests {
         let mut conversation = Conversation::default();
         conversation.submit("write Python code for Johnson's algorithm".into(), vec![], false);
         for frame in crate::agent::fixture_frames(fixture) {
-            for event in crate::agent::replay_events(&frame) {
+            for event in replay_events(&frame) {
                 conversation.apply(event);
             }
         }
