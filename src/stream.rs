@@ -14,20 +14,12 @@ use std::ops::Range;
 
 use prime_ui_core::chat::markdown::{Block, Inline, parse};
 
-use crate::agent::Event;
+use crate::acp::{AcpEvent, coalesce_events};
 
 /// Merges consecutive `Text` chunks and consecutive `Thought` chunks, keeping every other event
 /// and the order of all of them.
-pub fn coalesce(events: impl IntoIterator<Item = Event>) -> Vec<Event> {
-    let mut out: Vec<Event> = Vec::new();
-    for event in events {
-        match (out.last_mut(), event) {
-            (Some(Event::Text(previous)), Event::Text(text)) => previous.push_str(&text),
-            (Some(Event::Thought(previous)), Event::Thought(text)) => previous.push_str(&text),
-            (_, event) => out.push(event),
-        }
-    }
-    out
+pub fn coalesce(events: impl IntoIterator<Item = AcpEvent>) -> Vec<AcpEvent> {
+    coalesce_events(events)
 }
 
 /// An answer's markdown, parsed as it streams.
@@ -227,25 +219,25 @@ mod tests {
 
     #[test]
     fn chunks_coalesce_without_reordering() {
-        use crate::agent::ToolPatch;
+        use crate::acp::{StopReason, ToolPatch};
         let events = vec![
-            Event::Text("a".into()),
-            Event::Text("b".into()),
-            Event::Thought("x".into()),
-            Event::Thought("y".into()),
-            Event::Tool(ToolPatch { id: "t".into(), ..ToolPatch::default() }),
-            Event::Text("c".into()),
-            Event::Finished("end_turn".into()),
-            Event::Text("late".into()),
+            AcpEvent::Text { message_id: None, text: "a".into() },
+            AcpEvent::Text { message_id: None, text: "b".into() },
+            AcpEvent::Thought { message_id: None, text: "x".into() },
+            AcpEvent::Thought { message_id: None, text: "y".into() },
+            AcpEvent::Tool(ToolPatch { id: "t".into(), ..ToolPatch::default() }),
+            AcpEvent::Text { message_id: None, text: "c".into() },
+            AcpEvent::TurnEnded { stop_reason: StopReason::EndTurn },
+            AcpEvent::Text { message_id: None, text: "late".into() },
         ];
         let merged = coalesce(events);
         assert_eq!(merged.len(), 6);
-        assert!(matches!(&merged[0], Event::Text(t) if t == "ab"));
-        assert!(matches!(&merged[1], Event::Thought(t) if t == "xy"));
-        assert!(matches!(&merged[2], Event::Tool(_)));
-        assert!(matches!(&merged[3], Event::Text(t) if t == "c"));
-        assert!(matches!(&merged[4], Event::Finished(_)));
-        assert!(matches!(&merged[5], Event::Text(t) if t == "late"));
+        assert!(matches!(&merged[0], AcpEvent::Text { text, .. } if text == "ab"));
+        assert!(matches!(&merged[1], AcpEvent::Thought { text, .. } if text == "xy"));
+        assert!(matches!(&merged[2], AcpEvent::Tool(_)));
+        assert!(matches!(&merged[3], AcpEvent::Text { text, .. } if text == "c"));
+        assert!(matches!(&merged[4], AcpEvent::TurnEnded { .. }));
+        assert!(matches!(&merged[5], AcpEvent::Text { text, .. } if text == "late"));
     }
 
     #[test]

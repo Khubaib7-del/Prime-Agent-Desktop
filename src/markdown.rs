@@ -3,10 +3,12 @@
 //! one `StyledText` so they flow and wrap like text, links open in the browser, ids are unique per
 //! answer, sizes follow the app's text scale, and code blocks get a copy button.
 
+use std::rc::Rc;
+
 use gpui::{
-    AnyElement, ClipboardItem, ElementId, FontStyle, FontWeight, HighlightStyle, InteractiveText,
-    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledText,
-    UnderlineStyle, div, prelude::*, px,
+    AnyElement, App, ClipboardItem, ElementId, FontStyle, FontWeight, HighlightStyle,
+    InteractiveText, IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled,
+    StyledText, UnderlineStyle, Window, div, prelude::*, px,
 };
 use prime_ui_core::chat::markdown::{Block, Inline};
 
@@ -58,7 +60,19 @@ fn runs_el(p: Palette, id: SharedString, runs: &[Inline]) -> AnyElement {
         .into_any_element()
 }
 
-fn block_el(p: Palette, key: &str, k: usize, block: &Block) -> AnyElement {
+pub struct CodeBlockActions {
+    pub feedback_label: Rc<dyn Fn(&str) -> Option<String>>,
+    pub on_copy: Rc<dyn Fn(String, String, &mut App)>,
+    pub on_export: Rc<dyn Fn(String, String, String, &mut Window, &mut App)>,
+}
+
+fn block_el(
+    p: Palette,
+    key: &str,
+    k: usize,
+    block: &Block,
+    actions: Option<&CodeBlockActions>,
+) -> AnyElement {
     let id = |suffix: &str| SharedString::from(format!("{key}-{k}{suffix}"));
     match block {
         Block::Heading(level, runs) => div()
@@ -99,6 +113,14 @@ fn block_el(p: Palette, key: &str, k: usize, block: &Block) -> AnyElement {
             .into_any_element(),
         Block::Code { lang, text: body, open } => {
             let copy = body.clone();
+            let export_lang = lang.clone();
+            let export_body = body.clone();
+            let copy_key = format!("{key}-{k}-code-copy");
+            let export_key = format!("{key}-{k}-code-export");
+            let copy_feedback = actions.and_then(|a| (a.feedback_label)(&copy_key));
+            let export_feedback = actions.and_then(|a| (a.feedback_label)(&export_key));
+            let on_copy_cb = actions.map(|a| Rc::clone(&a.on_copy));
+            let on_export_cb = actions.map(|a| Rc::clone(&a.on_export));
             div()
                 .flex()
                 .flex_col()
@@ -110,25 +132,67 @@ fn block_el(p: Palette, key: &str, k: usize, block: &Block) -> AnyElement {
                     div()
                         .h(px(30.))
                         .pl(px(12.))
-                        .pr(px(4.))
+                        .pr(px(6.))
                         .flex()
                         .items_center()
+                        .gap(px(4.))
                         .text_size(px(text::FOOTNOTE))
                         .text_color(p.subtle)
                         .child(div().flex_1().child(if lang.is_empty() { "code".to_owned() } else { lang.clone() }))
                         .when(!open, |bar| {
-                            bar.child(
+                            let export_label = export_feedback.as_deref().unwrap_or("Export");
+                            let copy_label = copy_feedback.as_deref().unwrap_or("Copy");
+                            let export_icon = if export_feedback.is_some() { "check" } else { "download" };
+                            let copy_icon = if copy_feedback.is_some() { "check" } else { "copy" };
+                            let export_fg = if export_feedback.is_some() { p.fg } else { p.subtle };
+                            let copy_fg = if copy_feedback.is_some() { p.fg } else { p.subtle };
+                            bar.when_some(on_export_cb, |bar, on_export| {
+                                bar.child(
+                                    div()
+                                        .id(ElementId::Name(id("export")))
+                                        .h(px(22.))
+                                        .px(px(6.))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .rounded(px(5.))
+                                        .text_color(export_fg)
+                                        .hover(|b| b.bg(p.hover).text_color(p.fg))
+                                        .cursor_pointer()
+                                        .child(icon(export_icon, 12., export_fg))
+                                        .child(export_label.to_owned())
+                                        .on_click(move |_, window, cx| {
+                                            on_export(
+                                                export_key.clone(),
+                                                export_lang.clone(),
+                                                export_body.clone(),
+                                                window,
+                                                cx,
+                                            )
+                                        }),
+                                )
+                            })
+                            .child(
                                 div()
                                     .id(ElementId::Name(id("copy")))
-                                    .size(px(24.))
+                                    .h(px(22.))
+                                    .px(px(6.))
                                     .flex()
                                     .items_center()
-                                    .justify_center()
-                                    .rounded(px(6.))
-                                    .hover(|b| b.bg(p.hover))
+                                    .gap(px(4.))
+                                    .rounded(px(5.))
+                                    .text_color(copy_fg)
+                                    .hover(|b| b.bg(p.hover).text_color(p.fg))
                                     .cursor_pointer()
-                                    .child(icon("copy", 14., p.subtle))
-                                    .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))),
+                                    .child(icon(copy_icon, 12., copy_fg))
+                                    .child(copy_label.to_owned())
+                                    .on_click(move |_, _, cx| {
+                                        if let Some(cb) = &on_copy_cb {
+                                            cb(copy_key.clone(), copy.clone(), cx);
+                                        } else {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                                        }
+                                    }),
                             )
                         }),
                 )
@@ -168,8 +232,13 @@ fn block_el(p: Palette, key: &str, k: usize, block: &Block) -> AnyElement {
     }
 }
 
-/// An answer's blocks. `key` must be unique in the window (it prefixes every element id).
-pub fn answer(p: Palette, key: &str, doc: &StreamDoc) -> gpui::Div {
+/// An answer's blocks with code-block Copy / Export file action handlers and live feedback labels.
+pub fn answer_with_actions(
+    p: Palette,
+    key: &str,
+    doc: &StreamDoc,
+    actions: Option<&CodeBlockActions>,
+) -> gpui::Div {
     div()
         .flex()
         .flex_col()
@@ -177,5 +246,9 @@ pub fn answer(p: Palette, key: &str, doc: &StreamDoc) -> gpui::Div {
         .text_size(px(text::BODY))
         .line_height(px(24.))
         .text_color(p.fg)
-        .children(doc.blocks().enumerate().map(|(k, block)| block_el(p, key, k, block)))
+        .children(
+            doc.blocks()
+                .enumerate()
+                .map(|(k, block)| block_el(p, key, k, block, actions)),
+        )
 }

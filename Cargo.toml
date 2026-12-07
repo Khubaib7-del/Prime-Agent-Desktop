@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/pad-core"]
+members = [".", "crates/pad-core", "crates/pad-fake-engine"]
 
 [package]
 name = "prime-agent-desktop"

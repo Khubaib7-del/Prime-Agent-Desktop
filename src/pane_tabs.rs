@@ -113,8 +113,8 @@ pub struct PaneTabs {
 impl Default for PaneTabs {
     fn default() -> Self {
         Self {
-            tabs: vec![TabKind::Review],
-            active: Some(TabKind::Review),
+            tabs: Vec::new(),
+            active: None,
             shown: false,
             wide: false,
         }
@@ -300,10 +300,10 @@ mod tests {
     }
 
     #[test]
-    fn a_new_session_has_review_ready_and_the_pane_closed() {
+    fn a_new_session_starts_empty_and_closed() {
         let p = PaneTabs::default();
-        assert_eq!(p.tabs, [TabKind::Review]);
-        assert_eq!(p.active, Some(TabKind::Review));
+        assert!(p.tabs.is_empty());
+        assert_eq!(p.active, None);
         assert!(!p.shown && !p.wide);
     }
 
@@ -311,12 +311,12 @@ mod tests {
     fn open_adds_once_selects_and_shows_the_pane() {
         let mut p = PaneTabs::default();
         assert!(p.open(TabKind::Files));
-        assert_eq!(p.tabs, [TabKind::Review, TabKind::Files]);
+        assert_eq!(p.tabs, [TabKind::Files]);
         assert_eq!(p.active, Some(TabKind::Files));
         assert!(p.shown);
-        // Opening an open tab only shows it.
+        // Opening a second tab appends and selects it.
         assert!(p.open(TabKind::Review));
-        assert_eq!(p.tabs, [TabKind::Review, TabKind::Files]);
+        assert_eq!(p.tabs, [TabKind::Files, TabKind::Review]);
         assert_eq!(p.active, Some(TabKind::Review));
         assert!(!p.open(TabKind::Review));
     }
@@ -326,7 +326,7 @@ mod tests {
         let mut p = PaneTabs::default();
         assert!(!p.open(TabKind::Terminal));
         assert!(!p.open(TabKind::Browser));
-        assert_eq!(p.tabs, [TabKind::Review]);
+        assert!(p.tabs.is_empty());
         assert!(!p.shown);
     }
 
@@ -399,7 +399,8 @@ mod tests {
         assert_eq!(serde_json::from_str::<PaneTabs>("{}").unwrap(), PaneTabs::default());
         let partial: PaneTabs = serde_json::from_str(r#"{"wide":true}"#).unwrap();
         assert!(partial.wide);
-        assert_eq!(partial.tabs, [TabKind::Review]);
+        assert!(partial.tabs.is_empty());
+        assert_eq!(partial.active, None);
     }
 
     #[test]

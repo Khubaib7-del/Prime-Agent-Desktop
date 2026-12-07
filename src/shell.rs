@@ -1,7 +1,7 @@
 //! The window: sidebar (projects with their sessions), conversation (run header, agent trail,
 //! streaming answer, composer) and a tabbed right pane (Review, Subagents). Layout and density
-//! follow the MiniMax reference; colours, motion values and most parts come from the kit. Every
-//! visible agent state comes from an ACP event (`crate::agent::Event`).
+//! follow the reference layout; colours, motion values and most parts come from the kit. Every
+//! visible agent state comes from a typed ACP event (`crate::acp::AcpEvent`).
 
 use std::{
     cell::{Cell, RefCell},
@@ -30,7 +30,7 @@ use prime_ui_core::{
 use prime_ui::{ImeEvent, ImeInput, ShimmerText, TimerText, ToolCallRowEl};
 
 use crate::{
-    agent::{self, Agent, Event, Permission},
+    acp::{self, AcpEvent, SessionHandle},
     approval::{self, Approval, Pager},
     assets::{icon, prime_mark},
     caption, clock,
@@ -51,6 +51,7 @@ use crate::{
     providers::{self, ProvidersFile},
     secret,
     session::History,
+    session_merge::{EngineSessionEntry, LocalSessionEntry, SessionOrigin, merge_sessions},
     settings::{self, Page, SettingsEvent, SettingsView},
     splash, stream, strip,
     subagents::{EntryKind, Phase, Subagent},
@@ -260,6 +261,10 @@ pub struct Shell {
     triggers: Triggers<Menu>,
     /// Git working-tree diff state scoped cleanly per workspace folder.
     workspace_changes: HashMap<PathBuf, WorkspaceChanges>,
+    /// Workspaces whose engine `session/list` merge already completed for the current window.
+    synced_workspaces: HashSet<PathBuf>,
+    /// Engine sessions discovered by `session/list` queued until `render` has a `&mut Window`.
+    pending_engine_sessions: Vec<History>,
     storage_error: Option<String>,
     /// Activity groups the user opened or closed, by (session key, turn, first step).
     toggled_groups: BTreeSet<(String, usize, usize)>,
@@ -326,6 +331,8 @@ pub struct Shell {
     /// The thread being renamed inline, and its field.
     renaming: Option<usize>,
     rename_input: Entity<ImeInput>,
+    /// Short-lived action confirmation labels (`"Copied"`, `"Saved"`), automatically cleared after 2 s.
+    action_feedback: HashMap<String, (String, Instant)>,
     /// The sidebar's Archived section is open.
     archived_open: bool,
 }
@@ -333,9 +340,13 @@ pub struct Shell {
 struct Session {
     id: SessionId,
     history: History,
-    agent: Option<Agent>,
+    agent: Option<SessionHandle>,
     connection: Connection,
     connection_gen: u64,
+    /// Origin from engine/local session merge (`LocalOnly` is read-only).
+    origin: SessionOrigin,
+    /// True while `session/load` is replaying stored frames for an engine session.
+    replaying: bool,
     last_active_at: Instant,
     conversation: Conversation,
     pickers: Pickers,
@@ -352,6 +363,12 @@ struct Session {
     mentions: Vec<Mention>,
     /// Escape closed the popover for the token starting here; stays closed per chat until token changes.
     mention_dismissed: Option<usize>,
+    /// Quoted message selected via the WhatsApp-style Reply button for the next sent prompt.
+    reply_to: Option<crate::export::QuotedReply>,
+    /// Turn index currently open for inline editing, its input, and any live-turn edit waiting for cancel.
+    editing_turn: Option<usize>,
+    edit_input: Entity<ImeInput>,
+    pending_edit_submit: Option<(usize, String)>,
     /// Effort stop pick waiting for ACP `config_option_update`, scoped per session.
     effort_pending: Option<usize>,
     /// Right-pane Files tab scroll position, scoped per session.
@@ -359,7 +376,7 @@ struct Session {
     shimmer: Shimmer,
     status: Option<String>,
     /// Pending `session/request_permission` requests, oldest first, and which one the card shows.
-    permissions: Vec<Permission>,
+    permissions: Vec<Approval>,
     pager: Pager,
     /// What Prime Agent reported about the context window (src/context_info.rs).
     ledger: Ledger,
@@ -368,6 +385,8 @@ struct Session {
     /// Set for a `PRIME_DESKTOP_REPLAY` session: the fixture's file name. Never connected,
     /// never saved, nothing can be sent from it.
     replay: Option<String>,
+    /// History frames from `session/load` replay only when the session has no local turns yet.
+    skip_replay: bool,
     /// Deleted from the sidebar: hidden, never saved again.
     deleted: bool,
 }
@@ -393,6 +412,11 @@ enum Connection {
     Idle,
     Connecting,
     Ready,
+    Reconnecting {
+        attempt: u32,
+        max_attempts: u32,
+        reason: String,
+    },
     Failed(String),
 }
 
@@ -421,6 +445,18 @@ impl Session {
             shell.prompt_event(id, entity, event, window, cx);
         })
         .detach();
+        let edit_input = cx.new(|cx| {
+            let mut input = ImeInput::new(cx, "Edit your prompt…");
+            input.set_bare(true);
+            input.set_theme(palette.theme, cx);
+            input
+        });
+        cx.subscribe_in(&edit_input, window_ui, move |shell, _, event: &ImeEvent, window, cx| {
+            if let ImeEvent::Enter { .. } = event {
+                shell.commit_edit_turn(id, window, cx);
+            }
+        })
+        .detach();
         let context_window = model_window(&pickers);
         let list = ListState::new(turns.len(), ListAlignment::Top, px(800.));
         list.set_follow_mode(FollowMode::Tail);
@@ -441,6 +477,8 @@ impl Session {
             agent: None,
             connection: Connection::Idle,
             connection_gen: 0,
+            origin: SessionOrigin::Local,
+            replaying: false,
             last_active_at: Instant::now(),
             conversation: Conversation {
                 turns,
@@ -455,6 +493,10 @@ impl Session {
             attaching: false,
             mentions: Vec::new(),
             mention_dismissed: None,
+            reply_to: None,
+            editing_turn: None,
+            edit_input,
+            pending_edit_submit: None,
             effort_pending: None,
             files_scroll: UniformListScrollHandle::new(),
             shimmer: Shimmer::new(ShimmerVariant::default()),
@@ -464,6 +506,7 @@ impl Session {
             ledger,
             window: context_window,
             replay: None,
+            skip_replay: false,
             deleted: false,
         }
     }
@@ -499,7 +542,7 @@ impl Shell {
         let updater = cx.new(|cx| Updater::new(check_updates, cx));
         cx.observe(&updater, |_, _, cx| cx.notify()).detach();
         let replay = std::env::var("PRIME_DESKTOP_REPLAY").ok().filter(|path| !path.trim().is_empty());
-        let (mut history, mut storage_error) = match History::read_all_lenient() {
+        let (history, mut storage_error) = match History::read_all_lenient() {
             Ok((history, skipped)) => {
                 let err = (!skipped.is_empty()).then(|| {
                     format!(
@@ -512,30 +555,12 @@ impl Shell {
             }
             Err(error) => (Vec::new(), Some(format!("History · {error}"))),
         };
-        // Ignore legacy untouched 0-turn ghost sessions on disk so the sidebar stays clean.
-        history.retain(|h| h.should_persist(&h.turns, &h.draft));
         let fallback_dir = prefs
             .last_workspace
             .clone()
             .filter(|p| p.is_dir())
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-        let active = if replay.is_some() {
-            let idx = history.len();
-            history.push(History::new(std::env::current_dir().unwrap_or_default()));
-            idx
-        } else if let Some(idx) = prefs
-            .last_active_session
-            .as_deref()
-            .and_then(|k| history.iter().position(|h| h.key == k && !h.meta.archived))
-        {
-            idx
-        } else if let Some(idx) = history.iter().rposition(|h| !h.meta.archived) {
-            idx
-        } else {
-            let idx = history.len();
-            history.push(History::new(fallback_dir));
-            idx
-        };
+        let (history, active) = prepare_startup_sessions(history, fallback_dir, replay.is_some());
         let sidebar_open = prefs.sidebar_open;
         let collapsed_projects: BTreeSet<PathBuf> = prefs.collapsed_projects.iter().cloned().collect();
         let archived_open = prefs.archived_open;
@@ -585,6 +610,8 @@ impl Shell {
             menu: Popovers::new(),
             triggers: Triggers::default(),
             workspace_changes: HashMap::new(),
+            synced_workspaces: HashSet::new(),
+            pending_engine_sessions: Vec::new(),
             storage_error: storage_error.take(),
             toggled_groups: BTreeSet::new(),
             collapsed_projects,
@@ -623,6 +650,7 @@ impl Shell {
             ctx_closed: None,
             renaming: None,
             rename_input,
+            action_feedback: HashMap::new(),
             archived_open,
         };
         if let Some(problem) = providers::sync_at_launch(secret::store()) {
@@ -684,7 +712,7 @@ impl Shell {
             .find_map(|line| line.trim().strip_prefix("// prompt:"))
             .map(|prompt| prompt.trim().to_owned())
             .unwrap_or_else(|| "Recorded run".into());
-        let frames = agent::fixture_frames(&text);
+        let frames = crate::agent::fixture_frames(&text);
         let sid = self.sessions[index].id;
         let session = &mut self.sessions[index];
         session.status = Some(format!(
@@ -707,7 +735,7 @@ impl Shell {
                     if !shell.sessions[idx].conversation.busy {
                         return false;
                     }
-                    for event in agent::replay_events(&frame) {
+                    for event in acp::wire::replay_events(&frame) {
                         shell.agent_event(idx, event, cx);
                     }
                     true
@@ -833,11 +861,16 @@ impl Shell {
                     .timer(Duration::from_millis(splash::TICK_MS))
                     .await;
                 let alive = shell.update(cx, |shell, cx| {
+                    shell
+                        .action_feedback
+                        .retain(|_, (_, at)| at.elapsed() < Duration::from_secs(2));
+                    let has_feedback = !shell.action_feedback.is_empty();
                     // A running subagent's dot and clock move too, even between prompts.
-                    let busy = shell
-                        .sessions
-                        .iter()
-                        .any(|s| s.conversation.busy || s.conversation.roster.running() > 0);
+                    let busy = has_feedback
+                        || shell
+                            .sessions
+                            .iter()
+                            .any(|s| s.conversation.busy || s.conversation.roster.running() > 0);
                     if motion::reduced() {
                         let second = clock::now_ms() / 1000;
                         if busy && second != shell.last_tick_s {
@@ -896,13 +929,16 @@ impl Shell {
     /// and effort pickers come from the agent's own `session/new` options.
     fn connect(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
         let session = &mut self.sessions[index];
+        if session.origin == SessionOrigin::LocalOnly || session.replay.is_some() {
+            return false;
+        }
         if session.agent.is_some() {
             return true;
         }
         session.connection_gen += 1;
         let sid = session.id;
         let conn_gen = session.connection_gen;
-        match Agent::start(
+        match SessionHandle::start(
             session.history.workspace.clone(),
             session.history.resume.clone(),
             providers::agent_env(secret::store()),
@@ -955,23 +991,152 @@ impl Shell {
         }
     }
 
-    fn agent_event(&mut self, index: usize, event: Event, cx: &mut Context<Self>) {
+    fn sync_workspace_sessions(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(session) = self.sessions.get(index) else {
+            return;
+        };
+        if session.replay.is_some() {
+            return;
+        }
+        let workspace = session.history.workspace.clone();
+        let norm = normalize_workspace_key(&workspace);
+        if self.synced_workspaces.contains(&norm) {
+            return;
+        }
+        let Some(agent) = &session.agent else {
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        if !agent.list_sessions(workspace.clone(), tx) {
+            return;
+        }
+        self.synced_workspaces.insert(norm);
+        cx.spawn(async move |shell, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { rx.recv().ok() })
+                .await;
+            if let Some(Ok(entries)) = result {
+                let _ = shell.update(cx, |shell, cx| {
+                    shell.apply_session_merge(workspace, entries, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn apply_session_merge(
+        &mut self,
+        workspace: PathBuf,
+        engine: Vec<EngineSessionEntry>,
+        cx: &mut Context<Self>,
+    ) {
+        let norm = normalize_workspace_key(&workspace);
+        let local: Vec<LocalSessionEntry> = self
+            .sessions
+            .iter()
+            .filter(|s| {
+                !s.deleted
+                    && s.replay.is_none()
+                    && normalize_workspace_key(&s.history.workspace) == norm
+                    && s.history.should_persist(&s.conversation.turns, "")
+            })
+            .map(|s| LocalSessionEntry {
+                local_key: s.history.key.clone(),
+                session_id: s.history.resume.clone(),
+                cwd: s.history.workspace.clone(),
+                title: s
+                    .history
+                    .meta
+                    .title
+                    .clone()
+                    .or_else(|| (!s.conversation.turns.is_empty()).then(|| s.title())),
+                updated_at: s.conversation.turns.last().and_then(|t| t.started_at),
+            })
+            .collect();
+        for summary in merge_sessions(&local, &engine) {
+            match summary.origin {
+                SessionOrigin::Both | SessionOrigin::Local => {
+                    if let Some(key) = &summary.local_key
+                        && let Some(s) = self
+                            .sessions
+                            .iter_mut()
+                            .find(|s| !s.deleted && s.history.key == *key)
+                    {
+                        s.origin = summary.origin;
+                    }
+                }
+                SessionOrigin::LocalOnly => {
+                    if let Some(key) = &summary.local_key
+                        && let Some(s) = self
+                            .sessions
+                            .iter_mut()
+                            .find(|s| !s.deleted && s.history.key == *key)
+                    {
+                        s.origin = SessionOrigin::LocalOnly;
+                    }
+                }
+                SessionOrigin::Engine => {
+                    let Some(sid) = summary.session_id.clone() else {
+                        continue;
+                    };
+                    let exists = self
+                        .sessions
+                        .iter()
+                        .any(|s| !s.deleted && s.history.resume.as_deref() == Some(sid.as_str()))
+                        || self
+                            .pending_engine_sessions
+                            .iter()
+                            .any(|h| h.resume.as_deref() == Some(sid.as_str()));
+                    if !exists {
+                        let mut hist = History::new(summary.cwd.clone());
+                        hist.resume = Some(sid);
+                        hist.meta.title = summary.title.clone();
+                        self.pending_engine_sessions.push(hist);
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn agent_event(&mut self, index: usize, event: AcpEvent, cx: &mut Context<Self>) {
         let mut save_after = false;
+        let mut trigger_sync = false;
         let draft_now = self.sessions[index].draft_input.read(cx).text().to_owned();
         let session = &mut self.sessions[index];
         let event = match event {
-            Event::Permission(permission) if !session.conversation.stopping => {
+            AcpEvent::PermissionRequest(permission) if !session.conversation.stopping => {
                 session.permissions.push(permission);
                 cx.notify();
                 return;
             }
-            Event::Ready(id, options) => {
-                session.history.resume = Some(id.clone());
+            AcpEvent::PermissionRequest(_) => return,
+            AcpEvent::SessionReady {
+                session_id,
+                config,
+                replaying,
+            } => {
+                session.history.resume = Some(session_id.clone());
                 session.connection = Connection::Ready;
-                session.pickers.options = options;
+                session.status = None;
+                session.pickers.options = config;
+                if replaying {
+                    if session.conversation.turns.is_empty() && !session.conversation.busy {
+                        session.replaying = true;
+                        session.skip_replay = false;
+                    } else {
+                        session.replaying = false;
+                        session.skip_replay = true;
+                    }
+                } else {
+                    session.replaying = false;
+                    session.skip_replay = false;
+                }
                 // A new session switches to the default model from Settings › Providers when
                 // Prime Agent offers it (a resumed one keeps its own).
                 if session.conversation.turns.is_empty()
+                    && !replaying
                     && let Some(default) = providers::ProvidersFile::load().ok().and_then(|f| f.default_model)
                     && let Some(model) = session.pickers.model()
                     && let Some(value) =
@@ -986,9 +1151,23 @@ impl Shell {
                 }
                 session.window = model_window(&session.pickers);
                 save_after = session.history.should_persist(&session.conversation.turns, &draft_now);
-                Event::Ready(id, Vec::new())
+                trigger_sync = true;
+                AcpEvent::SessionReady {
+                    session_id,
+                    config: Vec::new(),
+                    replaying,
+                }
             }
-            Event::Config(options) => {
+            AcpEvent::ReplayDone => {
+                session.replaying = false;
+                session.skip_replay = false;
+                if session.history.should_persist(&session.conversation.turns, &draft_now) {
+                    self.save_session(index, cx);
+                }
+                cx.notify();
+                return;
+            }
+            AcpEvent::Config(options) => {
                 session.pickers.options = options;
                 session.effort_pending = None;
                 session.window = model_window(&session.pickers);
@@ -999,7 +1178,7 @@ impl Shell {
                 cx.notify();
                 return;
             }
-            Event::Compaction(compaction) => {
+            AcpEvent::Compaction(compaction) => {
                 session.ledger.compactions.push(compaction);
                 let persist = session.history.should_persist(&session.conversation.turns, &draft_now);
                 if persist {
@@ -1008,7 +1187,7 @@ impl Shell {
                 cx.notify();
                 return;
             }
-            Event::Usage(usage) => {
+            AcpEvent::Usage(usage) => {
                 session.ledger.usage = Some(usage);
                 let persist = session.history.should_persist(&session.conversation.turns, &draft_now);
                 if persist {
@@ -1017,17 +1196,68 @@ impl Shell {
                 cx.notify();
                 return;
             }
-            Event::ConfigError(message) => {
+            AcpEvent::ConfigError { message, .. } => {
                 session.effort_pending = None;
                 session.status = Some(message);
                 cx.notify();
                 return;
             }
+            AcpEvent::Reconnecting {
+                attempt,
+                max_attempts,
+                retry_in_ms,
+                reason,
+            } => {
+                // Keep `session.agent` and `connection_gen` intact during non-blocking backoff.
+                session.connection = Connection::Reconnecting {
+                    attempt,
+                    max_attempts,
+                    reason: reason.clone(),
+                };
+                AcpEvent::Reconnecting {
+                    attempt,
+                    max_attempts,
+                    retry_in_ms,
+                    reason,
+                }
+            }
+            AcpEvent::Reconnected => {
+                session.connection = Connection::Ready;
+                session.status = None;
+                AcpEvent::Reconnected
+            }
+            AcpEvent::UserChunk { .. }
+            | AcpEvent::Text { .. }
+            | AcpEvent::Thought { .. }
+            | AcpEvent::Tool(_)
+            | AcpEvent::Subagents(_)
+                if session.skip_replay =>
+            {
+                return;
+            }
+            AcpEvent::UserChunk { .. }
+            | AcpEvent::Text { .. }
+            | AcpEvent::Thought { .. }
+            | AcpEvent::Tool(_)
+            | AcpEvent::Subagents(_)
+                if session.replaying =>
+            {
+                let before = session.conversation.turns.len();
+                session.conversation.apply_replay(event);
+                let after = session.conversation.turns.len();
+                if after != before {
+                    session.list.reset(after);
+                }
+                cx.notify();
+                return;
+            }
             event => event,
         };
-        if let Event::Disconnected(message) = &event {
+        if let AcpEvent::Disconnected { message, .. } = &event {
             session.connection_gen += 1;
             session.agent = None;
+            session.replaying = false;
+            session.skip_replay = false;
             session.connection = Connection::Failed(message.clone());
         }
         let was_busy = session.conversation.busy;
@@ -1042,9 +1272,15 @@ impl Shell {
             if index == self.active && self.visible_tab() == Some(TabKind::Review) {
                 self.refresh_changes(cx);
             }
+            if let Some((edit_turn, edit_prompt)) = self.sessions[index].pending_edit_submit.take() {
+                self.submit_edited_turn(index, edit_turn, edit_prompt, cx);
+            }
         }
         if save_after {
             self.save_session(index, cx);
+        }
+        if trigger_sync {
+            self.sync_workspace_sessions(index, cx);
         }
         cx.notify();
     }
@@ -1067,7 +1303,10 @@ impl Shell {
         }
         let handle = self.sessions[index].draft_input.read(cx).focus_handle().clone();
         window.focus(&handle, cx);
-        if self.sessions[index].agent.is_none() && self.sessions[index].replay.is_none() {
+        if self.sessions[index].agent.is_none()
+            && self.sessions[index].replay.is_none()
+            && self.sessions[index].origin != SessionOrigin::LocalOnly
+        {
             self.connect(index, cx);
         }
         // The pane follows the session: its tabs, open or closed, normal or wide.
@@ -1233,7 +1472,10 @@ impl Shell {
         } else {
             self.agent_event(
                 index,
-                Event::Disconnected("Prime Agent disconnected.".into()),
+                AcpEvent::Disconnected {
+                    message: "Prime Agent disconnected.".into(),
+                    stderr_tail: None,
+                },
                 cx,
             );
             false
@@ -1249,6 +1491,7 @@ impl Shell {
             || self.sessions[index].attaching
             || self.os_dialog_open
             || self.sessions[index].replay.is_some()
+            || self.sessions[index].origin == SessionOrigin::LocalOnly
         {
             return;
         }
@@ -1260,8 +1503,13 @@ impl Shell {
         if !self.ensure_connected(index, cx) {
             return;
         }
+        let reply = self.sessions[index].reply_to.take();
         let session = &self.sessions[index];
-        let mut content = vec![serde_json::json!({"type":"text","text":prompt})];
+        let wire_prompt = match &reply {
+            Some(quoted) => crate::export::format_reply_prompt(quoted, &prompt),
+            None => prompt.clone(),
+        };
+        let mut content = vec![serde_json::json!({"type":"text","text":wire_prompt})];
         content.extend(
             session
                 .attachments
@@ -1270,7 +1518,7 @@ impl Shell {
         );
         // Mentions whose chip is still in the prompt: embedded text when the agent takes
         // embedded context, links otherwise (ACP `resource` / `resource_link`).
-        let embeds = session.agent.as_ref().is_some_and(Agent::embeds_context);
+        let embeds = session.agent.as_ref().is_some_and(SessionHandle::embeds_context);
         content.extend(mention::blocks(&prompt, &session.mentions, embeds));
         let names = session
             .attachments
@@ -1280,6 +1528,9 @@ impl Shell {
         if self.dispatch_prompt(index, prompt, names, content, cx) {
             let draft_input = {
                 let session = &mut self.sessions[index];
+                if let Some(last_turn) = session.conversation.turns.last_mut() {
+                    last_turn.reply_to = reply;
+                }
                 session.attachments.clear();
                 session.mentions.clear();
                 session.mention_dismissed = None;
@@ -1295,14 +1546,248 @@ impl Shell {
             self.save_session(index, cx);
             let handle = draft_input.read(cx).focus_handle().clone();
             window.focus(&handle, cx);
+        } else {
+            self.sessions[index].reply_to = reply;
         }
         cx.notify();
+    }
+
+    fn set_feedback(&mut self, key: impl Into<String>, label: impl Into<String>, cx: &mut Context<Self>) {
+        self.action_feedback
+            .insert(key.into(), (label.into(), Instant::now()));
+        cx.notify();
+    }
+
+    fn feedback_label(&self, key: &str) -> Option<&str> {
+        self.action_feedback
+            .get(key)
+            .filter(|(_, at)| at.elapsed() < Duration::from_secs(2))
+            .map(|(label, _)| label.as_str())
+    }
+
+    fn copy_with_feedback(
+        &mut self,
+        feedback_key: String,
+        label: &str,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+        self.set_feedback(feedback_key, label, cx);
+    }
+
+    fn quote_reply(
+        &mut self,
+        sender: crate::export::ReplySender,
+        turn_index: usize,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let snippet = crate::export::make_reply_snippet(text, 140);
+        if snippet.is_empty() {
+            return;
+        }
+        self.sessions[self.active].reply_to = Some(crate::export::QuotedReply {
+            sender,
+            turn_index,
+            snippet,
+        });
+        let handle = self.draft().read(cx).focus_handle().clone();
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    fn clear_reply(&mut self, cx: &mut Context<Self>) {
+        self.sessions[self.active].reply_to = None;
+        cx.notify();
+    }
+
+    fn start_edit_turn(&mut self, turn_index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let index = self.active;
+        let session = &self.sessions[index];
+        if self.os_dialog_open
+            || session.replay.is_some()
+            || session.origin == SessionOrigin::LocalOnly
+        {
+            return;
+        }
+        let Some(prompt) = session
+            .conversation
+            .turns
+            .get(turn_index)
+            .map(|t| t.prompt.clone())
+        else {
+            return;
+        };
+        let edit_input = {
+            let session = &mut self.sessions[index];
+            session.editing_turn = Some(turn_index);
+            session.pending_edit_submit = None;
+            session.edit_input.clone()
+        };
+        edit_input.update(cx, |input, cx| input.set_text(&prompt, cx));
+        let handle = edit_input.read(cx).focus().clone();
+        window.focus(&handle, cx);
+        self.remeasure(turn_index);
+        cx.notify();
+    }
+
+    fn cancel_edit_turn(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let index = self.active;
+        let changed = self.sessions[index].editing_turn.take();
+        self.sessions[index].pending_edit_submit = None;
+        if let Some(turn) = changed {
+            self.remeasure(turn);
+        }
+        let handle = self.draft().read(cx).focus_handle().clone();
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    fn commit_edit_turn(&mut self, sid: SessionId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.index_of(sid) else {
+            return;
+        };
+        let Some(turn_index) = self.sessions[index].editing_turn.take() else {
+            return;
+        };
+        let new_prompt = self.sessions[index].edit_input.read(cx).text().trim().to_owned();
+        if new_prompt.is_empty() {
+            self.remeasure(turn_index);
+            cx.notify();
+            return;
+        }
+        if self.sessions[index].conversation.busy {
+            // Live ongoing turn: cancel current generation, then run the edited prompt once settled.
+            self.sessions[index].pending_edit_submit = Some((turn_index, new_prompt));
+            if let Some(agent) = &self.sessions[index].agent {
+                if agent.cancel() {
+                    self.sessions[index].conversation.stopping = true;
+                } else {
+                    self.sessions[index].pending_edit_submit = None;
+                }
+            }
+        } else {
+            self.submit_edited_turn(index, turn_index, new_prompt, cx);
+        }
+        let handle = self.sessions[index].draft_input.read(cx).focus_handle().clone();
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    fn submit_edited_turn(
+        &mut self,
+        index: usize,
+        turn_index: usize,
+        new_prompt: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(session) = self.sessions.get(index) else {
+            return false;
+        };
+        if session.origin == SessionOrigin::LocalOnly || session.replay.is_some() {
+            return false;
+        }
+        if !self.ensure_connected(index, cx) {
+            return false;
+        }
+        let wire_prompt = {
+            let reply = self.sessions[index]
+                .conversation
+                .turns
+                .get(turn_index)
+                .and_then(|t| t.reply_to.as_ref());
+            match reply {
+                Some(quoted) => crate::export::format_reply_prompt(quoted, &new_prompt),
+                None => new_prompt.clone(),
+            }
+        };
+        let session = &mut self.sessions[index];
+        let connecting = session.connection != Connection::Ready;
+        if !session
+            .conversation
+            .begin_edit_turn(turn_index, new_prompt.clone(), connecting)
+        {
+            return false;
+        }
+        session.list.reset(session.conversation.turns.len());
+        session.list.set_follow_mode(FollowMode::Tail);
+        session.sent.push(new_prompt);
+        session.recall = None;
+        let content = vec![serde_json::json!({"type":"text","text":wire_prompt})];
+        let ok = if session
+            .agent
+            .as_ref()
+            .is_some_and(|agent| agent.prompt(content))
+        {
+            session.status = None;
+            true
+        } else {
+            self.agent_event(
+                index,
+                AcpEvent::Disconnected {
+                    message: "Prime Agent disconnected.".into(),
+                    stderr_tail: None,
+                },
+                cx,
+            );
+            false
+        };
+        self.save_session(index, cx);
+        self.save_prefs();
+        cx.notify();
+        ok
+    }
+
+    fn export_markdown_file(
+        &mut self,
+        feedback_key: String,
+        suggested_name: String,
+        content: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.os_dialog_open {
+            return;
+        }
+        let dir = self.session().history.workspace.clone();
+        let result = cx.prompt_for_new_path(&dir, Some(&suggested_name));
+        self.os_dialog_open = true;
+        cx.spawn_in(window, async move |shell, cx| {
+            let chosen = result.await;
+            let _ = cx.update(|_, cx| {
+                let _ = shell.update(cx, |shell, cx| {
+                    shell.os_dialog_open = false;
+                    match chosen {
+                        Ok(Ok(Some(path))) => {
+                            if let Err(error) = crate::export::write_exported_file(&path, &content) {
+                                shell.storage_error = Some(format!("Export · {error}"));
+                            } else {
+                                shell.set_feedback(feedback_key.clone(), "Saved", cx);
+                            }
+                        }
+                        Ok(Err(error)) => {
+                            shell.storage_error = Some(format!("Export · {error}"));
+                        }
+                        _ => {}
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
     }
 
     fn retry_turn(&mut self, turn_index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let index = self.active;
         let session = &mut self.sessions[index];
         if session.conversation.busy || session.attaching || self.os_dialog_open {
+            return;
+        }
+        if session.origin == SessionOrigin::LocalOnly {
+            session.status = Some("Local-only history is read-only (session unavailable on engine).".into());
+            cx.notify();
             return;
         }
         if session.replay.is_some() {
@@ -1346,20 +1831,49 @@ impl Shell {
         cx.notify();
     }
 
+    /// Triggers an immediate retry when reconnecting in the background, or reconnects if failed.
+    fn reconnect_now(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(session) = self.sessions.get(index) else {
+            return;
+        };
+        if session.replay.is_some() || session.origin == SessionOrigin::LocalOnly {
+            return;
+        }
+        if matches!(session.connection, Connection::Reconnecting { .. })
+            && let Some(agent) = &session.agent
+        {
+            if agent.reconnect_now() {
+                cx.notify();
+            }
+            return;
+        }
+        self.reconnect(index, cx);
+    }
+
     fn stop(&mut self, cx: &mut Context<Self>) {
         let session = &mut self.sessions[self.active];
         if !session.conversation.busy || session.conversation.stopping {
             return;
         }
         if session.replay.is_some() {
-            self.agent_event(self.active, Event::Disconnected("Replay stopped.".into()), cx);
-        } else if session.agent.as_ref().is_some_and(Agent::cancel) {
+            self.agent_event(
+                self.active,
+                AcpEvent::Disconnected {
+                    message: "Replay stopped.".into(),
+                    stderr_tail: None,
+                },
+                cx,
+            );
+        } else if session.agent.as_ref().is_some_and(SessionHandle::cancel) {
             session.conversation.stopping = true;
             cx.notify();
         } else {
             self.agent_event(
                 self.active,
-                Event::Disconnected("Prime Agent disconnected.".into()),
+                AcpEvent::Disconnected {
+                    message: "Prime Agent disconnected.".into(),
+                    stderr_tail: None,
+                },
                 cx,
             );
         }
@@ -1368,7 +1882,10 @@ impl Shell {
     /// Sends a model or effort choice; `close` closes the popover (a model pick does, an effort
     /// pick leaves it open).
     fn set_config(&mut self, config_id: String, value: String, close: bool, cx: &mut Context<Self>) {
-        if self.sessions[self.active].agent.is_none() && self.sessions[self.active].replay.is_none() {
+        if self.sessions[self.active].agent.is_none()
+            && self.sessions[self.active].replay.is_none()
+            && self.sessions[self.active].origin != SessionOrigin::LocalOnly
+        {
             let _ = self.connect(self.active, cx);
         }
         let draft_now = self.draft().read(cx).text().to_owned();
@@ -1414,7 +1931,7 @@ impl Shell {
             } else if session
                 .agent
                 .as_ref()
-                .is_some_and(|agent| agent.permission(request, option))
+                .is_some_and(|agent| agent.answer_permission(request, option))
             {
                 session.permissions.remove(index);
                 let len = session.permissions.len();
@@ -1423,7 +1940,10 @@ impl Shell {
             } else {
                 self.agent_event(
                     self.active,
-                    Event::Disconnected("Prime Agent disconnected.".into()),
+                    AcpEvent::Disconnected {
+                        message: "Prime Agent disconnected.".into(),
+                        stderr_tail: None,
+                    },
                     cx,
                 );
             }
@@ -1673,22 +2193,8 @@ impl Shell {
 
     fn save_prefs(&mut self) {
         let workspace = self.sessions[self.active].history.workspace.clone();
-        let active_key = {
-            let session = &self.sessions[self.active];
-            (session.replay.is_none()
-                && !session.deleted
-                && (session.history.should_persist(&session.conversation.turns, &session.history.draft)
-                    || !session.conversation.turns.is_empty()))
-            .then(|| session.history.key.clone())
-        };
-        let active_key = active_key.or_else(|| {
-            self.prefs.last_active_session.clone().filter(|k| {
-                self.sessions
-                    .iter()
-                    .any(|s| !s.deleted && s.replay.is_none() && s.history.key == *k)
-            })
-        });
-        self.prefs.last_active_session = active_key;
+        // Always launch on one fresh blank New session rather than resurrecting the last chat.
+        self.prefs.last_active_session = None;
         self.prefs.last_workspace = Some(workspace);
         self.prefs.sidebar_open = self.sidebar.open;
         self.prefs.collapsed_projects = self.collapsed_projects.iter().cloned().collect();
@@ -1815,6 +2321,9 @@ impl Shell {
         for draft in drafts {
             draft.update(cx, |input, cx| input.set_palette(palette, cx));
         }
+        for s in self.sessions.iter().filter(|s| !s.deleted) {
+            s.edit_input.update(cx, |input, cx| input.set_theme(palette.theme, cx));
+        }
         self.commands_input.update(cx, |input, cx| input.set_theme(palette.theme, cx));
         self.rename_input.update(cx, |input, cx| input.set_theme(palette.theme, cx));
         let (choice, accent) = (self.prefs.theme, self.prefs.accent);
@@ -1874,6 +2383,7 @@ impl Shell {
         for s in &mut self.sessions {
             if !s.deleted
                 && s.replay.is_none()
+                && s.origin != SessionOrigin::LocalOnly
                 && s.agent.is_some()
                 && !s.conversation.busy
                 && s.permissions.is_empty()
@@ -1883,7 +2393,10 @@ impl Shell {
                 s.connection = Connection::Idle;
             }
         }
-        if self.sessions[self.active].agent.is_none() && self.sessions[self.active].replay.is_none() {
+        if self.sessions[self.active].agent.is_none()
+            && self.sessions[self.active].replay.is_none()
+            && self.sessions[self.active].origin != SessionOrigin::LocalOnly
+        {
             let _ = self.connect(self.active, cx);
         }
         let handle = self.draft().read(cx).focus_handle().clone();
@@ -2227,6 +2740,8 @@ impl Shell {
         session.deleted = true;
         session.connection_gen += 1;
         session.agent = None;
+        session.replaying = false;
+        session.skip_replay = false;
         session.conversation.busy = false;
         if self.renaming == Some(index) {
             self.renaming = None;
@@ -3610,8 +4125,10 @@ impl Shell {
         let p = self.palette;
         let session = self.session();
         let busy = session.conversation.busy;
+        let read_only = session.origin == SessionOrigin::LocalOnly;
         let draft_text = session.draft_input.read(cx).text().to_owned();
-        let can_send = !session.attaching
+        let can_send = !read_only
+            && !session.attaching
             && !self.os_dialog_open
             && (!draft_text.trim().is_empty() || !session.attachments.is_empty());
         let enabled = if busy {
@@ -3859,11 +4376,34 @@ impl Shell {
             .tooltip(tooltip(p, ring_note))
             .on_click(cx.listener(|shell, _, _, cx| shell.open_tab(TabKind::Context, cx)));
 
-        let connection_failed = matches!(session.connection, Connection::Failed(_)) && !busy && session.replay.is_none();
-        let connection_note = match &session.connection {
-            Connection::Connecting if model_label.is_none() => Some(("loader-circle", "Connecting to Prime Agent…".to_owned(), p.subtle)),
-            Connection::Failed(message) if !busy => Some(("circle-alert", message.clone(), p.warning)),
-            _ => None,
+        let connection_failed =
+            !read_only && matches!(session.connection, Connection::Failed(_)) && !busy && session.replay.is_none();
+        let reconnecting_now = !read_only
+            && session.replay.is_none()
+            && matches!(session.connection, Connection::Reconnecting { .. });
+        let connection_note = if read_only {
+            Some((
+                "file-text",
+                "Local history only (read-only on this engine)".to_owned(),
+                p.subtle,
+            ))
+        } else {
+            match &session.connection {
+                Connection::Reconnecting {
+                    attempt,
+                    max_attempts,
+                    reason,
+                } => Some((
+                    "refresh-cw",
+                    format!("Reconnecting… ({attempt}/{max_attempts}) · {reason}"),
+                    p.warning,
+                )),
+                Connection::Connecting if model_label.is_none() => {
+                    Some(("loader-circle", "Connecting to Prime Agent…".to_owned(), p.subtle))
+                }
+                Connection::Failed(message) if !busy => Some(("circle-alert", message.clone(), p.warning)),
+                _ => None,
+            }
         };
 
         let send = div()
@@ -3950,6 +4490,64 @@ impl Shell {
                 .size_full()
             })
             .when(has_strip, |c| c.child(attachments))
+            .when_some(session.reply_to.clone(), |c, reply| {
+                let sender = match reply.sender {
+                    crate::export::ReplySender::User => "Replying to You",
+                    crate::export::ReplySender::Assistant => "Replying to Prime Agent",
+                };
+                c.child(
+                    div()
+                        .id("composer-reply-banner")
+                        .px(px(10.))
+                        .py(px(6.))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .rounded(px(8.))
+                        .bg(p.surface)
+                        .border_1()
+                        .border_color(p.hairline)
+                        .child(div().w(px(3.)).h(px(26.)).rounded_full().bg(p.accent))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.))
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.accent)
+                                        .child(sender),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(text::FOOTNOTE))
+                                        .text_color(p.muted)
+                                        .child(reply.snippet),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("composer-reply-dismiss")
+                                .size(px(20.))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(5.))
+                                .hover(|b| b.bg(p.hover))
+                                .cursor_pointer()
+                                .tooltip(tooltip(p, "Cancel reply"))
+                                .child(icon("x", 12., p.subtle))
+                                .on_click(cx.listener(|shell, _, _, cx| shell.clear_reply(cx))),
+                        ),
+                )
+            })
             .child(div().px(px(4.)).child(session.draft_input.clone()))
             .child(
                 div()
@@ -3995,6 +4593,31 @@ impl Shell {
                                         p,
                                         cx.listener(|shell, _, _, cx| shell.reconnect(shell.active, cx)),
                                     ))
+                                })
+                                .when(reconnecting_now, |r| {
+                                    r.child(
+                                        div()
+                                            .id("connection-reconnect-now")
+                                            .h(px(22.))
+                                            .px(px(8.))
+                                            .flex_none()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .rounded(px(radius::CHIP))
+                                            .bg(p.card)
+                                            .border_1()
+                                            .border_color(p.border)
+                                            .text_size(px(11.5))
+                                            .text_color(p.fg)
+                                            .hover(|b| b.bg(p.hover))
+                                            .cursor_pointer()
+                                            .child(icon("refresh-cw", 11., p.fg))
+                                            .child("Reconnect now")
+                                            .on_click(cx.listener(|shell, _, _, cx| {
+                                                shell.reconnect_now(shell.active, cx)
+                                            })),
+                                    )
                                 }),
                         )
                     })
@@ -4829,6 +5452,141 @@ impl Shell {
         self.session().list.remeasure_items(turn..turn + 1);
     }
 
+    fn render_steps(
+        &self,
+        key: &str,
+        id_prefix: &str,
+        turn_index: usize,
+        steps: &[Step],
+        live: bool,
+        code_actions: &markdown::CodeBlockActions,
+        mut out_answer: Option<&mut String>,
+    ) -> Vec<AnyElement> {
+        let p = self.palette;
+        let mut out = Vec::new();
+        for part in groups(steps) {
+            match part {
+                Ok(index) => {
+                    if let Step::Text(text) = &steps[index] {
+                        if let Some(buf) = out_answer.as_deref_mut() {
+                            buf.push_str(&text.text);
+                            buf.push('\n');
+                        }
+                        out.push(
+                            markdown::answer_with_actions(
+                                p,
+                                &format!("{id_prefix}-{key}-{turn_index}-{index}"),
+                                &text.doc,
+                                Some(code_actions),
+                            )
+                            .into_any_element(),
+                        );
+                    }
+                }
+                Err(group) => {
+                    let toggle_key = (
+                        format!("{id_prefix}:{key}"),
+                        turn_index,
+                        group.range.start,
+                    );
+                    let default_key = (key.to_owned(), turn_index, group.range.start);
+                    let lookup_key = if id_prefix == "md" {
+                        default_key
+                    } else {
+                        toggle_key
+                    };
+                    let toggled = self.toggled_groups.contains(&lookup_key);
+                    let slice = &steps[group.range.clone()];
+                    let has_failed = slice
+                        .iter()
+                        .any(|step| matches!(step, Step::Tool(tool) if tool.failed()));
+                    // Live groups, single-step groups, and groups with a failed tool start open.
+                    let open = if live || slice.len() == 1 || has_failed {
+                        !toggled
+                    } else {
+                        toggled
+                    };
+                    let mut trail = div().flex().flex_col().gap(px(2.));
+                    if slice.len() > 1 {
+                        let k = lookup_key.clone();
+                        trail = trail.child(
+                            div()
+                                .id(ElementId::Name(
+                                    format!("{id_prefix}-group-{turn_index}-{}", group.range.start)
+                                        .into(),
+                                ))
+                                .h(px(28.))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .text_size(px(text::UI))
+                                .text_color(p.muted)
+                                .hover(|row| row.text_color(p.fg))
+                                .cursor_pointer()
+                                .child(summary(slice))
+                                .child(icon(
+                                    if open { "chevron-down" } else { "chevron-right" },
+                                    14.,
+                                    p.subtle,
+                                ))
+                                .on_click(self.on(move |shell, _: &ClickEvent, _, cx| {
+                                    if !shell.toggled_groups.remove(&k) {
+                                        shell.toggled_groups.insert(k.clone());
+                                    }
+                                    shell.remeasure(turn_index);
+                                    cx.notify();
+                                })),
+                        );
+                    }
+                    if open {
+                        let full = self.full_groups.contains(&lookup_key);
+                        let hidden = if full {
+                            0
+                        } else {
+                            slice.len().saturating_sub(TRAIL_TAIL)
+                        };
+                        if hidden > 0 {
+                            let k = lookup_key.clone();
+                            trail = trail.child(
+                                div()
+                                    .id(ElementId::Name(
+                                        format!(
+                                            "{id_prefix}-earlier-{turn_index}-{}",
+                                            group.range.start
+                                        )
+                                        .into(),
+                                    ))
+                                    .h(px(26.))
+                                    .pl(px(6.))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(text::SMALL))
+                                    .text_color(p.subtle)
+                                    .hover(|row| row.text_color(p.fg))
+                                    .cursor_pointer()
+                                    .child(format!(
+                                        "Show {hidden} earlier {}",
+                                        if hidden == 1 { "step" } else { "steps" }
+                                    ))
+                                    .on_click(self.on(move |shell, _: &ClickEvent, _, cx| {
+                                        shell.full_groups.insert(k.clone());
+                                        shell.remeasure(turn_index);
+                                        cx.notify();
+                                    })),
+                            );
+                        }
+                        for (offset, step) in slice.iter().enumerate().skip(hidden) {
+                            let index = group.range.start + offset;
+                            trail = trail.child(self.trail_row(turn_index, index, step, live));
+                        }
+                    }
+                    out.push(trail.into_any_element());
+                }
+            }
+        }
+        out
+    }
+
     /// One turn of the active session: the transcript list's item `turn_index`. Only items in
     /// (or near) the viewport are rendered, so long sessions cost what is on screen.
     fn turn_el(&self, turn_index: usize) -> AnyElement {
@@ -4841,6 +5599,36 @@ impl Shell {
         let now = clock::now_ms();
         let turns_len = session.conversation.turns.len();
         let live = session.conversation.busy && turn_index + 1 == turns_len;
+        let read_only = session.origin == SessionOrigin::LocalOnly;
+        let is_replay = session.replay.is_some();
+        let editing_this = session.editing_turn == Some(turn_index);
+        let feedback_snapshot: HashMap<String, String> = self
+            .action_feedback
+            .iter()
+            .filter(|(_, (_, at))| at.elapsed() < Duration::from_secs(2))
+            .map(|(k, (label, _))| (k.clone(), label.clone()))
+            .collect();
+        let feedback_map = Rc::new(feedback_snapshot);
+        let code_actions = {
+            let map = Rc::clone(&feedback_map);
+            let weak_copy = self.weak.clone();
+            let weak_export = self.weak.clone();
+            markdown::CodeBlockActions {
+                feedback_label: Rc::new(move |k| map.get(k).cloned()),
+                on_copy: Rc::new(move |fb_key, text, cx| {
+                    let _ = weak_copy.update(cx, |shell, cx| {
+                        shell.copy_with_feedback(fb_key, "Copied", text, cx);
+                    });
+                }),
+                on_export: Rc::new(move |fb_key, lang, text, window, cx| {
+                    let _ = weak_export.update(cx, |shell, cx| {
+                        let name = crate::export::infer_code_filename(&lang, &text);
+                        shell.export_markdown_file(fb_key, name, text, window, cx);
+                    });
+                }),
+            }
+        };
+
         let mut body = div()
             .w_full()
             .max_w(px(COLUMN))
@@ -4850,24 +5638,243 @@ impl Shell {
             .px(px(24.))
             .pt(px(if turn_index == 0 { 20. } else { 10. }))
             .pb(px(if turn_index + 1 == turns_len { 24. } else { 10. }));
-        // User message.
+
+        let user_group: SharedString = format!("user-turn-{turn_index}").into();
+        let user_copy_key = format!("user-copy-{key}-{turn_index}");
+        let user_copy_fb = self.feedback_label(&user_copy_key).map(str::to_owned);
+        let user_prompt_for_copy = turn.prompt.clone();
+        let user_prompt_for_reply = turn.prompt.clone();
+        let user_edit_pending = session
+            .pending_edit_submit
+            .as_ref()
+            .is_some_and(|(idx, _)| *idx == turn_index);
+
+        let user_bubble = if editing_this {
+            div()
+                .w(relative_px(0.85))
+                .p(px(10.))
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .rounded(px(radius::CARD))
+                .bg(p.raised)
+                .border_1()
+                .border_color(p.accent)
+                .child(session.edit_input.clone())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .id(ElementId::Name(format!("edit-cancel-{turn_index}").into()))
+                                .h(px(26.))
+                                .px(px(10.))
+                                .flex()
+                                .items_center()
+                                .rounded(px(radius::CHIP))
+                                .text_size(px(text::SMALL))
+                                .text_color(p.muted)
+                                .hover(|b| b.bg(p.hover).text_color(p.fg))
+                                .cursor_pointer()
+                                .child("Cancel")
+                                .on_click(self.on(|shell, _: &ClickEvent, window, cx| {
+                                    shell.cancel_edit_turn(window, cx);
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id(ElementId::Name(format!("edit-submit-{turn_index}").into()))
+                                .h(px(26.))
+                                .px(px(10.))
+                                .flex()
+                                .items_center()
+                                .rounded(px(radius::CHIP))
+                                .bg(p.accent)
+                                .text_size(px(text::SMALL))
+                                .text_color(p.on_accent)
+                                .hover(|b| b.opacity(0.88))
+                                .cursor_pointer()
+                                .child(if live { "Stop & resend" } else { "Save & resend" })
+                                .on_click(self.on(move |shell, _: &ClickEvent, window, cx| {
+                                    let sid = shell.sessions[shell.active].id;
+                                    shell.commit_edit_turn(sid, window, cx);
+                                })),
+                        ),
+                )
+        } else {
+            div()
+                .max_w(relative_px(0.8))
+                .px(px(14.))
+                .py(px(10.))
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .rounded(px(radius::CARD))
+                .bg(p.raised)
+                .text_size(px(text::BODY))
+                .line_height(px(23.))
+                .when_some(turn.reply_to.clone(), |bubble, quoted| {
+                    let target_turn = quoted.turn_index;
+                    let sender = match quoted.sender {
+                        crate::export::ReplySender::User => "You",
+                        crate::export::ReplySender::Assistant => "Prime Agent",
+                    };
+                    bubble.child(
+                        div()
+                            .id(ElementId::Name(format!("user-quote-{turn_index}").into()))
+                            .px(px(8.))
+                            .py(px(4.))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .rounded(px(6.))
+                            .bg(p.surface)
+                            .border_l_2()
+                            .border_color(p.accent)
+                            .hover(|b| b.bg(p.hover))
+                            .cursor_pointer()
+                            .on_click(self.on(move |shell, _: &ClickEvent, _, cx| {
+                                let session = &shell.sessions[shell.active];
+                                if target_turn < session.conversation.turns.len() {
+                                    session.list.set_follow_mode(FollowMode::Normal);
+                                    session.list.scroll_to(ListOffset {
+                                        item_ix: target_turn,
+                                        offset_in_item: px(0.),
+                                    });
+                                    cx.notify();
+                                }
+                            }))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.accent)
+                                            .child(sender),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(text::FOOTNOTE))
+                                            .text_color(p.subtle)
+                                            .child(quoted.snippet),
+                                    ),
+                            ),
+                    )
+                })
+                .children(turn.prompt.lines().map(|line| {
+                    div().child(if line.is_empty() {
+                        " ".to_owned()
+                    } else {
+                        line.to_owned()
+                    })
+                }))
+        };
+
+        // User message + hover action bar (Copy, Edit, Reply).
         body = body.child(
             div()
+                .id(ElementId::Name(user_group.clone()))
+                .group(user_group.clone())
                 .flex()
                 .flex_col()
                 .items_end()
                 .gap(px(6.))
-                .child(
-                    div()
-                        .max_w(relative_px(0.8))
-                        .px(px(14.))
-                        .py(px(10.))
-                        .rounded(px(radius::CARD))
-                        .bg(p.raised)
-                        .text_size(px(text::BODY))
-                        .line_height(px(23.))
-                        .children(turn.prompt.lines().map(|line| div().child(if line.is_empty() { " ".to_owned() } else { line.to_owned() }))),
-                )
+                .child(user_bubble)
+                .when(!editing_this, |col| {
+                    let show_bar = user_copy_fb.is_some() || user_edit_pending;
+                    let copy_icon = if user_copy_fb.is_some() { "check" } else { "copy" };
+                    let copy_text = user_copy_fb.as_deref().unwrap_or("Copy");
+                    let copy_fg = if user_copy_fb.is_some() { p.fg } else { p.subtle };
+                    col.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .when(!show_bar, |bar| {
+                                bar.opacity(0.).group_hover(user_group, |bar| bar.opacity(1.))
+                            })
+                            .child(
+                                div()
+                                    .id(ElementId::Name(format!("user-copy-{turn_index}").into()))
+                                    .h(px(24.))
+                                    .px(px(8.))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .rounded(px(6.))
+                                    .text_size(px(text::FOOTNOTE))
+                                    .text_color(copy_fg)
+                                    .hover(|b| b.bg(p.hover).text_color(p.fg))
+                                    .cursor_pointer()
+                                    .child(icon(copy_icon, 12., copy_fg))
+                                    .child(copy_text.to_owned())
+                                    .on_click(self.on(move |shell, _: &ClickEvent, _, cx| {
+                                        shell.copy_with_feedback(
+                                            user_copy_key.clone(),
+                                            "Copied",
+                                            user_prompt_for_copy.clone(),
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .when(!read_only && !is_replay, |bar| {
+                                bar.child(
+                                    div()
+                                        .id(ElementId::Name(format!("user-edit-{turn_index}").into()))
+                                        .h(px(24.))
+                                        .px(px(8.))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .rounded(px(6.))
+                                        .text_size(px(text::FOOTNOTE))
+                                        .text_color(p.subtle)
+                                        .hover(|b| b.bg(p.hover).text_color(p.fg))
+                                        .cursor_pointer()
+                                        .child(icon("pencil", 12., p.subtle))
+                                        .child(if user_edit_pending { "Editing…" } else { "Edit" })
+                                        .on_click(self.on(move |shell, _: &ClickEvent, window, cx| {
+                                            shell.start_edit_turn(turn_index, window, cx);
+                                        })),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id(ElementId::Name(format!("user-reply-{turn_index}").into()))
+                                    .h(px(24.))
+                                    .px(px(8.))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .rounded(px(6.))
+                                    .text_size(px(text::FOOTNOTE))
+                                    .text_color(p.subtle)
+                                    .hover(|b| b.bg(p.hover).text_color(p.fg))
+                                    .cursor_pointer()
+                                    .child(icon("message-square", 12., p.subtle))
+                                    .child("Reply")
+                                    .on_click(self.on(move |shell, _: &ClickEvent, window, cx| {
+                                        shell.quote_reply(
+                                            crate::export::ReplySender::User,
+                                            turn_index,
+                                            &user_prompt_for_reply,
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            ),
+                    )
+                })
                 .when(!turn.attachments.is_empty(), |c| {
                     c.child(
                         div().flex().flex_wrap().justify_end().gap(px(6.)).children(
@@ -4876,6 +5883,7 @@ impl Shell {
                     )
                 }),
         );
+
         // Run header: only real elapsed time (no token figures without usage events).
         let elapsed = if live {
             turn.started_at.map(|start| now.saturating_sub(start))
@@ -4903,87 +5911,100 @@ impl Shell {
                         })
                         .theme(p.theme)
                         .font_size(text::SMALL),
+                    )
+                    .when_some(
+                        live.then_some(session.conversation.reconnecting).flatten(),
+                        |row, (attempt, max_attempts)| {
+                            row.child(div().flex_1()).child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .text_size(px(text::FOOTNOTE))
+                                            .text_color(p.warning)
+                                            .child(icon("refresh-cw", 12., p.warning))
+                                            .child(format!("Reconnecting… ({attempt}/{max_attempts})")),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(ElementId::Name(
+                                                format!("turn-reconnect-now-{turn_index}").into(),
+                                            ))
+                                            .h(px(22.))
+                                            .px(px(8.))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .rounded(px(radius::CHIP))
+                                            .bg(p.raised)
+                                            .border_1()
+                                            .border_color(p.border)
+                                            .text_size(px(11.5))
+                                            .text_color(p.fg)
+                                            .hover(|b| b.bg(p.hover))
+                                            .cursor_pointer()
+                                            .child("Reconnect now")
+                                            .on_click(self.on(move |shell, _, _, cx| {
+                                                shell.reconnect_now(shell.active, cx);
+                                            })),
+                                    ),
+                            )
+                        },
                     ),
             );
         }
-        let mut answer = String::new();
-        for part in groups(&turn.steps) {
-            match part {
-                Ok(index) => {
-                    if let Step::Text(text) = &turn.steps[index] {
-                        answer.push_str(&text.text);
-                        answer.push('\n');
-                        body = body.child(markdown::answer(p, &format!("md-{key}-{turn_index}-{index}"), &text.doc));
-                    }
-                }
-                Err(group) => {
-                    let toggle_key = (key.clone(), turn_index, group.range.start);
-                    let toggled = self.toggled_groups.contains(&toggle_key);
-                    let steps = &turn.steps[group.range.clone()];
-                    let has_failed = steps
-                        .iter()
-                        .any(|step| matches!(step, Step::Tool(tool) if tool.failed()));
-                    // Live groups, single-step groups, and groups with a failed tool start open.
-                    let open = if live || steps.len() == 1 || has_failed { !toggled } else { toggled };
-                    let mut trail = div().flex().flex_col().gap(px(2.));
-                    if steps.len() > 1 {
-                        let k = toggle_key.clone();
-                        trail = trail.child(
-                            div()
-                                .id(ElementId::Name(format!("group-{turn_index}-{}", group.range.start).into()))
-                                .h(px(28.))
-                                .flex()
-                                .items_center()
-                                .gap(px(6.))
-                                .text_size(px(text::UI))
-                                .text_color(p.muted)
-                                .hover(|row| row.text_color(p.fg))
-                                .cursor_pointer()
-                                .child(summary(steps))
-                                .child(icon(if open { "chevron-down" } else { "chevron-right" }, 14., p.subtle))
-                                .on_click(self.on(move |shell, _: &ClickEvent, _, cx| {
-                                    if !shell.toggled_groups.remove(&k) {
-                                        shell.toggled_groups.insert(k.clone());
-                                    }
-                                    shell.remeasure(turn_index);
-                                    cx.notify();
-                                })),
-                        );
-                    }
-                    if open {
-                        // Long runs show their latest rows; the rest sit behind one row.
-                        let full = self.full_groups.contains(&toggle_key);
-                        let hidden = if full { 0 } else { steps.len().saturating_sub(TRAIL_TAIL) };
-                        if hidden > 0 {
-                            let k = toggle_key.clone();
-                            trail = trail.child(
-                                div()
-                                    .id(ElementId::Name(format!("earlier-{turn_index}-{}", group.range.start).into()))
-                                    .h(px(26.))
-                                    .pl(px(6.))
-                                    .flex()
-                                    .items_center()
-                                    .text_size(px(text::SMALL))
-                                    .text_color(p.subtle)
-                                    .hover(|row| row.text_color(p.fg))
-                                    .cursor_pointer()
-                                    .child(format!("Show {hidden} earlier {}", if hidden == 1 { "step" } else { "steps" }))
-                                    .on_click(self.on(move |shell, _: &ClickEvent, _, cx| {
-                                        shell.full_groups.insert(k.clone());
-                                        shell.remeasure(turn_index);
-                                        cx.notify();
-                                    })),
-                            );
-                        }
-                        for (offset, step) in steps.iter().enumerate().skip(hidden) {
-                            let index = group.range.start + offset;
-                            trail = trail.child(self.trail_row(turn_index, index, step, live));
-                        }
-                    }
-                    body = body.child(trail);
-                }
+
+        if turn.edited {
+            if !turn.prior_steps.is_empty() {
+                body = body.children(self.render_steps(
+                    &key,
+                    "prior",
+                    turn_index,
+                    &turn.prior_steps,
+                    false,
+                    &code_actions,
+                    None,
+                ));
             }
+            body = body.child(
+                div()
+                    .id(ElementId::Name(format!("prompt-edited-{turn_index}").into()))
+                    .py(px(4.))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(div().flex_1().h(px(1.)).bg(p.hairline))
+                    .child(
+                        div()
+                            .px(px(8.))
+                            .py(px(2.))
+                            .rounded(px(radius::CHIP))
+                            .bg(p.surface)
+                            .border_1()
+                            .border_color(p.hairline)
+                            .text_size(px(text::FOOTNOTE))
+                            .text_color(p.subtle)
+                            .child("Prompt edited"),
+                    )
+                    .child(div().flex_1().h(px(1.)).bg(p.hairline)),
+            );
         }
+
+        let mut answer = String::new();
+        body = body.children(self.render_steps(
+            &key,
+            "md",
+            turn_index,
+            &turn.steps,
+            live,
+            &code_actions,
+            Some(&mut answer),
+        ));
         if live {
             let activity = session.conversation.activity();
             let paint = session.shimmer.paint(clock::now(), text::UI, motion::reduced());
@@ -5051,15 +6072,122 @@ impl Shell {
             }
         }
         if !live && !answer.is_empty() {
-            let copy = answer.trim_end().to_owned();
+            let trimmed = answer.trim_end().to_owned();
+            let copy_key = format!("ans-copy-{key}-{turn_index}");
+            let md_key = format!("ans-md-{key}-{turn_index}");
+            let export_key = format!("ans-export-{key}-{turn_index}");
+            let copy_fb = self.feedback_label(&copy_key).map(str::to_owned);
+            let md_fb = self.feedback_label(&md_key).map(str::to_owned);
+            let export_fb = self.feedback_label(&export_key).map(str::to_owned);
+            let copy_text = trimmed.clone();
+            let copy_md = trimmed.clone();
+            let reply_text = trimmed.clone();
+            let export_text = format!("# {}\n\n{}\n", turn.prompt.trim(), trimmed);
+            let export_name = crate::export::infer_response_filename(&turn.prompt);
+
+            let action_btn = |id_name: String, glyph: &'static str, label: String, active: bool| {
+                let fg = if active { p.fg } else { p.subtle };
+                div()
+                    .id(ElementId::Name(id_name.into()))
+                    .h(px(26.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .rounded(px(6.))
+                    .text_size(px(text::FOOTNOTE))
+                    .text_color(fg)
+                    .hover(|b| b.bg(p.hover).text_color(p.fg))
+                    .cursor_pointer()
+                    .child(icon(glyph, 13., fg))
+                    .child(label)
+            };
+
             body = body.child(
-                div().flex().gap(px(2.)).child(icon_button(
-                    ElementId::Name(format!("copy-{turn_index}").into()),
-                    p,
-                    "copy",
-                    "Copy answer",
-                    move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy.clone())),
-                )),
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(
+                        action_btn(
+                            format!("copy-{turn_index}"),
+                            if copy_fb.is_some() { "check" } else { "copy" },
+                            copy_fb.clone().unwrap_or_else(|| "Copy".into()),
+                            copy_fb.is_some(),
+                        )
+                        .on_click(self.on(move |shell, _: &ClickEvent, _, cx| {
+                            shell.copy_with_feedback(
+                                copy_key.clone(),
+                                "Copied",
+                                copy_text.clone(),
+                                cx,
+                            );
+                        })),
+                    )
+                    .child(
+                        action_btn(
+                            format!("copy-md-{turn_index}"),
+                            if md_fb.is_some() { "check" } else { "file-text" },
+                            md_fb.clone().unwrap_or_else(|| "Copy Markdown".into()),
+                            md_fb.is_some(),
+                        )
+                        .on_click(self.on(move |shell, _: &ClickEvent, _, cx| {
+                            shell.copy_with_feedback(
+                                md_key.clone(),
+                                "Copied",
+                                copy_md.clone(),
+                                cx,
+                            );
+                        })),
+                    )
+                    .child(
+                        action_btn(
+                            format!("reply-{turn_index}"),
+                            "message-square",
+                            "Reply".into(),
+                            false,
+                        )
+                        .on_click(self.on(move |shell, _: &ClickEvent, window, cx| {
+                            shell.quote_reply(
+                                crate::export::ReplySender::Assistant,
+                                turn_index,
+                                &reply_text,
+                                window,
+                                cx,
+                            );
+                        })),
+                    )
+                    .when(!read_only && !is_replay, |row| {
+                        row.child(
+                            action_btn(
+                                format!("ans-retry-{turn_index}"),
+                                "rotate-ccw",
+                                "Retry".into(),
+                                false,
+                            )
+                            .on_click(self.on(move |shell, _: &ClickEvent, window, cx| {
+                                shell.retry_turn(turn_index, window, cx);
+                            })),
+                        )
+                    })
+                    .child(
+                        action_btn(
+                            format!("export-md-{turn_index}"),
+                            if export_fb.is_some() { "check" } else { "download" },
+                            export_fb.clone().unwrap_or_else(|| "Export .md".into()),
+                            export_fb.is_some(),
+                        )
+                        .on_click(self.on(move |shell, _: &ClickEvent, window, cx| {
+                            shell.export_markdown_file(
+                                export_key.clone(),
+                                export_name.clone(),
+                                export_text.clone(),
+                                window,
+                                cx,
+                            );
+                        })),
+                    ),
             );
         }
         div().w_full().flex().justify_center().child(body).into_any_element()
@@ -5238,9 +6366,9 @@ impl Shell {
             Some(TabKind::Context) => self.context_view(cx),
             // Coming-soon kinds never open (`PaneTabs::open` refuses them).
             Some(_) => div().into_any_element(),
-            None => pane_note(p, "add-circle", "No tabs open. Open one with +.").into_any_element(),
+            None => self.empty_pane_view(cx).into_any_element(),
         };
-        // Its own column beside the conversation (MiniMax): same surface, a hairline between,
+        // Its own column beside the conversation (reference layout): same surface, a hairline between,
         // the tab row level with the conversation's header, under the window's title strip.
         div()
             .size_full()
@@ -5251,6 +6379,87 @@ impl Shell {
             .border_color(p.hairline)
             .child(self.tab_row(HEADER_H, window, cx))
             .child(div().flex_1().min_h_0().child(body))
+    }
+
+    fn empty_pane_view(&self, cx: &Context<Self>) -> Div {
+        let p = self.palette;
+        let pills = TabKind::ALL
+            .into_iter()
+            .filter(|kind| kind.available())
+            .enumerate()
+            .map(|(i, kind)| {
+                div()
+                    .id(("pane-empty-pill", i))
+                    .h(px(28.))
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .rounded(px(radius::CHIP))
+                    .bg(p.raised)
+                    .border_1()
+                    .border_color(p.hairline)
+                    .hover(|b| b.bg(p.hover).border_color(p.border))
+                    .cursor_pointer()
+                    .text_size(px(text::SMALL))
+                    .text_color(p.fg)
+                    .child(icon(kind.icon(), 13., p.muted))
+                    .child(kind.label())
+                    .on_click(cx.listener(move |shell, _, _, cx| shell.open_tab(kind, cx)))
+            });
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(12.))
+            .px(px(24.))
+            .child(
+                div()
+                    .id("pane-empty-add")
+                    .size(px(40.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .bg(p.raised)
+                    .border_1()
+                    .border_color(p.hairline)
+                    .hover(|b| b.bg(p.hover).border_color(p.border))
+                    .cursor_pointer()
+                    .tooltip(tooltip(p, "Choose a tab to open"))
+                    .child(icon("plus", 18., p.fg))
+                    .on_click(cx.listener(|shell, _, _, cx| shell.toggle_menu(Menu::Tabs, cx))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(text::UI))
+                            .text_color(p.fg)
+                            .child("No tabs open"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(text::FOOTNOTE))
+                            .text_color(p.subtle)
+                            .text_center()
+                            .child("Click + or pick a panel below to open it."),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .justify_center()
+                    .gap(px(6.))
+                    .children(pills),
+            )
     }
 
     /// Tabs (icon + label, closable, drag to reorder), `+`, then expand and the pane toggle at
@@ -6372,6 +7581,24 @@ impl Focusable for Shell {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.pending_engine_sessions.is_empty() {
+            let pending = std::mem::take(&mut self.pending_engine_sessions);
+            for hist in pending {
+                if let Some(sid_str) = hist.resume.as_deref()
+                    && self
+                        .sessions
+                        .iter()
+                        .any(|s| !s.deleted && s.history.resume.as_deref() == Some(sid_str))
+                {
+                    continue;
+                }
+                let id = SessionId(self.next_session_id);
+                self.next_session_id += 1;
+                let mut session = Session::new(id, hist, self.palette, window, cx);
+                session.origin = SessionOrigin::Engine;
+                self.sessions.push(session);
+            }
+        }
         let p = self.palette;
         let now = std::time::Instant::now();
         let (sidebar_width, sidebar_moving) = self.sidebar.width(now);
@@ -6561,6 +7788,8 @@ impl Render for Shell {
             .on_action(cx.listener(|shell, _: &StopRun, window, cx| {
                 if shell.renaming.is_some() {
                     shell.finish_rename(false, window, cx);
+                } else if shell.sessions[shell.active].editing_turn.is_some() {
+                    shell.cancel_edit_turn(window, cx);
                 } else if let Some(menu) = shell.ctx.as_mut() {
                     // Escape steps out of a submenu first, then closes.
                     if menu.in_sub && menu.sub.is_some() {
@@ -7156,6 +8385,25 @@ impl Pane {
     }
 }
 
+/// Prepares the initial session list for app startup: drops untouched 0-turn ghost files, keeps
+/// all saved conversations intact for the sidebar, and always opens on one fresh blank
+/// `New session` without resurrecting previous sessions.
+fn prepare_startup_sessions(
+    mut loaded: Vec<History>,
+    fallback_dir: PathBuf,
+    is_replay: bool,
+) -> (Vec<History>, usize) {
+    loaded.retain(|h| h.should_persist(&h.turns, &h.draft));
+    let start_dir = if is_replay {
+        std::env::current_dir().unwrap_or(fallback_dir)
+    } else {
+        fallback_dir
+    };
+    let active = loaded.len();
+    loaded.push(History::new(start_dir));
+    (loaded, active)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7224,6 +8472,8 @@ mod tests {
             target: Some("cargo test".into()),
             locations: Vec::new(),
             code: None,
+            diff_count: None,
+            diffs: Vec::new(),
             started_at: Some(1_000),
             ended_at: Some(1_400),
         };
@@ -7246,6 +8496,8 @@ mod tests {
             target: Some("import heapq".into()),
             locations: Vec::new(),
             code: None,
+            diff_count: None,
+            diffs: Vec::new(),
             started_at: Some(1_000),
             ended_at: Some(16_997),
         };
@@ -7279,6 +8531,9 @@ mod tests {
         let ok_turn = crate::conversation::Turn {
             prompt: "Write Johnson's algorithm in Python".into(),
             attachments: Vec::new(),
+            reply_to: None,
+            edited: false,
+            prior_steps: Vec::new(),
             steps: Vec::new(),
             outcome: Some("end_turn".into()),
             worked_ms: Some(1200),
@@ -7297,6 +8552,9 @@ mod tests {
         let err_turn = crate::conversation::Turn {
             prompt: "Run failing cell".into(),
             attachments: Vec::new(),
+            reply_to: None,
+            edited: false,
+            prior_steps: Vec::new(),
             steps: vec![Step::Tool(Tool {
                 id: "1".into(),
                 title: "Python".into(),
@@ -7307,6 +8565,8 @@ mod tests {
                 target: None,
                 locations: Vec::new(),
                 code: None,
+                diff_count: None,
+                diffs: Vec::new(),
                 started_at: None,
                 ended_at: None,
             })],
@@ -7319,5 +8579,47 @@ mod tests {
             turn_tick_preview(&err_turn, 2, false),
             "Query 3 · Run failing cell · Error"
         );
+    }
+
+    #[test]
+    fn ten_open_close_cycles_keep_single_new_session_and_zero_ghost_files() {
+        let workspace = PathBuf::from(r"d:\workspace-test");
+        let saved_json = {
+            let mut h = History::new(workspace.clone());
+            h.turns.push(crate::conversation::Turn {
+                prompt: "Saved chat".into(),
+                attachments: Vec::new(),
+                reply_to: None,
+                edited: false,
+                prior_steps: Vec::new(),
+                steps: Vec::new(),
+                outcome: Some("end_turn".into()),
+                worked_ms: Some(100),
+                started_at: None,
+            });
+            let mut initial = vec![History::new(workspace.clone()), h];
+            // Strip untouched ghost entry before persisting, just as runtime save_session does.
+            initial.retain(|entry| entry.should_persist(&entry.turns, &entry.draft));
+            serde_json::to_string(&initial).expect("serialize sessions")
+        };
+
+        let mut persisted_json = saved_json;
+        for _ in 0..10 {
+            let on_disk: Vec<History> =
+                serde_json::from_str(&persisted_json).expect("deserialize sessions");
+            let (sessions, active) = prepare_startup_sessions(on_disk, workspace.clone(), false);
+            // Active session is always one fresh blank New session at the end, never the prior chat.
+            assert_eq!(active, 1);
+            assert_eq!(sessions.len(), 2);
+            assert!(sessions[active].turns.is_empty());
+            assert_eq!(sessions[0].turns.len(), 1);
+            // Closing without typing never persists untouched New session shells.
+            let persisted: Vec<History> = sessions
+                .into_iter()
+                .filter(|h| h.should_persist(&h.turns, &h.draft))
+                .collect();
+            assert_eq!(persisted.len(), 1);
+            persisted_json = serde_json::to_string(&persisted).expect("re-serialize sessions");
+        }
     }
 }

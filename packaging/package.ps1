@@ -88,6 +88,9 @@ if ($LASTEXITCODE -ne 0) { throw "bundled uv.exe failed --version" }
 & (Join-Path $stage "prime-agent/prime-agent.exe") --version
 if ($LASTEXITCODE -ne 0) { throw "bundled prime-agent.exe failed --version (exit $LASTEXITCODE)" }
 
+$fakeFiles = Get-ChildItem -Path $stage -Recurse -Force | Where-Object { $_.Name -like "*fake*" }
+if ($fakeFiles) { throw "Refusing to package test-only fake binary: $($fakeFiles.FullName -join ', ')" }
+
 $zip = Join-Path $Out "PrimeAgentDesktop-windows-x64.zip"
 Compress-Archive -Path $stage -DestinationPath $zip -CompressionLevel Optimal
 Write-Host "wrote $zip"

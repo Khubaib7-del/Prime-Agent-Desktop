@@ -4,14 +4,18 @@
 //! subagent state, and kernel diagnostics outside the GPUI binary lets backend
 //! tests run fast and headless on Windows CI without compiling the UI crate.
 
+pub mod acp;
 pub mod agent;
 pub mod approval;
 pub mod config;
 pub mod context_info;
 pub mod crash;
 pub mod doctor;
+pub mod export;
 pub mod mention;
 pub mod model_catalog;
 pub mod secret;
+pub mod session_merge;
+pub mod stuck;
 pub mod subagents;
 pub mod workspace;
