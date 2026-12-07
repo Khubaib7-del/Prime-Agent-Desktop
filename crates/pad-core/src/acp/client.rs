@@ -86,6 +86,11 @@ pub struct ClientOptions {
     pub close_timeout: Duration,
     pub request_timeout: Duration,
     pub reconnect: ReconnectPolicy,
+    /// Optional explicit engine binary path (used by deterministic fake-engine tests without
+    /// mutating process-wide environment variables).
+    pub executable_override: Option<PathBuf>,
+    /// Extra child-only environment variables (used by deterministic tests).
+    pub child_env_overrides: Vec<(String, String)>,
 }
 
 impl Default for ClientOptions {
@@ -96,6 +101,8 @@ impl Default for ClientOptions {
             close_timeout: DEFAULT_CLOSE_TIMEOUT,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             reconnect: ReconnectPolicy::default(),
+            executable_override: None,
+            child_env_overrides: Vec::new(),
         }
     }
 }
@@ -261,6 +268,7 @@ struct ActiveChild {
     _engine: Engine,
     input: BufWriter<std::process::ChildStdin>,
     stderr_tail: Arc<Mutex<StderrRing>>,
+    stderr_thread: Option<JoinHandle<()>>,
 }
 
 struct PersistentState {
@@ -311,9 +319,13 @@ fn spawn_child(
     conn_seq: u64,
     cwd: &Path,
     env: &[(&'static str, Secret)],
+    options: &ClientOptions,
     tx: &StdSender<ClientMsg>,
 ) -> Result<ActiveChild, (bool, String)> {
-    let engine_path = executable();
+    let engine_path = options
+        .executable_override
+        .clone()
+        .unwrap_or_else(executable);
     sanitize_runtime_timestamps(&engine_path);
     let exe_dir = env::current_exe()
         .ok()
@@ -325,6 +337,9 @@ fn spawn_child(
         env::var_os("PATH").as_deref(),
     );
     let mut command = command_with_engine(engine_path, cwd, env);
+    for (k, v) in &options.child_env_overrides {
+        command.env(k, v);
+    }
     let spawned = command.spawn();
     drop(command);
     let mut engine = Engine(spawned.map_err(|error| {
@@ -338,10 +353,11 @@ fn spawn_child(
     let stdout = engine.0.stdout.take().expect("piped stdout");
     let stderr = engine.0.stderr.take();
     let stderr_tail = Arc::new(Mutex::new(StderrRing::default()));
+    let mut stderr_thread = None;
     if let Some(stderr) = stderr {
         let tail = stderr_tail.clone();
         let secrets: Vec<Secret> = env.iter().map(|(_, s)| s.clone()).collect();
-        let _ = thread::Builder::new()
+        stderr_thread = thread::Builder::new()
             .name("prime-agent-acp-stderr".into())
             .spawn(move || {
                 let refs: Vec<&Secret> = secrets.iter().collect();
@@ -352,7 +368,8 @@ fn spawn_child(
                 }
                 drop(refs);
                 drop(secrets);
-            });
+            })
+            .ok();
     }
     let reader_tx = tx.clone();
     thread::Builder::new()
@@ -374,11 +391,18 @@ fn spawn_child(
         _engine: engine,
         input: BufWriter::new(stdin),
         stderr_tail,
+        stderr_thread,
     })
 }
 
-fn read_stderr_summary(child: &mut ActiveChild) -> (String, Option<String>) {
-    let status = child._engine.0.try_wait().ok().flatten().and_then(|s| s.code());
+fn read_stderr_summary(child: &mut ActiveChild, force_kill: bool) -> (String, Option<String>) {
+    if force_kill {
+        let _ = child._engine.0.kill();
+    }
+    let status = child._engine.0.wait().ok().and_then(|s| s.code());
+    if let Some(handle) = child.stderr_thread.take() {
+        let _ = handle.join();
+    }
     let (detail, full_tail) = child
         .stderr_tail
         .lock()
@@ -422,7 +446,7 @@ fn run_session(
     loop {
         conn_seq += 1;
         let is_reconnect = attempt > 0;
-        let child = match spawn_child(conn_seq, &state.cwd, &env, &tx) {
+        let child = match spawn_child(conn_seq, &state.cwd, &env, &options, &tx) {
             Ok(child) => child,
             Err((recoverable, reason)) => {
                 if !recoverable || attempt >= max_attempts {
@@ -650,7 +674,7 @@ fn run_connection(
                             RequestKind::Initialize
                             | RequestKind::SessionNew
                             | RequestKind::SessionLoad { .. } => {
-                                let (_, tail) = read_stderr_summary(&mut child);
+                                let (_, tail) = read_stderr_summary(&mut child, true);
                                 fail_pending_lists(&mut pending, &reason);
                                 return ConnectionExit::Recoverable {
                                     reason,
@@ -716,7 +740,7 @@ fn run_connection(
             }
             ClientMsg::Closed(seq) if seq != child.conn_seq => continue,
             ClientMsg::Closed(_) => {
-                let (reason, tail) = read_stderr_summary(&mut child);
+                let (reason, tail) = read_stderr_summary(&mut child, false);
                 fail_pending_lists(&mut pending, &reason);
                 return ConnectionExit::Recoverable {
                     reason,
@@ -916,7 +940,7 @@ fn run_connection(
                     }
                     RequestKind::SessionNew => {
                         if let Some(msg) = error {
-                            let (_, tail) = read_stderr_summary(&mut child);
+                            let (_, tail) = read_stderr_summary(&mut child, true);
                             return ConnectionExit::Fatal {
                                 message: msg.to_owned(),
                                 stderr_tail: tail,
@@ -982,7 +1006,7 @@ fn run_connection(
                                 );
                                 continue;
                             }
-                            let (_, tail) = read_stderr_summary(&mut child);
+                            let (_, tail) = read_stderr_summary(&mut child, true);
                             return ConnectionExit::Fatal {
                                 message: msg.to_owned(),
                                 stderr_tail: tail,
