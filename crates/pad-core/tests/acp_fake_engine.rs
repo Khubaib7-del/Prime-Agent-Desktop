@@ -273,11 +273,11 @@ fn handshake_timeout_attaches_stderr_tail() {
         "script",
         &[
             json!({"stderr": "fatal: kernel boot stalled"}),
-            json!({"sleepMs": 800}),
+            json!({"sleepMs": 1200}),
         ],
     );
     let mut opts = test_options(script.display().to_string(), None, ReconnectPolicy::none());
-    opts.handshake_timeout = Duration::from_millis(200);
+    opts.handshake_timeout = Duration::from_millis(500);
     let (_handle, rx) = SessionHandle::start_with_options(dir.clone(), None, Vec::new(), opts).unwrap();
     let events = recv_until(&rx, Duration::from_secs(5), |e| matches!(e, AcpEvent::Disconnected { .. }));
     let Some(AcpEvent::Disconnected { message, stderr_tail }) = events.last() else {

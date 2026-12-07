@@ -331,6 +331,8 @@ pub struct Shell {
     /// The thread being renamed inline, and its field.
     renaming: Option<usize>,
     rename_input: Entity<ImeInput>,
+    /// Short-lived action confirmation labels (`"Copied"`, `"Saved"`), automatically cleared after 2 s.
+    action_feedback: HashMap<String, (String, Instant)>,
     /// The sidebar's Archived section is open.
     archived_open: bool,
 }
@@ -361,6 +363,12 @@ struct Session {
     mentions: Vec<Mention>,
     /// Escape closed the popover for the token starting here; stays closed per chat until token changes.
     mention_dismissed: Option<usize>,
+    /// Quoted message selected via the WhatsApp-style Reply button for the next sent prompt.
+    reply_to: Option<crate::export::QuotedReply>,
+    /// Turn index currently open for inline editing, its input, and any live-turn edit waiting for cancel.
+    editing_turn: Option<usize>,
+    edit_input: Entity<ImeInput>,
+    pending_edit_submit: Option<(usize, String)>,
     /// Effort stop pick waiting for ACP `config_option_update`, scoped per session.
     effort_pending: Option<usize>,
     /// Right-pane Files tab scroll position, scoped per session.
@@ -437,6 +445,18 @@ impl Session {
             shell.prompt_event(id, entity, event, window, cx);
         })
         .detach();
+        let edit_input = cx.new(|cx| {
+            let mut input = ImeInput::new(cx, "Edit your prompt…");
+            input.set_bare(true);
+            input.set_theme(palette.theme, cx);
+            input
+        });
+        cx.subscribe_in(&edit_input, window_ui, move |shell, _, event: &ImeEvent, window, cx| {
+            if let ImeEvent::Enter { .. } = event {
+                shell.commit_edit_turn(id, window, cx);
+            }
+        })
+        .detach();
         let context_window = model_window(&pickers);
         let list = ListState::new(turns.len(), ListAlignment::Top, px(800.));
         list.set_follow_mode(FollowMode::Tail);
@@ -473,6 +493,10 @@ impl Session {
             attaching: false,
             mentions: Vec::new(),
             mention_dismissed: None,
+            reply_to: None,
+            editing_turn: None,
+            edit_input,
+            pending_edit_submit: None,
             effort_pending: None,
             files_scroll: UniformListScrollHandle::new(),
             shimmer: Shimmer::new(ShimmerVariant::default()),
@@ -626,6 +650,7 @@ impl Shell {
             ctx_closed: None,
             renaming: None,
             rename_input,
+            action_feedback: HashMap::new(),
             archived_open,
         };
         if let Some(problem) = providers::sync_at_launch(secret::store()) {
@@ -836,11 +861,16 @@ impl Shell {
                     .timer(Duration::from_millis(splash::TICK_MS))
                     .await;
                 let alive = shell.update(cx, |shell, cx| {
+                    shell
+                        .action_feedback
+                        .retain(|_, (_, at)| at.elapsed() < Duration::from_secs(2));
+                    let has_feedback = !shell.action_feedback.is_empty();
                     // A running subagent's dot and clock move too, even between prompts.
-                    let busy = shell
-                        .sessions
-                        .iter()
-                        .any(|s| s.conversation.busy || s.conversation.roster.running() > 0);
+                    let busy = has_feedback
+                        || shell
+                            .sessions
+                            .iter()
+                            .any(|s| s.conversation.busy || s.conversation.roster.running() > 0);
                     if motion::reduced() {
                         let second = clock::now_ms() / 1000;
                         if busy && second != shell.last_tick_s {
@@ -1242,6 +1272,9 @@ impl Shell {
             if index == self.active && self.visible_tab() == Some(TabKind::Review) {
                 self.refresh_changes(cx);
             }
+            if let Some((edit_turn, edit_prompt)) = self.sessions[index].pending_edit_submit.take() {
+                self.submit_edited_turn(index, edit_turn, edit_prompt, cx);
+            }
         }
         if save_after {
             self.save_session(index, cx);
@@ -1470,8 +1503,13 @@ impl Shell {
         if !self.ensure_connected(index, cx) {
             return;
         }
+        let reply = self.sessions[index].reply_to.take();
         let session = &self.sessions[index];
-        let mut content = vec![serde_json::json!({"type":"text","text":prompt})];
+        let wire_prompt = match &reply {
+            Some(quoted) => crate::export::format_reply_prompt(quoted, &prompt),
+            None => prompt.clone(),
+        };
+        let mut content = vec![serde_json::json!({"type":"text","text":wire_prompt})];
         content.extend(
             session
                 .attachments
@@ -1490,6 +1528,9 @@ impl Shell {
         if self.dispatch_prompt(index, prompt, names, content, cx) {
             let draft_input = {
                 let session = &mut self.sessions[index];
+                if let Some(last_turn) = session.conversation.turns.last_mut() {
+                    last_turn.reply_to = reply;
+                }
                 session.attachments.clear();
                 session.mentions.clear();
                 session.mention_dismissed = None;
@@ -1505,8 +1546,237 @@ impl Shell {
             self.save_session(index, cx);
             let handle = draft_input.read(cx).focus_handle().clone();
             window.focus(&handle, cx);
+        } else {
+            self.sessions[index].reply_to = reply;
         }
         cx.notify();
+    }
+
+    fn set_feedback(&mut self, key: impl Into<String>, label: impl Into<String>, cx: &mut Context<Self>) {
+        self.action_feedback
+            .insert(key.into(), (label.into(), Instant::now()));
+        cx.notify();
+    }
+
+    fn feedback_label(&self, key: &str) -> Option<&str> {
+        self.action_feedback
+            .get(key)
+            .filter(|(_, at)| at.elapsed() < Duration::from_secs(2))
+            .map(|(label, _)| label.as_str())
+    }
+
+    fn copy_with_feedback(
+        &mut self,
+        feedback_key: String,
+        label: &str,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+        self.set_feedback(feedback_key, label, cx);
+    }
+
+    fn quote_reply(
+        &mut self,
+        sender: crate::export::ReplySender,
+        turn_index: usize,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let snippet = crate::export::make_reply_snippet(text, 140);
+        if snippet.is_empty() {
+            return;
+        }
+        self.sessions[self.active].reply_to = Some(crate::export::QuotedReply {
+            sender,
+            turn_index,
+            snippet,
+        });
+        let handle = self.draft().read(cx).focus_handle().clone();
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    fn clear_reply(&mut self, cx: &mut Context<Self>) {
+        self.sessions[self.active].reply_to = None;
+        cx.notify();
+    }
+
+    fn start_edit_turn(&mut self, turn_index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let index = self.active;
+        let session = &self.sessions[index];
+        if self.os_dialog_open
+            || session.replay.is_some()
+            || session.origin == SessionOrigin::LocalOnly
+        {
+            return;
+        }
+        let Some(prompt) = session
+            .conversation
+            .turns
+            .get(turn_index)
+            .map(|t| t.prompt.clone())
+        else {
+            return;
+        };
+        let edit_input = {
+            let session = &mut self.sessions[index];
+            session.editing_turn = Some(turn_index);
+            session.pending_edit_submit = None;
+            session.edit_input.clone()
+        };
+        edit_input.update(cx, |input, cx| input.set_text(&prompt, cx));
+        let handle = edit_input.read(cx).focus().clone();
+        window.focus(&handle, cx);
+        self.remeasure(turn_index);
+        cx.notify();
+    }
+
+    fn cancel_edit_turn(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let index = self.active;
+        let changed = self.sessions[index].editing_turn.take();
+        self.sessions[index].pending_edit_submit = None;
+        if let Some(turn) = changed {
+            self.remeasure(turn);
+        }
+        let handle = self.draft().read(cx).focus_handle().clone();
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    fn commit_edit_turn(&mut self, sid: SessionId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.index_of(sid) else {
+            return;
+        };
+        let Some(turn_index) = self.sessions[index].editing_turn.take() else {
+            return;
+        };
+        let new_prompt = self.sessions[index].edit_input.read(cx).text().trim().to_owned();
+        if new_prompt.is_empty() {
+            self.remeasure(turn_index);
+            cx.notify();
+            return;
+        }
+        if self.sessions[index].conversation.busy {
+            // Live ongoing turn: cancel current generation, then run the edited prompt once settled.
+            self.sessions[index].pending_edit_submit = Some((turn_index, new_prompt));
+            if let Some(agent) = &self.sessions[index].agent {
+                if agent.cancel() {
+                    self.sessions[index].conversation.stopping = true;
+                } else {
+                    self.sessions[index].pending_edit_submit = None;
+                }
+            }
+        } else {
+            self.submit_edited_turn(index, turn_index, new_prompt, cx);
+        }
+        let handle = self.sessions[index].draft_input.read(cx).focus_handle().clone();
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    fn submit_edited_turn(
+        &mut self,
+        index: usize,
+        turn_index: usize,
+        new_prompt: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(session) = self.sessions.get(index) else {
+            return false;
+        };
+        if session.origin == SessionOrigin::LocalOnly || session.replay.is_some() {
+            return false;
+        }
+        if !self.ensure_connected(index, cx) {
+            return false;
+        }
+        let wire_prompt = {
+            let reply = self.sessions[index]
+                .conversation
+                .turns
+                .get(turn_index)
+                .and_then(|t| t.reply_to.as_ref());
+            match reply {
+                Some(quoted) => crate::export::format_reply_prompt(quoted, &new_prompt),
+                None => new_prompt.clone(),
+            }
+        };
+        let session = &mut self.sessions[index];
+        let connecting = session.connection != Connection::Ready;
+        if !session
+            .conversation
+            .begin_edit_turn(turn_index, new_prompt.clone(), connecting)
+        {
+            return false;
+        }
+        session.list.reset(session.conversation.turns.len());
+        session.list.set_follow_mode(FollowMode::Tail);
+        session.sent.push(new_prompt);
+        session.recall = None;
+        let content = vec![serde_json::json!({"type":"text","text":wire_prompt})];
+        let ok = if session
+            .agent
+            .as_ref()
+            .is_some_and(|agent| agent.prompt(content))
+        {
+            session.status = None;
+            true
+        } else {
+            self.agent_event(
+                index,
+                AcpEvent::Disconnected {
+                    message: "Prime Agent disconnected.".into(),
+                    stderr_tail: None,
+                },
+                cx,
+            );
+            false
+        };
+        self.save_session(index, cx);
+        self.save_prefs();
+        cx.notify();
+        ok
+    }
+
+    fn export_markdown_file(
+        &mut self,
+        feedback_key: String,
+        suggested_name: String,
+        content: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.os_dialog_open {
+            return;
+        }
+        let dir = self.session().history.workspace.clone();
+        let result = cx.prompt_for_new_path(&dir, Some(&suggested_name));
+        self.os_dialog_open = true;
+        cx.spawn_in(window, async move |shell, cx| {
+            let chosen = result.await;
+            let _ = cx.update(|_, cx| {
+                let _ = shell.update(cx, |shell, cx| {
+                    shell.os_dialog_open = false;
+                    match chosen {
+                        Ok(Ok(Some(path))) => {
+                            if let Err(error) = crate::export::write_exported_file(&path, &content) {
+                                shell.storage_error = Some(format!("Export · {error}"));
+                            } else {
+                                shell.set_feedback(feedback_key.clone(), "Saved", cx);
+                            }
+                        }
+                        Ok(Err(error)) => {
+                            shell.storage_error = Some(format!("Export · {error}"));
+                        }
+                        _ => {}
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
     }
 
     fn retry_turn(&mut self, turn_index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -2050,6 +2320,9 @@ impl Shell {
             .collect();
         for draft in drafts {
             draft.update(cx, |input, cx| input.set_palette(palette, cx));
+        }
+        for s in self.sessions.iter().filter(|s| !s.deleted) {
+            s.edit_input.update(cx, |input, cx| input.set_theme(palette.theme, cx));
         }
         self.commands_input.update(cx, |input, cx| input.set_theme(palette.theme, cx));
         self.rename_input.update(cx, |input, cx| input.set_theme(palette.theme, cx));
@@ -4217,6 +4490,64 @@ impl Shell {
                 .size_full()
             })
             .when(has_strip, |c| c.child(attachments))
+            .when_some(session.reply_to.clone(), |c, reply| {
+                let sender = match reply.sender {
+                    crate::export::ReplySender::User => "Replying to You",
+                    crate::export::ReplySender::Assistant => "Replying to Prime Agent",
+                };
+                c.child(
+                    div()
+                        .id("composer-reply-banner")
+                        .px(px(10.))
+                        .py(px(6.))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .rounded(px(8.))
+                        .bg(p.surface)
+                        .border_1()
+                        .border_color(p.hairline)
+                        .child(div().w(px(3.)).h(px(26.)).rounded_full().bg(p.accent))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.))
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.accent)
+                                        .child(sender),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(text::FOOTNOTE))
+                                        .text_color(p.muted)
+                                        .child(reply.snippet),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("composer-reply-dismiss")
+                                .size(px(20.))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(5.))
+                                .hover(|b| b.bg(p.hover))
+                                .cursor_pointer()
+                                .tooltip(tooltip(p, "Cancel reply"))
+                                .child(icon("x", 12., p.subtle))
+                                .on_click(cx.listener(|shell, _, _, cx| shell.clear_reply(cx))),
+                        ),
+                )
+            })
             .child(div().px(px(4.)).child(session.draft_input.clone()))
             .child(
                 div()
@@ -5121,6 +5452,141 @@ impl Shell {
         self.session().list.remeasure_items(turn..turn + 1);
     }
 
+    fn render_steps(
+        &self,
+        key: &str,
+        id_prefix: &str,
+        turn_index: usize,
+        steps: &[Step],
+        live: bool,
+        code_actions: &markdown::CodeBlockActions,
+        mut out_answer: Option<&mut String>,
+    ) -> Vec<AnyElement> {
+        let p = self.palette;
+        let mut out = Vec::new();
+        for part in groups(steps) {
+            match part {
+                Ok(index) => {
+                    if let Step::Text(text) = &steps[index] {
+                        if let Some(buf) = out_answer.as_deref_mut() {
+                            buf.push_str(&text.text);
+                            buf.push('\n');
+                        }
+                        out.push(
+                            markdown::answer_with_actions(
+                                p,
+                                &format!("{id_prefix}-{key}-{turn_index}-{index}"),
+                                &text.doc,
+                                Some(code_actions),
+                            )
+                            .into_any_element(),
+                        );
+                    }
+                }
+                Err(group) => {
+                    let toggle_key = (
+                        format!("{id_prefix}:{key}"),
+                        turn_index,
+                        group.range.start,
+                    );
+                    let default_key = (key.to_owned(), turn_index, group.range.start);
+                    let lookup_key = if id_prefix == "md" {
+                        default_key
+                    } else {
+                        toggle_key
+                    };
+                    let toggled = self.toggled_groups.contains(&lookup_key);
+                    let slice = &steps[group.range.clone()];
+                    let has_failed = slice
+                        .iter()
+                        .any(|step| matches!(step, Step::Tool(tool) if tool.failed()));
+                    // Live groups, single-step groups, and groups with a failed tool start open.
+                    let open = if live || slice.len() == 1 || has_failed {
+                        !toggled
+                    } else {
+                        toggled
+                    };
+                    let mut trail = div().flex().flex_col().gap(px(2.));
+                    if slice.len() > 1 {
+                        let k = lookup_key.clone();
+                        trail = trail.child(
+                            div()
+                                .id(ElementId::Name(
+                                    format!("{id_prefix}-group-{turn_index}-{}", group.range.start)
+                                        .into(),
+                                ))
+                                .h(px(28.))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .text_size(px(text::UI))
+                                .text_color(p.muted)
+                                .hover(|row| row.text_color(p.fg))
+                                .cursor_pointer()
+                                .child(summary(slice))
+                                .child(icon(
+                                    if open { "chevron-down" } else { "chevron-right" },
+                                    14.,
+                                    p.subtle,
+                                ))
+                                .on_click(self.on(move |shell, _: &ClickEvent, _, cx| {
+                                    if !shell.toggled_groups.remove(&k) {
+                                        shell.toggled_groups.insert(k.clone());
+                                    }
+                                    shell.remeasure(turn_index);
+                                    cx.notify();
+                                })),
+                        );
+                    }
+                    if open {
+                        let full = self.full_groups.contains(&lookup_key);
+                        let hidden = if full {
+                            0
+                        } else {
+                            slice.len().saturating_sub(TRAIL_TAIL)
+                        };
+                        if hidden > 0 {
+                            let k = lookup_key.clone();
+                            trail = trail.child(
+                                div()
+                                    .id(ElementId::Name(
+                                        format!(
+                                            "{id_prefix}-earlier-{turn_index}-{}",
+                                            group.range.start
+                                        )
+                                        .into(),
+                                    ))
+                                    .h(px(26.))
+                                    .pl(px(6.))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(text::SMALL))
+                                    .text_color(p.subtle)
+                                    .hover(|row| row.text_color(p.fg))
+                                    .cursor_pointer()
+                                    .child(format!(
+                                        "Show {hidden} earlier {}",
+                                        if hidden == 1 { "step" } else { "steps" }
+                                    ))
+                                    .on_click(self.on(move |shell, _: &ClickEvent, _, cx| {
+                                        shell.full_groups.insert(k.clone());
+                                        shell.remeasure(turn_index);
+                                        cx.notify();
+                                    })),
+                            );
+                        }
+                        for (offset, step) in slice.iter().enumerate().skip(hidden) {
+                            let index = group.range.start + offset;
+                            trail = trail.child(self.trail_row(turn_index, index, step, live));
+                        }
+                    }
+                    out.push(trail.into_any_element());
+                }
+            }
+        }
+        out
+    }
+
     /// One turn of the active session: the transcript list's item `turn_index`. Only items in
     /// (or near) the viewport are rendered, so long sessions cost what is on screen.
     fn turn_el(&self, turn_index: usize) -> AnyElement {
@@ -5133,6 +5599,36 @@ impl Shell {
         let now = clock::now_ms();
         let turns_len = session.conversation.turns.len();
         let live = session.conversation.busy && turn_index + 1 == turns_len;
+        let read_only = session.origin == SessionOrigin::LocalOnly;
+        let is_replay = session.replay.is_some();
+        let editing_this = session.editing_turn == Some(turn_index);
+        let feedback_snapshot: HashMap<String, String> = self
+            .action_feedback
+            .iter()
+            .filter(|(_, (_, at))| at.elapsed() < Duration::from_secs(2))
+            .map(|(k, (label, _))| (k.clone(), label.clone()))
+            .collect();
+        let feedback_map = Rc::new(feedback_snapshot);
+        let code_actions = {
+            let map = Rc::clone(&feedback_map);
+            let weak_copy = self.weak.clone();
+            let weak_export = self.weak.clone();
+            markdown::CodeBlockActions {
+                feedback_label: Rc::new(move |k| map.get(k).cloned()),
+                on_copy: Rc::new(move |fb_key, text, cx| {
+                    let _ = weak_copy.update(cx, |shell, cx| {
+                        shell.copy_with_feedback(fb_key, "Copied", text, cx);
+                    });
+                }),
+                on_export: Rc::new(move |fb_key, lang, text, window, cx| {
+                    let _ = weak_export.update(cx, |shell, cx| {
+                        let name = crate::export::infer_code_filename(&lang, &text);
+                        shell.export_markdown_file(fb_key, name, text, window, cx);
+                    });
+                }),
+            }
+        };
+
         let mut body = div()
             .w_full()
             .max_w(px(COLUMN))
@@ -5142,24 +5638,243 @@ impl Shell {
             .px(px(24.))
             .pt(px(if turn_index == 0 { 20. } else { 10. }))
             .pb(px(if turn_index + 1 == turns_len { 24. } else { 10. }));
-        // User message.
+
+        let user_group: SharedString = format!("user-turn-{turn_index}").into();
+        let user_copy_key = format!("user-copy-{key}-{turn_index}");
+        let user_copy_fb = self.feedback_label(&user_copy_key).map(str::to_owned);
+        let user_prompt_for_copy = turn.prompt.clone();
+        let user_prompt_for_reply = turn.prompt.clone();
+        let user_edit_pending = session
+            .pending_edit_submit
+            .as_ref()
+            .is_some_and(|(idx, _)| *idx == turn_index);
+
+        let user_bubble = if editing_this {
+            div()
+                .w(relative_px(0.85))
+                .p(px(10.))
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .rounded(px(radius::CARD))
+                .bg(p.raised)
+                .border_1()
+                .border_color(p.accent)
+                .child(session.edit_input.clone())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .id(ElementId::Name(format!("edit-cancel-{turn_index}").into()))
+                                .h(px(26.))
+                                .px(px(10.))
+                                .flex()
+                                .items_center()
+                                .rounded(px(radius::CHIP))
+                                .text_size(px(text::SMALL))
+                                .text_color(p.muted)
+                                .hover(|b| b.bg(p.hover).text_color(p.fg))
+                                .cursor_pointer()
+                                .child("Cancel")
+                                .on_click(self.on(|shell, _: &ClickEvent, window, cx| {
+                                    shell.cancel_edit_turn(window, cx);
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id(ElementId::Name(format!("edit-submit-{turn_index}").into()))
+                                .h(px(26.))
+                                .px(px(10.))
+                                .flex()
+                                .items_center()
+                                .rounded(px(radius::CHIP))
+                                .bg(p.accent)
+                                .text_size(px(text::SMALL))
+                                .text_color(p.on_accent)
+                                .hover(|b| b.opacity(0.88))
+                                .cursor_pointer()
+                                .child(if live { "Stop & resend" } else { "Save & resend" })
+                                .on_click(self.on(move |shell, _: &ClickEvent, window, cx| {
+                                    let sid = shell.sessions[shell.active].id;
+                                    shell.commit_edit_turn(sid, window, cx);
+                                })),
+                        ),
+                )
+        } else {
+            div()
+                .max_w(relative_px(0.8))
+                .px(px(14.))
+                .py(px(10.))
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .rounded(px(radius::CARD))
+                .bg(p.raised)
+                .text_size(px(text::BODY))
+                .line_height(px(23.))
+                .when_some(turn.reply_to.clone(), |bubble, quoted| {
+                    let target_turn = quoted.turn_index;
+                    let sender = match quoted.sender {
+                        crate::export::ReplySender::User => "You",
+                        crate::export::ReplySender::Assistant => "Prime Agent",
+                    };
+                    bubble.child(
+                        div()
+                            .id(ElementId::Name(format!("user-quote-{turn_index}").into()))
+                            .px(px(8.))
+                            .py(px(4.))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .rounded(px(6.))
+                            .bg(p.surface)
+                            .border_l_2()
+                            .border_color(p.accent)
+                            .hover(|b| b.bg(p.hover))
+                            .cursor_pointer()
+                            .on_click(self.on(move |shell, _: &ClickEvent, _, cx| {
+                                let session = &shell.sessions[shell.active];
+                                if target_turn < session.conversation.turns.len() {
+                                    session.list.set_follow_mode(FollowMode::Normal);
+                                    session.list.scroll_to(ListOffset {
+                                        item_ix: target_turn,
+                                        offset_in_item: px(0.),
+                                    });
+                                    cx.notify();
+                                }
+                            }))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.accent)
+                                            .child(sender),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(text::FOOTNOTE))
+                                            .text_color(p.subtle)
+                                            .child(quoted.snippet),
+                                    ),
+                            ),
+                    )
+                })
+                .children(turn.prompt.lines().map(|line| {
+                    div().child(if line.is_empty() {
+                        " ".to_owned()
+                    } else {
+                        line.to_owned()
+                    })
+                }))
+        };
+
+        // User message + hover action bar (Copy, Edit, Reply).
         body = body.child(
             div()
+                .id(ElementId::Name(user_group.clone()))
+                .group(user_group.clone())
                 .flex()
                 .flex_col()
                 .items_end()
                 .gap(px(6.))
-                .child(
-                    div()
-                        .max_w(relative_px(0.8))
-                        .px(px(14.))
-                        .py(px(10.))
-                        .rounded(px(radius::CARD))
-                        .bg(p.raised)
-                        .text_size(px(text::BODY))
-                        .line_height(px(23.))
-                        .children(turn.prompt.lines().map(|line| div().child(if line.is_empty() { " ".to_owned() } else { line.to_owned() }))),
-                )
+                .child(user_bubble)
+                .when(!editing_this, |col| {
+                    let show_bar = user_copy_fb.is_some() || user_edit_pending;
+                    let copy_icon = if user_copy_fb.is_some() { "check" } else { "copy" };
+                    let copy_text = user_copy_fb.as_deref().unwrap_or("Copy");
+                    let copy_fg = if user_copy_fb.is_some() { p.fg } else { p.subtle };
+                    col.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .when(!show_bar, |bar| {
+                                bar.opacity(0.).group_hover(user_group, |bar| bar.opacity(1.))
+                            })
+                            .child(
+                                div()
+                                    .id(ElementId::Name(format!("user-copy-{turn_index}").into()))
+                                    .h(px(24.))
+                                    .px(px(8.))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .rounded(px(6.))
+                                    .text_size(px(text::FOOTNOTE))
+                                    .text_color(copy_fg)
+                                    .hover(|b| b.bg(p.hover).text_color(p.fg))
+                                    .cursor_pointer()
+                                    .child(icon(copy_icon, 12., copy_fg))
+                                    .child(copy_text.to_owned())
+                                    .on_click(self.on(move |shell, _: &ClickEvent, _, cx| {
+                                        shell.copy_with_feedback(
+                                            user_copy_key.clone(),
+                                            "Copied",
+                                            user_prompt_for_copy.clone(),
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .when(!read_only && !is_replay, |bar| {
+                                bar.child(
+                                    div()
+                                        .id(ElementId::Name(format!("user-edit-{turn_index}").into()))
+                                        .h(px(24.))
+                                        .px(px(8.))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .rounded(px(6.))
+                                        .text_size(px(text::FOOTNOTE))
+                                        .text_color(p.subtle)
+                                        .hover(|b| b.bg(p.hover).text_color(p.fg))
+                                        .cursor_pointer()
+                                        .child(icon("pencil", 12., p.subtle))
+                                        .child(if user_edit_pending { "Editing…" } else { "Edit" })
+                                        .on_click(self.on(move |shell, _: &ClickEvent, window, cx| {
+                                            shell.start_edit_turn(turn_index, window, cx);
+                                        })),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id(ElementId::Name(format!("user-reply-{turn_index}").into()))
+                                    .h(px(24.))
+                                    .px(px(8.))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .rounded(px(6.))
+                                    .text_size(px(text::FOOTNOTE))
+                                    .text_color(p.subtle)
+                                    .hover(|b| b.bg(p.hover).text_color(p.fg))
+                                    .cursor_pointer()
+                                    .child(icon("message-square", 12., p.subtle))
+                                    .child("Reply")
+                                    .on_click(self.on(move |shell, _: &ClickEvent, window, cx| {
+                                        shell.quote_reply(
+                                            crate::export::ReplySender::User,
+                                            turn_index,
+                                            &user_prompt_for_reply,
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            ),
+                    )
+                })
                 .when(!turn.attachments.is_empty(), |c| {
                     c.child(
                         div().flex().flex_wrap().justify_end().gap(px(6.)).children(
@@ -5168,6 +5883,7 @@ impl Shell {
                     )
                 }),
         );
+
         // Run header: only real elapsed time (no token figures without usage events).
         let elapsed = if live {
             turn.started_at.map(|start| now.saturating_sub(start))
@@ -5242,84 +5958,53 @@ impl Shell {
                     ),
             );
         }
-        let mut answer = String::new();
-        for part in groups(&turn.steps) {
-            match part {
-                Ok(index) => {
-                    if let Step::Text(text) = &turn.steps[index] {
-                        answer.push_str(&text.text);
-                        answer.push('\n');
-                        body = body.child(markdown::answer(p, &format!("md-{key}-{turn_index}-{index}"), &text.doc));
-                    }
-                }
-                Err(group) => {
-                    let toggle_key = (key.clone(), turn_index, group.range.start);
-                    let toggled = self.toggled_groups.contains(&toggle_key);
-                    let steps = &turn.steps[group.range.clone()];
-                    let has_failed = steps
-                        .iter()
-                        .any(|step| matches!(step, Step::Tool(tool) if tool.failed()));
-                    // Live groups, single-step groups, and groups with a failed tool start open.
-                    let open = if live || steps.len() == 1 || has_failed { !toggled } else { toggled };
-                    let mut trail = div().flex().flex_col().gap(px(2.));
-                    if steps.len() > 1 {
-                        let k = toggle_key.clone();
-                        trail = trail.child(
-                            div()
-                                .id(ElementId::Name(format!("group-{turn_index}-{}", group.range.start).into()))
-                                .h(px(28.))
-                                .flex()
-                                .items_center()
-                                .gap(px(6.))
-                                .text_size(px(text::UI))
-                                .text_color(p.muted)
-                                .hover(|row| row.text_color(p.fg))
-                                .cursor_pointer()
-                                .child(summary(steps))
-                                .child(icon(if open { "chevron-down" } else { "chevron-right" }, 14., p.subtle))
-                                .on_click(self.on(move |shell, _: &ClickEvent, _, cx| {
-                                    if !shell.toggled_groups.remove(&k) {
-                                        shell.toggled_groups.insert(k.clone());
-                                    }
-                                    shell.remeasure(turn_index);
-                                    cx.notify();
-                                })),
-                        );
-                    }
-                    if open {
-                        // Long runs show their latest rows; the rest sit behind one row.
-                        let full = self.full_groups.contains(&toggle_key);
-                        let hidden = if full { 0 } else { steps.len().saturating_sub(TRAIL_TAIL) };
-                        if hidden > 0 {
-                            let k = toggle_key.clone();
-                            trail = trail.child(
-                                div()
-                                    .id(ElementId::Name(format!("earlier-{turn_index}-{}", group.range.start).into()))
-                                    .h(px(26.))
-                                    .pl(px(6.))
-                                    .flex()
-                                    .items_center()
-                                    .text_size(px(text::SMALL))
-                                    .text_color(p.subtle)
-                                    .hover(|row| row.text_color(p.fg))
-                                    .cursor_pointer()
-                                    .child(format!("Show {hidden} earlier {}", if hidden == 1 { "step" } else { "steps" }))
-                                    .on_click(self.on(move |shell, _: &ClickEvent, _, cx| {
-                                        shell.full_groups.insert(k.clone());
-                                        shell.remeasure(turn_index);
-                                        cx.notify();
-                                    })),
-                            );
-                        }
-                        for (offset, step) in steps.iter().enumerate().skip(hidden) {
-                            let index = group.range.start + offset;
-                            trail = trail.child(self.trail_row(turn_index, index, step, live));
-                        }
-                    }
-                    body = body.child(trail);
-                }
+
+        if turn.edited {
+            if !turn.prior_steps.is_empty() {
+                body = body.children(self.render_steps(
+                    &key,
+                    "prior",
+                    turn_index,
+                    &turn.prior_steps,
+                    false,
+                    &code_actions,
+                    None,
+                ));
             }
+            body = body.child(
+                div()
+                    .id(ElementId::Name(format!("prompt-edited-{turn_index}").into()))
+                    .py(px(4.))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(div().flex_1().h(px(1.)).bg(p.hairline))
+                    .child(
+                        div()
+                            .px(px(8.))
+                            .py(px(2.))
+                            .rounded(px(radius::CHIP))
+                            .bg(p.surface)
+                            .border_1()
+                            .border_color(p.hairline)
+                            .text_size(px(text::FOOTNOTE))
+                            .text_color(p.subtle)
+                            .child("Prompt edited"),
+                    )
+                    .child(div().flex_1().h(px(1.)).bg(p.hairline)),
+            );
         }
+
+        let mut answer = String::new();
+        body = body.children(self.render_steps(
+            &key,
+            "md",
+            turn_index,
+            &turn.steps,
+            live,
+            &code_actions,
+            Some(&mut answer),
+        ));
         if live {
             let activity = session.conversation.activity();
             let paint = session.shimmer.paint(clock::now(), text::UI, motion::reduced());
@@ -5387,15 +6072,122 @@ impl Shell {
             }
         }
         if !live && !answer.is_empty() {
-            let copy = answer.trim_end().to_owned();
+            let trimmed = answer.trim_end().to_owned();
+            let copy_key = format!("ans-copy-{key}-{turn_index}");
+            let md_key = format!("ans-md-{key}-{turn_index}");
+            let export_key = format!("ans-export-{key}-{turn_index}");
+            let copy_fb = self.feedback_label(&copy_key).map(str::to_owned);
+            let md_fb = self.feedback_label(&md_key).map(str::to_owned);
+            let export_fb = self.feedback_label(&export_key).map(str::to_owned);
+            let copy_text = trimmed.clone();
+            let copy_md = trimmed.clone();
+            let reply_text = trimmed.clone();
+            let export_text = format!("# {}\n\n{}\n", turn.prompt.trim(), trimmed);
+            let export_name = crate::export::infer_response_filename(&turn.prompt);
+
+            let action_btn = |id_name: String, glyph: &'static str, label: String, active: bool| {
+                let fg = if active { p.fg } else { p.subtle };
+                div()
+                    .id(ElementId::Name(id_name.into()))
+                    .h(px(26.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .rounded(px(6.))
+                    .text_size(px(text::FOOTNOTE))
+                    .text_color(fg)
+                    .hover(|b| b.bg(p.hover).text_color(p.fg))
+                    .cursor_pointer()
+                    .child(icon(glyph, 13., fg))
+                    .child(label)
+            };
+
             body = body.child(
-                div().flex().gap(px(2.)).child(icon_button(
-                    ElementId::Name(format!("copy-{turn_index}").into()),
-                    p,
-                    "copy",
-                    "Copy answer",
-                    move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy.clone())),
-                )),
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(
+                        action_btn(
+                            format!("copy-{turn_index}"),
+                            if copy_fb.is_some() { "check" } else { "copy" },
+                            copy_fb.clone().unwrap_or_else(|| "Copy".into()),
+                            copy_fb.is_some(),
+                        )
+                        .on_click(self.on(move |shell, _: &ClickEvent, _, cx| {
+                            shell.copy_with_feedback(
+                                copy_key.clone(),
+                                "Copied",
+                                copy_text.clone(),
+                                cx,
+                            );
+                        })),
+                    )
+                    .child(
+                        action_btn(
+                            format!("copy-md-{turn_index}"),
+                            if md_fb.is_some() { "check" } else { "file-text" },
+                            md_fb.clone().unwrap_or_else(|| "Copy Markdown".into()),
+                            md_fb.is_some(),
+                        )
+                        .on_click(self.on(move |shell, _: &ClickEvent, _, cx| {
+                            shell.copy_with_feedback(
+                                md_key.clone(),
+                                "Copied",
+                                copy_md.clone(),
+                                cx,
+                            );
+                        })),
+                    )
+                    .child(
+                        action_btn(
+                            format!("reply-{turn_index}"),
+                            "message-square",
+                            "Reply".into(),
+                            false,
+                        )
+                        .on_click(self.on(move |shell, _: &ClickEvent, window, cx| {
+                            shell.quote_reply(
+                                crate::export::ReplySender::Assistant,
+                                turn_index,
+                                &reply_text,
+                                window,
+                                cx,
+                            );
+                        })),
+                    )
+                    .when(!read_only && !is_replay, |row| {
+                        row.child(
+                            action_btn(
+                                format!("ans-retry-{turn_index}"),
+                                "rotate-ccw",
+                                "Retry".into(),
+                                false,
+                            )
+                            .on_click(self.on(move |shell, _: &ClickEvent, window, cx| {
+                                shell.retry_turn(turn_index, window, cx);
+                            })),
+                        )
+                    })
+                    .child(
+                        action_btn(
+                            format!("export-md-{turn_index}"),
+                            if export_fb.is_some() { "check" } else { "download" },
+                            export_fb.clone().unwrap_or_else(|| "Export .md".into()),
+                            export_fb.is_some(),
+                        )
+                        .on_click(self.on(move |shell, _: &ClickEvent, window, cx| {
+                            shell.export_markdown_file(
+                                export_key.clone(),
+                                export_name.clone(),
+                                export_text.clone(),
+                                window,
+                                cx,
+                            );
+                        })),
+                    ),
             );
         }
         div().w_full().flex().justify_center().child(body).into_any_element()
@@ -6996,6 +7788,8 @@ impl Render for Shell {
             .on_action(cx.listener(|shell, _: &StopRun, window, cx| {
                 if shell.renaming.is_some() {
                     shell.finish_rename(false, window, cx);
+                } else if shell.sessions[shell.active].editing_turn.is_some() {
+                    shell.cancel_edit_turn(window, cx);
                 } else if let Some(menu) = shell.ctx.as_mut() {
                     // Escape steps out of a submenu first, then closes.
                     if menu.in_sub && menu.sub.is_some() {
@@ -7737,6 +8531,9 @@ mod tests {
         let ok_turn = crate::conversation::Turn {
             prompt: "Write Johnson's algorithm in Python".into(),
             attachments: Vec::new(),
+            reply_to: None,
+            edited: false,
+            prior_steps: Vec::new(),
             steps: Vec::new(),
             outcome: Some("end_turn".into()),
             worked_ms: Some(1200),
@@ -7755,6 +8552,9 @@ mod tests {
         let err_turn = crate::conversation::Turn {
             prompt: "Run failing cell".into(),
             attachments: Vec::new(),
+            reply_to: None,
+            edited: false,
+            prior_steps: Vec::new(),
             steps: vec![Step::Tool(Tool {
                 id: "1".into(),
                 title: "Python".into(),
@@ -7789,6 +8589,9 @@ mod tests {
             h.turns.push(crate::conversation::Turn {
                 prompt: "Saved chat".into(),
                 attachments: Vec::new(),
+                reply_to: None,
+                edited: false,
+                prior_steps: Vec::new(),
                 steps: Vec::new(),
                 outcome: Some("end_turn".into()),
                 worked_ms: Some(100),

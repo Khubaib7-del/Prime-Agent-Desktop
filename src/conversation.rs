@@ -28,6 +28,15 @@ pub struct Turn {
     pub prompt: String,
     #[serde(default)]
     pub attachments: Vec<String>,
+    /// Optional WhatsApp-style quoted message reference attached when sending.
+    #[serde(default)]
+    pub reply_to: Option<crate::export::QuotedReply>,
+    /// True once the user edited and re-ran this turn's prompt.
+    #[serde(default)]
+    pub edited: bool,
+    /// Steps preserved from before the latest prompt edit (rendered above the `Prompt edited` divider).
+    #[serde(default)]
+    pub prior_steps: Vec<Step>,
     pub steps: Vec<Step>,
     pub outcome: Option<String>,
     /// Wall time from submit to the prompt response, once it arrived.
@@ -159,6 +168,9 @@ impl Conversation {
         self.turns.push(Turn {
             prompt,
             attachments,
+            reply_to: None,
+            edited: false,
+            prior_steps: Vec::new(),
             steps: Vec::new(),
             outcome: None,
             worked_ms: None,
@@ -168,6 +180,38 @@ impl Conversation {
         self.stopping = false;
         self.connecting = connecting;
         self.reconnecting = None;
+    }
+
+    /// Re-runs turn `turn_index` with `new_prompt`, preserving its previous partial/completed
+    /// steps in `prior_steps`, marking `edited = true`, and dropping any subsequent turns so the
+    /// transcript stays coherent. Returns `false` if busy or `turn_index` is out of bounds.
+    pub fn begin_edit_turn(
+        &mut self,
+        turn_index: usize,
+        new_prompt: String,
+        connecting: bool,
+    ) -> bool {
+        if self.busy || turn_index >= self.turns.len() {
+            return false;
+        }
+        self.turns.truncate(turn_index + 1);
+        let turn = &mut self.turns[turn_index];
+        let old_steps = std::mem::take(&mut turn.steps);
+        if turn.prior_steps.is_empty() {
+            turn.prior_steps = old_steps;
+        } else {
+            turn.prior_steps.extend(old_steps);
+        }
+        turn.prompt = new_prompt;
+        turn.edited = true;
+        turn.outcome = None;
+        turn.worked_ms = None;
+        turn.started_at = Some(clock::now_ms());
+        self.busy = true;
+        self.stopping = false;
+        self.connecting = connecting;
+        self.reconnecting = None;
+        true
     }
 
     /// The step the live row describes, from the last event that arrived.
@@ -366,6 +410,9 @@ impl Conversation {
                     self.turns.push(Turn {
                         prompt: text,
                         attachments: Vec::new(),
+                        reply_to: None,
+                        edited: false,
+                        prior_steps: Vec::new(),
                         steps: Vec::new(),
                         outcome: None,
                         worked_ms: None,
@@ -405,6 +452,9 @@ impl Conversation {
             self.turns.push(Turn {
                 prompt: "Resumed session".into(),
                 attachments: Vec::new(),
+                reply_to: None,
+                edited: false,
+                prior_steps: Vec::new(),
                 steps: Vec::new(),
                 outcome: None,
                 worked_ms: None,
@@ -818,5 +868,58 @@ mod tests {
             &conversation.turns[0].steps[0],
             Step::Text(answer) if answer.text == "First part. Second part."
         ));
+    }
+
+    #[test]
+    fn begin_edit_turn_preserves_prior_steps_and_sets_edited() {
+        let mut conversation = Conversation::default();
+        conversation.submit("First version".into(), vec![], false);
+        conversation.apply(AcpEvent::Text {
+            message_id: None,
+            text: "Initial output".into(),
+        });
+        conversation.apply(AcpEvent::TurnEnded {
+            stop_reason: StopReason::EndTurn,
+        });
+        conversation.submit("Second turn".into(), vec![], false);
+        conversation.apply(AcpEvent::TurnEnded {
+            stop_reason: StopReason::EndTurn,
+        });
+
+        assert!(conversation.begin_edit_turn(0, "Edited version".into(), false));
+        assert!(conversation.busy);
+        assert_eq!(conversation.turns.len(), 1);
+        let edited = &conversation.turns[0];
+        assert!(edited.edited);
+        assert_eq!(edited.prompt, "Edited version");
+        assert_eq!(edited.prior_steps.len(), 1);
+        assert!(edited.steps.is_empty());
+
+        conversation.apply(AcpEvent::Text {
+            message_id: None,
+            text: "Regenerated output".into(),
+        });
+        conversation.apply(AcpEvent::TurnEnded {
+            stop_reason: StopReason::EndTurn,
+        });
+        assert!(!conversation.busy);
+        assert_eq!(conversation.turns[0].prior_steps.len(), 1);
+        assert!(matches!(
+            &conversation.turns[0].steps[0],
+            Step::Text(answer) if answer.text == "Regenerated output"
+        ));
+    }
+
+    #[test]
+    fn old_history_without_edit_and_reply_fields_still_loads() {
+        let turn: Turn = serde_json::from_value(json!({
+            "prompt": "legacy",
+            "steps": [{"Text": "ok"}],
+            "outcome": null
+        }))
+        .unwrap();
+        assert!(!turn.edited);
+        assert!(turn.reply_to.is_none());
+        assert!(turn.prior_steps.is_empty());
     }
 }
