@@ -755,14 +755,14 @@ impl SettingsView {
         let p = self.palette;
         let query = self.nav_search.read(cx).text().trim().to_lowercase();
         let glide = &self.nav_glide;
-        glide.select(Some(format!("page-{}", self.page.key()).into()));
+        glide.select(None);
         let mut groups = div()
             .relative()
             .flex()
             .flex_col()
             .gap(px(1.))
             .child(glide.origin())
-            .child(glide.layer(p.hover, p.raised, radius::ROW));
+            .child(glide.layer(p.hover, p.hover, radius::ROW));
         for (group, pages) in Page::GROUPS {
             let shown: Vec<Page> = pages
                 .iter()
@@ -804,6 +804,7 @@ impl SettingsView {
                         .items_center()
                         .gap(px(10.))
                         .rounded(px(radius::ROW))
+                        .when(active, |row| row.bg(p.raised))
                         .text_color(if lit { p.fg } else { p.muted })
                         .cursor_pointer()
                         .child(icon(page.icon(), 16., if lit { p.fg } else { p.muted }))

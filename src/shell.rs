@@ -2593,7 +2593,7 @@ impl Shell {
     fn sidebar(&self, cx: &Context<Self>) -> Div {
         let p = self.palette;
         let glide = &self.glide_sidebar;
-        glide.select(Some(thread_key(&self.session().history.key)));
+        glide.select(None);
         let sections = threads::sections(
             self.sessions
                 .iter()
@@ -2615,7 +2615,7 @@ impl Shell {
             .flex_col()
             .gap(px(1.))
             .child(glide.origin())
-            .child(glide.layer(p.hover, p.raised, radius::ROW));
+            .child(glide.layer(p.hover, p.hover, radius::ROW));
         if !sections.pinned.is_empty() {
             list = list.child(heading("Pinned".into()));
             for index in &sections.pinned {
@@ -2806,6 +2806,8 @@ impl Shell {
             .flex_none()
             .items_center()
             .gap(px(8.))
+            .rounded(px(radius::ROW))
+            .when(active, |row| row.bg(p.raised))
             .text_size(px(text::UI))
             .text_color(if active || hovered || unread { p.fg } else { p.muted })
             .cursor_pointer()
@@ -3737,9 +3739,7 @@ impl Shell {
             // Models come from every provider Prime Agent has a key for: grouped by provider in
             // the agent's order, in a list that scrolls when it is long.
             let glide = &self.glide_model;
-            glide.select(
-                option.options.iter().position(|(value, _)| *value == option.current).map(|i| SharedString::from(format!("m-{i}"))),
-            );
+            glide.select(None);
             let mut rows = div()
                 .relative()
                 .flex()
