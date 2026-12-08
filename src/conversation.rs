@@ -4,6 +4,7 @@
 
 use crate::{
     acp::{AcpEvent, StopReason, ToolContent, ToolPatch},
+    checkpoints::FileChange,
     clock,
     stream::StreamDoc,
     subagents::{self, LiveTool, Roster},
@@ -23,6 +24,20 @@ pub struct Conversation {
     pub roster: Roster,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnChangesRecord {
+    pub before: String,
+    pub after: String,
+    #[serde(default)]
+    pub files: Vec<FileChange>,
+    #[serde(default)]
+    pub skipped: Vec<String>,
+    #[serde(default)]
+    pub undone: bool,
+    #[serde(default)]
+    pub before_undo: Option<String>,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Turn {
     pub prompt: String,
@@ -37,6 +52,9 @@ pub struct Turn {
     /// Steps preserved from before the latest prompt edit (rendered above the `Prompt edited` divider).
     #[serde(default)]
     pub prior_steps: Vec<Step>,
+    /// Shadow-Git per-turn checkpoint diff and undo state (PR #23).
+    #[serde(default)]
+    pub changes: Option<TurnChangesRecord>,
     pub steps: Vec<Step>,
     pub outcome: Option<String>,
     /// Wall time from submit to the prompt response, once it arrived.
@@ -171,6 +189,7 @@ impl Conversation {
             reply_to: None,
             edited: false,
             prior_steps: Vec::new(),
+            changes: None,
             steps: Vec::new(),
             outcome: None,
             worked_ms: None,
@@ -204,6 +223,7 @@ impl Conversation {
         }
         turn.prompt = new_prompt;
         turn.edited = true;
+        turn.changes = None;
         turn.outcome = None;
         turn.worked_ms = None;
         turn.started_at = Some(clock::now_ms());
@@ -413,6 +433,7 @@ impl Conversation {
                         reply_to: None,
                         edited: false,
                         prior_steps: Vec::new(),
+                        changes: None,
                         steps: Vec::new(),
                         outcome: None,
                         worked_ms: None,
@@ -455,6 +476,7 @@ impl Conversation {
                 reply_to: None,
                 edited: false,
                 prior_steps: Vec::new(),
+                changes: None,
                 steps: Vec::new(),
                 outcome: None,
                 worked_ms: None,
@@ -921,5 +943,6 @@ mod tests {
         assert!(!turn.edited);
         assert!(turn.reply_to.is_none());
         assert!(turn.prior_steps.is_empty());
+        assert!(turn.changes.is_none());
     }
 }

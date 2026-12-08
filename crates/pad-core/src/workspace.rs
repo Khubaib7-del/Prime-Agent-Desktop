@@ -182,7 +182,7 @@ pub(crate) fn git(root: &Path) -> Command {
     command
 }
 
-fn git_executable() -> PathBuf {
+pub(crate) fn git_executable() -> PathBuf {
     if !cfg!(windows) {
         return "git".into();
     }
