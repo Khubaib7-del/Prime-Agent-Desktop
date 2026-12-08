@@ -337,6 +337,8 @@ pub struct Shell {
     rename_input: Entity<ImeInput>,
     /// Short-lived action confirmation labels (`"Copied"`, `"Saved"`), automatically cleared after 2 s.
     action_feedback: HashMap<String, (String, Instant)>,
+    /// Turn whose assistant overflow `⋯` action menu is currently open.
+    open_turn_menu: Option<usize>,
     /// The sidebar's Archived section is open.
     archived_open: bool,
 }
@@ -683,6 +685,7 @@ impl Shell {
             renaming: None,
             rename_input,
             action_feedback: HashMap::new(),
+            open_turn_menu: None,
             archived_open,
         };
         if let Some(problem) = providers::sync_at_launch(secret::store()) {
@@ -1332,6 +1335,7 @@ impl Shell {
         self.active = index;
         self.sessions[index].last_active_at = Instant::now();
         self.menu.close();
+        self.open_turn_menu = None;
         self.effort_drag = None;
         self.close_mentions(cx);
         if self.sessions[index].history.meta.unread {
@@ -6263,13 +6267,12 @@ impl Shell {
                 .when(!editing_this, |col| {
                     let show_bar = user_copy_fb.is_some() || user_edit_pending;
                     let copy_icon = if user_copy_fb.is_some() { "check" } else { "copy" };
-                    let copy_text = user_copy_fb.as_deref().unwrap_or("Copy");
                     let copy_fg = if user_copy_fb.is_some() { p.fg } else { p.subtle };
                     col.child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(4.))
+                            .gap(px(2.))
                             .when(!show_bar, |bar| {
                                 bar.opacity(0.).group_hover(user_group, |bar| bar.opacity(1.))
                             })
@@ -6277,17 +6280,19 @@ impl Shell {
                                 div()
                                     .id(ElementId::Name(format!("user-copy-{turn_index}").into()))
                                     .h(px(24.))
-                                    .px(px(8.))
+                                    .when(user_copy_fb.is_some(), |b| b.px(px(7.)).gap(px(4.)))
+                                    .when(user_copy_fb.is_none(), |b| b.w(px(24.)))
                                     .flex()
                                     .items_center()
-                                    .gap(px(4.))
+                                    .justify_center()
                                     .rounded(px(6.))
                                     .text_size(px(text::FOOTNOTE))
                                     .text_color(copy_fg)
                                     .hover(|b| b.bg(p.hover).text_color(p.fg))
                                     .cursor_pointer()
-                                    .child(icon(copy_icon, 12., copy_fg))
-                                    .child(copy_text.to_owned())
+                                    .tooltip(tooltip(p, "Copy prompt"))
+                                    .child(icon(copy_icon, 13., copy_fg))
+                                    .when_some(user_copy_fb.clone(), |b, fb| b.child(fb))
                                     .on_click(self.on(move |shell, _: &ClickEvent, _, cx| {
                                         shell.copy_with_feedback(
                                             user_copy_key.clone(),
@@ -6302,17 +6307,19 @@ impl Shell {
                                     div()
                                         .id(ElementId::Name(format!("user-edit-{turn_index}").into()))
                                         .h(px(24.))
-                                        .px(px(8.))
+                                        .when(user_edit_pending, |b| b.px(px(7.)).gap(px(4.)))
+                                        .when(!user_edit_pending, |b| b.w(px(24.)))
                                         .flex()
                                         .items_center()
-                                        .gap(px(4.))
+                                        .justify_center()
                                         .rounded(px(6.))
                                         .text_size(px(text::FOOTNOTE))
                                         .text_color(p.subtle)
                                         .hover(|b| b.bg(p.hover).text_color(p.fg))
                                         .cursor_pointer()
-                                        .child(icon("pencil", 12., p.subtle))
-                                        .child(if user_edit_pending { "Editing…" } else { "Edit" })
+                                        .tooltip(tooltip(p, "Edit prompt"))
+                                        .child(icon("pencil", 13., p.subtle))
+                                        .when(user_edit_pending, |b| b.child("Editing…"))
                                         .on_click(self.on(move |shell, _: &ClickEvent, window, cx| {
                                             shell.start_edit_turn(turn_index, window, cx);
                                         })),
@@ -6321,18 +6328,15 @@ impl Shell {
                             .child(
                                 div()
                                     .id(ElementId::Name(format!("user-reply-{turn_index}").into()))
-                                    .h(px(24.))
-                                    .px(px(8.))
+                                    .size(px(24.))
                                     .flex()
                                     .items_center()
-                                    .gap(px(4.))
+                                    .justify_center()
                                     .rounded(px(6.))
-                                    .text_size(px(text::FOOTNOTE))
-                                    .text_color(p.subtle)
-                                    .hover(|b| b.bg(p.hover).text_color(p.fg))
+                                    .hover(|b| b.bg(p.hover))
                                     .cursor_pointer()
-                                    .child(icon("message-square", 12., p.subtle))
-                                    .child("Reply")
+                                    .tooltip(tooltip(p, "Reply"))
+                                    .child(icon("message-square", 13., p.subtle))
                                     .on_click(self.on(move |shell, _: &ClickEvent, window, cx| {
                                         shell.quote_reply(
                                             crate::export::ReplySender::User,
@@ -6785,117 +6789,251 @@ impl Shell {
             let md_key = format!("ans-md-{key}-{turn_index}");
             let export_key = format!("ans-export-{key}-{turn_index}");
             let copy_fb = self.feedback_label(&copy_key).map(str::to_owned);
-            let md_fb = self.feedback_label(&md_key).map(str::to_owned);
-            let export_fb = self.feedback_label(&export_key).map(str::to_owned);
+            let menu_fb = self
+                .feedback_label(&export_key)
+                .or_else(|| self.feedback_label(&md_key))
+                .map(str::to_owned);
             let copy_text = trimmed.clone();
             let copy_md = trimmed.clone();
             let reply_text = trimmed.clone();
             let export_text = format!("# {}\n\n{}\n", turn.prompt.trim(), trimmed);
             let export_name = crate::export::infer_response_filename(&turn.prompt);
+            let more_open = self.open_turn_menu == Some(turn_index);
+            let cp_info = turn
+                .changes
+                .as_ref()
+                .filter(|c| !c.files.is_empty())
+                .map(|c| c.undone);
 
-            let action_btn = |id_name: String, glyph: &'static str, label: String, active: bool| {
-                let fg = if active { p.fg } else { p.subtle };
+            let menu_item = |id_name: String, glyph: &'static str, label: &'static str| {
                 div()
                     .id(ElementId::Name(id_name.into()))
-                    .h(px(26.))
-                    .px(px(8.))
+                    .h(px(30.))
+                    .px(px(10.))
                     .flex()
                     .items_center()
-                    .gap(px(4.))
-                    .rounded(px(6.))
-                    .text_size(px(text::FOOTNOTE))
-                    .text_color(fg)
-                    .hover(|b| b.bg(p.hover).text_color(p.fg))
+                    .gap(px(8.))
+                    .rounded(px(radius::ROW))
+                    .text_size(px(text::SMALL))
+                    .text_color(p.fg)
+                    .hover(|b| b.bg(p.hover))
                     .cursor_pointer()
-                    .child(icon(glyph, 13., fg))
+                    .child(icon(glyph, 14., p.muted))
                     .child(label)
             };
 
+            let overflow = div()
+                .relative()
+                .child(
+                    div()
+                        .id(ElementId::Name(format!("ans-more-{turn_index}").into()))
+                        .size(px(26.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(6.))
+                        .when(more_open, |b| b.bg(p.hover))
+                        .hover(|b| b.bg(p.hover))
+                        .cursor_pointer()
+                        .tooltip(tooltip(p, "More actions"))
+                        .child(icon("ellipsis", 14., if more_open { p.fg } else { p.subtle }))
+                        .on_click(self.on(move |shell, _, _, cx| {
+                            shell.open_turn_menu = if shell.open_turn_menu == Some(turn_index) {
+                                None
+                            } else {
+                                Some(turn_index)
+                            };
+                            cx.notify();
+                        })),
+                )
+                .when(more_open, |wrap| {
+                    wrap.child(
+                        div().absolute().top(px(28.)).left_0().child(
+                            deferred(
+                                anchored()
+                                    .anchor(gpui::Anchor::TopLeft)
+                                    .snap_to_window_with_margin(px(glass::MARGIN))
+                                    .child(
+                                        glass::surface(p, radius::MENU)
+                                            .id(ElementId::Name(format!("ans-menu-{turn_index}").into()))
+                                            .occlude()
+                                            .w(px(196.))
+                                            .p(px(4.))
+                                            .flex()
+                                            .flex_col()
+                                            .on_mouse_down_out(self.on(|shell, _, _, cx| {
+                                                shell.open_turn_menu = None;
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                menu_item(
+                                                    format!("copy-md-{turn_index}"),
+                                                    "file-text",
+                                                    "Copy as Markdown",
+                                                )
+                                                .on_click(self.on(move |shell, _, _, cx| {
+                                                    shell.open_turn_menu = None;
+                                                    shell.copy_with_feedback(
+                                                        md_key.clone(),
+                                                        "Copied",
+                                                        copy_md.clone(),
+                                                        cx,
+                                                    );
+                                                })),
+                                            )
+                                            .child(
+                                                menu_item(
+                                                    format!("export-md-{turn_index}"),
+                                                    "download",
+                                                    "Export as .md",
+                                                )
+                                                .on_click(self.on(move |shell, _, window, cx| {
+                                                    shell.open_turn_menu = None;
+                                                    shell.export_markdown_file(
+                                                        export_key.clone(),
+                                                        export_name.clone(),
+                                                        export_text.clone(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                })),
+                                            )
+                                            .when_some(cp_info, |menu, undone| {
+                                                menu.child(div().my(px(4.)).h(px(1.)).bg(p.hairline))
+                                                    .child(
+                                                        menu_item(
+                                                            format!("ans-review-{turn_index}"),
+                                                            "git-compare",
+                                                            "Review file changes",
+                                                        )
+                                                        .on_click(self.on(move |shell, _, _, cx| {
+                                                            shell.open_turn_menu = None;
+                                                            shell.open_turn_review(turn_index, cx);
+                                                        })),
+                                                    )
+                                                    .when(!read_only && !is_replay, |m| {
+                                                        m.child(
+                                                            menu_item(
+                                                                format!("ans-cp-undo-{turn_index}"),
+                                                                "undo",
+                                                                if undone {
+                                                                    "Redo file changes"
+                                                                } else {
+                                                                    "Undo file changes"
+                                                                },
+                                                            )
+                                                            .on_click(self.on(move |shell, _, _, cx| {
+                                                                shell.open_turn_menu = None;
+                                                                if undone {
+                                                                    shell.redo_turn(turn_index, cx);
+                                                                } else {
+                                                                    let s = &mut shell.sessions[shell.active];
+                                                                    s.confirm_undo_turn = Some(turn_index);
+                                                                    s.undo_conflicts = None;
+                                                                    shell.remeasure(turn_index);
+                                                                    cx.notify();
+                                                                }
+                                                            })),
+                                                        )
+                                                    })
+                                            }),
+                                    ),
+                            )
+                            .with_priority(1),
+                        ),
+                    )
+                });
+
+            let copy_fg = if copy_fb.is_some() { p.fg } else { p.subtle };
             body = body.child(
                 div()
                     .flex()
-                    .flex_wrap()
                     .items_center()
-                    .gap(px(4.))
+                    .gap(px(2.))
                     .child(
-                        action_btn(
-                            format!("copy-{turn_index}"),
-                            if copy_fb.is_some() { "check" } else { "copy" },
-                            copy_fb.clone().unwrap_or_else(|| "Copy".into()),
-                            copy_fb.is_some(),
-                        )
-                        .on_click(self.on(move |shell, _: &ClickEvent, _, cx| {
-                            shell.copy_with_feedback(
-                                copy_key.clone(),
-                                "Copied",
-                                copy_text.clone(),
-                                cx,
-                            );
-                        })),
+                        div()
+                            .id(ElementId::Name(format!("copy-{turn_index}").into()))
+                            .h(px(26.))
+                            .when(copy_fb.is_some(), |b| b.px(px(8.)).gap(px(4.)))
+                            .when(copy_fb.is_none(), |b| b.w(px(26.)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(6.))
+                            .text_size(px(text::FOOTNOTE))
+                            .text_color(copy_fg)
+                            .hover(|b| b.bg(p.hover).text_color(p.fg))
+                            .cursor_pointer()
+                            .tooltip(tooltip(p, "Copy answer"))
+                            .child(icon(
+                                if copy_fb.is_some() { "check" } else { "copy" },
+                                14.,
+                                copy_fg,
+                            ))
+                            .when_some(copy_fb, |b, fb| b.child(fb))
+                            .on_click(self.on(move |shell, _: &ClickEvent, _, cx| {
+                                shell.copy_with_feedback(
+                                    copy_key.clone(),
+                                    "Copied",
+                                    copy_text.clone(),
+                                    cx,
+                                );
+                            })),
                     )
                     .child(
-                        action_btn(
-                            format!("copy-md-{turn_index}"),
-                            if md_fb.is_some() { "check" } else { "file-text" },
-                            md_fb.clone().unwrap_or_else(|| "Copy Markdown".into()),
-                            md_fb.is_some(),
-                        )
-                        .on_click(self.on(move |shell, _: &ClickEvent, _, cx| {
-                            shell.copy_with_feedback(
-                                md_key.clone(),
-                                "Copied",
-                                copy_md.clone(),
-                                cx,
-                            );
-                        })),
-                    )
-                    .child(
-                        action_btn(
-                            format!("reply-{turn_index}"),
-                            "message-square",
-                            "Reply".into(),
-                            false,
-                        )
-                        .on_click(self.on(move |shell, _: &ClickEvent, window, cx| {
-                            shell.quote_reply(
-                                crate::export::ReplySender::Assistant,
-                                turn_index,
-                                &reply_text,
-                                window,
-                                cx,
-                            );
-                        })),
+                        div()
+                            .id(ElementId::Name(format!("reply-{turn_index}").into()))
+                            .size(px(26.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(6.))
+                            .hover(|b| b.bg(p.hover))
+                            .cursor_pointer()
+                            .tooltip(tooltip(p, "Reply"))
+                            .child(icon("message-square", 14., p.subtle))
+                            .on_click(self.on(move |shell, _: &ClickEvent, window, cx| {
+                                shell.quote_reply(
+                                    crate::export::ReplySender::Assistant,
+                                    turn_index,
+                                    &reply_text,
+                                    window,
+                                    cx,
+                                );
+                            })),
                     )
                     .when(!read_only && !is_replay, |row| {
                         row.child(
-                            action_btn(
-                                format!("ans-retry-{turn_index}"),
-                                "rotate-ccw",
-                                "Retry".into(),
-                                false,
-                            )
-                            .on_click(self.on(move |shell, _: &ClickEvent, window, cx| {
-                                shell.retry_turn(turn_index, window, cx);
-                            })),
+                            div()
+                                .id(ElementId::Name(format!("ans-retry-{turn_index}").into()))
+                                .size(px(26.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(6.))
+                                .hover(|b| b.bg(p.hover))
+                                .cursor_pointer()
+                                .tooltip(tooltip(p, "Retry"))
+                                .child(icon("rotate-ccw", 14., p.subtle))
+                                .on_click(self.on(move |shell, _: &ClickEvent, window, cx| {
+                                    shell.retry_turn(turn_index, window, cx);
+                                })),
                         )
                     })
-                    .child(
-                        action_btn(
-                            format!("export-md-{turn_index}"),
-                            if export_fb.is_some() { "check" } else { "download" },
-                            export_fb.clone().unwrap_or_else(|| "Export .md".into()),
-                            export_fb.is_some(),
+                    .child(overflow)
+                    .when_some(menu_fb, |row, fb| {
+                        row.child(
+                            div()
+                                .px(px(6.))
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .text_size(px(text::FOOTNOTE))
+                                .text_color(p.fg)
+                                .child(icon("check", 12., p.fg))
+                                .child(fb),
                         )
-                        .on_click(self.on(move |shell, _: &ClickEvent, window, cx| {
-                            shell.export_markdown_file(
-                                export_key.clone(),
-                                export_name.clone(),
-                                export_text.clone(),
-                                window,
-                                cx,
-                            );
-                        })),
-                    ),
+                    }),
             );
         }
         div().w_full().flex().justify_center().child(body).into_any_element()
@@ -8871,6 +9009,8 @@ impl Render for Shell {
                     shell.finish_rename(false, window, cx);
                 } else if shell.sessions[shell.active].editing_turn.is_some() {
                     shell.cancel_edit_turn(window, cx);
+                } else if shell.open_turn_menu.take().is_some() {
+                    cx.notify();
                 } else if let Some(menu) = shell.ctx.as_mut() {
                     // Escape steps out of a submenu first, then closes.
                     if menu.in_sub && menu.sub.is_some() {
