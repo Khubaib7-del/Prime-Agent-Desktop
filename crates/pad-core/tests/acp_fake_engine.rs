@@ -502,3 +502,66 @@ fn reconnect_exhausted_reports_disconnected_with_stderr() {
     assert!(stderr_tail.as_deref().is_some_and(|t| t.contains("503")));
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn turn_changes_include_python_cell_edits() {
+    use pad_core::checkpoints::{ChangeKind, CheckpointLabel, Phase, ShadowStore, UndoResult};
+
+    let dir = scratch("python_cell_cp");
+    let ws = dir.join("workspace");
+    let store_root = dir.join("cp_store");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("data.csv"), b"id,val\r\n1,10\r\n").unwrap();
+
+    let script = write_script(
+        &dir,
+        "script",
+        &[
+            init_line(),
+            json!({"expect": {"method": "session/new"}, "reply": {"sessionId": "acp-py", "configOptions": []}}),
+            json!({"expect": {"method": "session/prompt"}, "emit": [
+                {"sessionUpdate": "tool_call", "toolCallId": "py1", "title": "Python cell", "kind": "execute", "status": "in_progress", "rawInput": {"code": "open('data.csv','a').write('2,20\\n')"}},
+                {"sessionUpdate": "tool_call_update", "toolCallId": "py1", "status": "completed", "_meta": {"ai.primeintellect.prime-agent": {"diffCount": 1}}},
+                {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Updated data.csv."}}
+            ], "reply": {"stopReason": "end_turn"}}),
+            json!({"expect": {"method": "session/close"}, "reply": {}}),
+        ],
+    );
+
+    let store = ShadowStore::open_at(ws.clone(), store_root);
+    let before = store
+        .snapshot(CheckpointLabel {
+            session_id: "acp-py".into(),
+            turn: 0,
+            phase: Phase::TurnStart,
+        })
+        .unwrap();
+
+    let opts = test_options(script.display().to_string(), None, ReconnectPolicy::none());
+    let (handle, rx) = SessionHandle::start_with_options(ws.clone(), None, Vec::new(), opts).unwrap();
+    recv_until(&rx, Duration::from_secs(5), |e| matches!(e, AcpEvent::SessionReady { .. }));
+    assert!(handle.prompt(vec![json!({"type": "text", "text": "Append row to data.csv"})]));
+    // Simulate side-effect file write from Python cell outside any ACP edit tool frame.
+    fs::write(ws.join("data.csv"), b"id,val\r\n1,10\r\n2,20\r\n").unwrap();
+    recv_until(&rx, Duration::from_secs(5), |e| matches!(e, AcpEvent::TurnEnded { .. }));
+
+    let after = store
+        .snapshot(CheckpointLabel {
+            session_id: "acp-py".into(),
+            turn: 0,
+            phase: Phase::TurnEnd,
+        })
+        .unwrap();
+    let changes = store.diff(&before.id, &after.id).unwrap();
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].path, "data.csv");
+    assert_eq!(changes[0].status, ChangeKind::Modified);
+    assert_eq!(changes[0].additions, 1);
+
+    let undo = store.restore(&after.id, &before.id, None, "acp-py", 0).unwrap();
+    assert!(matches!(undo, UndoResult::Applied { .. }));
+    assert_eq!(fs::read(ws.join("data.csv")).unwrap(), b"id,val\r\n1,10\r\n");
+
+    handle.close_and_wait();
+    let _ = fs::remove_dir_all(&dir);
+}

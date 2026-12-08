@@ -7,6 +7,7 @@
 pub mod acp;
 pub mod agent;
 pub mod approval;
+pub mod checkpoints;
 pub mod config;
 pub mod context_info;
 pub mod crash;
