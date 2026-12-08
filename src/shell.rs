@@ -33,10 +33,14 @@ use crate::{
     acp::{self, AcpEvent, SessionHandle},
     approval::{self, Approval, Pager},
     assets::{icon, prime_mark},
-    caption, clock,
+    caption,
+    checkpoints::{self, CheckpointId, CheckpointLabel, DiffHunk, Phase as CpPhase, ShadowStore, UndoResult},
+    clock,
     config::{Pickers, split_provider},
     context_info::{self, Ledger},
-    conversation::{Conversation, Step, Tool, groups, summary, tool_error_summary},
+    conversation::{
+        Conversation, Step, Tool, TurnChangesRecord, groups, summary, tool_error_summary,
+    },
     input::{PopupKey, PromptEvent, PromptInput},
     flight::{Flight, Pose},
     effort, glass, markdown,
@@ -387,8 +391,34 @@ struct Session {
     replay: Option<String>,
     /// History frames from `session/load` replay only when the session has no local turns yet.
     skip_replay: bool,
+    /// Pending `TurnStart` shadow checkpoint for the currently executing turn.
+    pending_turn_cp: Option<(usize, std::sync::mpsc::Receiver<Option<checkpoints::Checkpoint>>)>,
+    /// Turn awaiting inline Undo affected-files confirmation.
+    #[allow(dead_code)]
+    confirm_undo_turn: Option<usize>,
+    /// Latest Undo/hunk conflict list blocking restore for `(turn_index, paths)`.
+    #[allow(dead_code)]
+    undo_conflicts: Option<(usize, Vec<String>)>,
+    /// Review tab sub-mode: Git working tree vs per-turn checkpoint diffs.
+    #[allow(dead_code)]
+    review_mode: ReviewMode,
+    /// Selected `(turn_index, path)` in Review > Turn changes and its loaded diff.
+    #[allow(dead_code)]
+    cp_selected: Option<(usize, String)>,
+    #[allow(dead_code)]
+    cp_patch: Option<Result<String, String>>,
+    cp_request: u64,
+    /// True while a background Undo/Redo/Revert restore is running.
+    cp_busy: bool,
     /// Deleted from the sidebar: hidden, never saved again.
     deleted: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+enum ReviewMode {
+    WorkingTree,
+    TurnChanges(usize),
 }
 
 enum IndexState {
@@ -507,6 +537,14 @@ impl Session {
             window: context_window,
             replay: None,
             skip_replay: false,
+            pending_turn_cp: None,
+            confirm_undo_turn: None,
+            undo_conflicts: None,
+            review_mode: ReviewMode::WorkingTree,
+            cp_selected: None,
+            cp_patch: None,
+            cp_request: 0,
+            cp_busy: false,
             deleted: false,
         }
     }
@@ -1273,7 +1311,11 @@ impl Shell {
                 self.refresh_changes(cx);
             }
             if let Some((edit_turn, edit_prompt)) = self.sessions[index].pending_edit_submit.take() {
+                self.sessions[index].pending_turn_cp = None;
                 self.submit_edited_turn(index, edit_turn, edit_prompt, cx);
+            } else {
+                let finished_turn = self.sessions[index].conversation.turns.len().saturating_sub(1);
+                self.finish_turn_checkpoint(index, finished_turn, cx);
             }
         }
         if save_after {
@@ -1462,6 +1504,8 @@ impl Shell {
         session.list.set_follow_mode(FollowMode::Tail);
         session.sent.push(prompt);
         session.recall = None;
+        self.begin_turn_checkpoint(index, turns, cx);
+        let session = &mut self.sessions[index];
         let ok = if session
             .agent
             .as_ref()
@@ -1715,6 +1759,8 @@ impl Shell {
         session.list.set_follow_mode(FollowMode::Tail);
         session.sent.push(new_prompt);
         session.recall = None;
+        self.begin_turn_checkpoint(index, turn_index, cx);
+        let session = &mut self.sessions[index];
         let content = vec![serde_json::json!({"type":"text","text":wire_prompt})];
         let ok = if session
             .agent
@@ -2063,6 +2109,442 @@ impl Shell {
                     ));
                 }
                 session.status = (!errors.is_empty()).then(|| errors.join("\n"));
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn begin_turn_checkpoint(&mut self, index: usize, turn_index: usize, cx: &Context<Self>) {
+        let Some(session) = self.sessions.get_mut(index) else {
+            return;
+        };
+        if session.replay.is_some() || session.origin == SessionOrigin::LocalOnly {
+            return;
+        }
+        let workspace = session.history.workspace.clone();
+        let session_id = session.history.key.clone();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        session.pending_turn_cp = Some((turn_index, rx));
+        cx.background_executor()
+            .spawn(async move {
+                let store = ShadowStore::open(workspace);
+                let cp = store
+                    .snapshot(CheckpointLabel {
+                        session_id,
+                        turn: turn_index as u32,
+                        phase: CpPhase::TurnStart,
+                    })
+                    .ok();
+                let _ = tx.send(cp);
+            })
+            .detach();
+    }
+
+    fn finish_turn_checkpoint(&mut self, index: usize, turn_index: usize, cx: &mut Context<Self>) {
+        let Some(session) = self.sessions.get_mut(index) else {
+            return;
+        };
+        let Some((pending_turn, rx)) = session.pending_turn_cp.take() else {
+            return;
+        };
+        if pending_turn != turn_index || session.replay.is_some() {
+            return;
+        }
+        let sid = session.id;
+        let workspace = session.history.workspace.clone();
+        let session_id = session.history.key.clone();
+        cx.spawn(async move |shell, cx| {
+            let record = cx
+                .background_executor()
+                .spawn(async move {
+                    let before = rx.recv().ok().flatten()?;
+                    let store = ShadowStore::open(workspace);
+                    let after = store
+                        .snapshot(CheckpointLabel {
+                            session_id,
+                            turn: turn_index as u32,
+                            phase: CpPhase::TurnEnd,
+                        })
+                        .ok()?;
+                    let files = store.diff(&before.id, &after.id).ok()?;
+                    let mut skipped = before.skipped;
+                    for s in after.skipped {
+                        if !skipped.contains(&s) {
+                            skipped.push(s);
+                        }
+                    }
+                    if files.is_empty() && skipped.is_empty() {
+                        return None;
+                    }
+                    Some(TurnChangesRecord {
+                        before: before.id.0,
+                        after: after.id.0,
+                        files,
+                        skipped,
+                        undone: false,
+                        before_undo: None,
+                    })
+                })
+                .await;
+            if let Some(rec) = record {
+                let _ = shell.update(cx, |shell, cx| {
+                    let Some(idx) = shell.index_of(sid) else {
+                        return;
+                    };
+                    if let Some(turn) = shell.sessions[idx].conversation.turns.get_mut(turn_index) {
+                        turn.changes = Some(rec);
+                    }
+                    shell.save_session(idx, cx);
+                    if idx == shell.active {
+                        shell.remeasure(turn_index);
+                        if shell.visible_tab() == Some(TabKind::Review) {
+                            shell.refresh_changes(cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    #[allow(dead_code)]
+    fn open_turn_review(&mut self, turn_index: usize, cx: &mut Context<Self>) {
+        let first_path = {
+            let session = &mut self.sessions[self.active];
+            session.review_mode = ReviewMode::TurnChanges(turn_index);
+            session
+                .conversation
+                .turns
+                .get(turn_index)
+                .and_then(|t| t.changes.as_ref())
+                .and_then(|c| c.files.first())
+                .map(|f| f.path.clone())
+        };
+        self.open_tab(TabKind::Review, cx);
+        if let Some(path) = first_path {
+            self.select_checkpoint_file(turn_index, path, cx);
+        }
+    }
+
+    #[allow(dead_code)]
+    fn select_checkpoint_file(&mut self, turn_index: usize, path: String, cx: &mut Context<Self>) {
+        let (sid, req, workspace, before_id, after_id, source) = {
+            let session = &mut self.sessions[self.active];
+            let Some(rec) = session
+                .conversation
+                .turns
+                .get(turn_index)
+                .and_then(|t| t.changes.as_ref())
+            else {
+                return;
+            };
+            let source = rec
+                .files
+                .iter()
+                .find(|f| f.path == path)
+                .and_then(|f| f.source.clone());
+            session.cp_request += 1;
+            session.cp_selected = Some((turn_index, path.clone()));
+            session.cp_patch = None;
+            (
+                session.id,
+                session.cp_request,
+                session.history.workspace.clone(),
+                CheckpointId(rec.before.clone()),
+                CheckpointId(rec.after.clone()),
+                source,
+            )
+        };
+        cx.spawn(async move |shell, cx| {
+            let path_bg = path.clone();
+            let diff = cx
+                .background_executor()
+                .spawn(async move {
+                    ShadowStore::open(workspace)
+                        .file_diff(&before_id, &after_id, &path_bg, source.as_deref())
+                        .map_err(|e| e.to_string())
+                })
+                .await;
+            let _ = shell.update(cx, |shell, cx| {
+                if let Some(idx) = shell.index_of(sid)
+                    && shell.sessions[idx].cp_request == req
+                {
+                    shell.sessions[idx].cp_patch = Some(diff);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    #[allow(dead_code)]
+    fn undo_turn(&mut self, turn_index: usize, cx: &mut Context<Self>) {
+        let session = &mut self.sessions[self.active];
+        if session.cp_busy {
+            return;
+        }
+        let Some(rec) = session
+            .conversation
+            .turns
+            .get(turn_index)
+            .and_then(|t| t.changes.clone())
+        else {
+            return;
+        };
+        if rec.undone {
+            return;
+        }
+        session.cp_busy = true;
+        session.confirm_undo_turn = None;
+        session.undo_conflicts = None;
+        let sid = session.id;
+        let workspace = session.history.workspace.clone();
+        let session_id = session.history.key.clone();
+        cx.spawn(async move |shell, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    ShadowStore::open(workspace)
+                        .restore(
+                            &CheckpointId(rec.after),
+                            &CheckpointId(rec.before),
+                            None,
+                            &session_id,
+                            turn_index as u32,
+                        )
+                        .map_err(|e| e.to_string())
+                })
+                .await;
+            let _ = shell.update(cx, |shell, cx| {
+                let Some(idx) = shell.index_of(sid) else {
+                    return;
+                };
+                shell.sessions[idx].cp_busy = false;
+                match result {
+                    Ok(UndoResult::Applied { before_undo, .. }) => {
+                        if let Some(changes) = shell.sessions[idx]
+                            .conversation
+                            .turns
+                            .get_mut(turn_index)
+                            .and_then(|t| t.changes.as_mut())
+                        {
+                            changes.undone = true;
+                            changes.before_undo = Some(before_undo.0);
+                        }
+                        shell.save_session(idx, cx);
+                        if idx == shell.active {
+                            shell.remeasure(turn_index);
+                            shell.refresh_changes(cx);
+                        }
+                    }
+                    Ok(UndoResult::Conflicts { files }) => {
+                        shell.sessions[idx].undo_conflicts = Some((turn_index, files));
+                        if idx == shell.active {
+                            shell.remeasure(turn_index);
+                        }
+                    }
+                    Err(err) => {
+                        shell.sessions[idx].status = Some(format!("Undo · {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    #[allow(dead_code)]
+    fn redo_turn(&mut self, turn_index: usize, cx: &mut Context<Self>) {
+        let session = &mut self.sessions[self.active];
+        if session.cp_busy {
+            return;
+        }
+        let Some(rec) = session
+            .conversation
+            .turns
+            .get(turn_index)
+            .and_then(|t| t.changes.clone())
+        else {
+            return;
+        };
+        let Some(before_undo) = rec.before_undo else {
+            return;
+        };
+        if !rec.undone {
+            return;
+        }
+        session.cp_busy = true;
+        session.undo_conflicts = None;
+        let sid = session.id;
+        let workspace = session.history.workspace.clone();
+        let session_id = session.history.key.clone();
+        cx.spawn(async move |shell, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    ShadowStore::open(workspace)
+                        .restore(
+                            &CheckpointId(rec.before),
+                            &CheckpointId(before_undo),
+                            None,
+                            &session_id,
+                            turn_index as u32,
+                        )
+                        .map_err(|e| e.to_string())
+                })
+                .await;
+            let _ = shell.update(cx, |shell, cx| {
+                let Some(idx) = shell.index_of(sid) else {
+                    return;
+                };
+                shell.sessions[idx].cp_busy = false;
+                match result {
+                    Ok(UndoResult::Applied { .. }) => {
+                        if let Some(changes) = shell.sessions[idx]
+                            .conversation
+                            .turns
+                            .get_mut(turn_index)
+                            .and_then(|t| t.changes.as_mut())
+                        {
+                            changes.undone = false;
+                        }
+                        shell.save_session(idx, cx);
+                        if idx == shell.active {
+                            shell.remeasure(turn_index);
+                            shell.refresh_changes(cx);
+                        }
+                    }
+                    Ok(UndoResult::Conflicts { files }) => {
+                        shell.sessions[idx].undo_conflicts = Some((turn_index, files));
+                        if idx == shell.active {
+                            shell.remeasure(turn_index);
+                        }
+                    }
+                    Err(err) => {
+                        shell.sessions[idx].status = Some(format!("Redo · {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    #[allow(dead_code)]
+    fn revert_turn_file(&mut self, turn_index: usize, path: String, cx: &mut Context<Self>) {
+        let session = &mut self.sessions[self.active];
+        if session.cp_busy {
+            return;
+        }
+        let Some(rec) = session
+            .conversation
+            .turns
+            .get(turn_index)
+            .and_then(|t| t.changes.clone())
+        else {
+            return;
+        };
+        session.cp_busy = true;
+        session.undo_conflicts = None;
+        let sid = session.id;
+        let workspace = session.history.workspace.clone();
+        let session_id = session.history.key.clone();
+        cx.spawn(async move |shell, cx| {
+            let only = vec![path.clone()];
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let store = ShadowStore::open(workspace);
+                    store
+                        .restore(
+                            &CheckpointId(rec.after),
+                            &CheckpointId(rec.before),
+                            Some(&only),
+                            &session_id,
+                            turn_index as u32,
+                        )
+                        .map_err(|e| e.to_string())
+                })
+                .await;
+            let _ = shell.update(cx, |shell, cx| {
+                let Some(idx) = shell.index_of(sid) else {
+                    return;
+                };
+                shell.sessions[idx].cp_busy = false;
+                match result {
+                    Ok(UndoResult::Applied { .. }) => {
+                        shell.set_feedback(format!("cp-file-{turn_index}-{path}"), "Reverted", cx);
+                        shell.save_session(idx, cx);
+                        if idx == shell.active {
+                            shell.refresh_changes(cx);
+                        }
+                    }
+                    Ok(UndoResult::Conflicts { files }) => {
+                        shell.sessions[idx].undo_conflicts = Some((turn_index, files));
+                    }
+                    Err(err) => {
+                        shell.sessions[idx].status = Some(format!("Revert · {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    #[allow(dead_code)]
+    fn revert_turn_hunk(
+        &mut self,
+        turn_index: usize,
+        path: String,
+        hunk: DiffHunk,
+        cx: &mut Context<Self>,
+    ) {
+        let session = &mut self.sessions[self.active];
+        if session.cp_busy {
+            return;
+        }
+        session.cp_busy = true;
+        session.undo_conflicts = None;
+        let sid = session.id;
+        let workspace = session.history.workspace.clone();
+        let session_id = session.history.key.clone();
+        cx.spawn(async move |shell, cx| {
+            let path_bg = path.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    ShadowStore::open(workspace)
+                        .revert_hunk(&path_bg, &hunk, &session_id, turn_index as u32)
+                        .map_err(|e| e.to_string())
+                })
+                .await;
+            let _ = shell.update(cx, |shell, cx| {
+                let Some(idx) = shell.index_of(sid) else {
+                    return;
+                };
+                shell.sessions[idx].cp_busy = false;
+                match result {
+                    Ok(UndoResult::Applied { .. }) => {
+                        shell.set_feedback(format!("cp-hunk-{turn_index}"), "Reverted hunk", cx);
+                        if idx == shell.active {
+                            shell.refresh_changes(cx);
+                        }
+                    }
+                    Ok(UndoResult::Conflicts { files }) => {
+                        shell.sessions[idx].undo_conflicts = Some((turn_index, files));
+                    }
+                    Err(err) => {
+                        shell.sessions[idx].status = Some(format!("Revert hunk · {err}"));
+                    }
+                }
                 cx.notify();
             });
         })
@@ -8534,6 +9016,7 @@ mod tests {
             reply_to: None,
             edited: false,
             prior_steps: Vec::new(),
+            changes: None,
             steps: Vec::new(),
             outcome: Some("end_turn".into()),
             worked_ms: Some(1200),
@@ -8555,6 +9038,7 @@ mod tests {
             reply_to: None,
             edited: false,
             prior_steps: Vec::new(),
+            changes: None,
             steps: vec![Step::Tool(Tool {
                 id: "1".into(),
                 title: "Python".into(),
@@ -8592,6 +9076,7 @@ mod tests {
                 reply_to: None,
                 edited: false,
                 prior_steps: Vec::new(),
+                changes: None,
                 steps: Vec::new(),
                 outcome: Some("end_turn".into()),
                 worked_ms: Some(100),

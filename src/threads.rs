@@ -201,6 +201,7 @@ mod tests {
             reply_to: None,
             edited: false,
             prior_steps: Vec::new(),
+            changes: None,
             steps: vec![Step::Text(Answer::new("It starts the app.".into()))],
             outcome: Some("end_turn".into()),
             worked_ms: None,

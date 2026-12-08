@@ -3,8 +3,8 @@
 use gpui::{App, AppContext as _, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 
 pub(crate) use pad_core::{
-    acp, agent, approval, config, context_info, crash, doctor, export, mention, model_catalog,
-    secret, session_merge, subagents, workspace,
+    acp, agent, approval, checkpoints, config, context_info, crash, doctor, export, mention,
+    model_catalog, secret, session_merge, subagents, workspace,
 };
 
 mod assets;
