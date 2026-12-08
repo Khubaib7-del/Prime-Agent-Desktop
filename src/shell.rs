@@ -394,18 +394,13 @@ struct Session {
     /// Pending `TurnStart` shadow checkpoint for the currently executing turn.
     pending_turn_cp: Option<(usize, std::sync::mpsc::Receiver<Option<checkpoints::Checkpoint>>)>,
     /// Turn awaiting inline Undo affected-files confirmation.
-    #[allow(dead_code)]
     confirm_undo_turn: Option<usize>,
     /// Latest Undo/hunk conflict list blocking restore for `(turn_index, paths)`.
-    #[allow(dead_code)]
     undo_conflicts: Option<(usize, Vec<String>)>,
     /// Review tab sub-mode: Git working tree vs per-turn checkpoint diffs.
-    #[allow(dead_code)]
     review_mode: ReviewMode,
     /// Selected `(turn_index, path)` in Review > Turn changes and its loaded diff.
-    #[allow(dead_code)]
     cp_selected: Option<(usize, String)>,
-    #[allow(dead_code)]
     cp_patch: Option<Result<String, String>>,
     cp_request: u64,
     /// True while a background Undo/Redo/Revert restore is running.
@@ -415,7 +410,6 @@ struct Session {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 enum ReviewMode {
     WorkingTree,
     TurnChanges(usize),
@@ -2210,7 +2204,6 @@ impl Shell {
         .detach();
     }
 
-    #[allow(dead_code)]
     fn open_turn_review(&mut self, turn_index: usize, cx: &mut Context<Self>) {
         let first_path = {
             let session = &mut self.sessions[self.active];
@@ -2229,7 +2222,6 @@ impl Shell {
         }
     }
 
-    #[allow(dead_code)]
     fn select_checkpoint_file(&mut self, turn_index: usize, path: String, cx: &mut Context<Self>) {
         let (sid, req, workspace, before_id, after_id, source) = {
             let session = &mut self.sessions[self.active];
@@ -2281,7 +2273,6 @@ impl Shell {
         cx.notify();
     }
 
-    #[allow(dead_code)]
     fn undo_turn(&mut self, turn_index: usize, cx: &mut Context<Self>) {
         let session = &mut self.sessions[self.active];
         if session.cp_busy {
@@ -2358,7 +2349,6 @@ impl Shell {
         cx.notify();
     }
 
-    #[allow(dead_code)]
     fn redo_turn(&mut self, turn_index: usize, cx: &mut Context<Self>) {
         let session = &mut self.sessions[self.active];
         if session.cp_busy {
@@ -2436,7 +2426,6 @@ impl Shell {
         cx.notify();
     }
 
-    #[allow(dead_code)]
     fn revert_turn_file(&mut self, turn_index: usize, path: String, cx: &mut Context<Self>) {
         let session = &mut self.sessions[self.active];
         if session.cp_busy {
@@ -2499,7 +2488,6 @@ impl Shell {
         cx.notify();
     }
 
-    #[allow(dead_code)]
     fn revert_turn_hunk(
         &mut self,
         turn_index: usize,
@@ -6553,6 +6541,244 @@ impl Shell {
                 );
             }
         }
+        if !live
+            && let Some(cp) = &turn.changes
+            && (!cp.files.is_empty() || !cp.skipped.is_empty())
+        {
+            let file_count = cp.files.len();
+            let total_add: u32 = cp.files.iter().map(|f| f.additions).sum();
+            let total_del: u32 = cp.files.iter().map(|f| f.deletions).sum();
+            let skipped_count = cp.skipped.len();
+            let undone = cp.undone;
+            let confirm_open = session.confirm_undo_turn == Some(turn_index);
+            let conflicts = session
+                .undo_conflicts
+                .as_ref()
+                .filter(|(t, _)| *t == turn_index)
+                .map(|(_, files)| files.clone());
+            let mut summary_text = if file_count == 0 {
+                format!("{skipped_count} large file skipped (>10 MB)")
+            } else {
+                format!(
+                    "Edited {file_count} {}",
+                    if file_count == 1 { "file" } else { "files" }
+                )
+            };
+            if file_count > 0 && skipped_count > 0 {
+                summary_text.push_str(&format!(" · {skipped_count} skipped (>10 MB)"));
+            }
+            let mut cp_col = div().flex().flex_col().gap(px(6.)).child(
+                div()
+                    .px(px(10.))
+                    .py(px(6.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .rounded(px(radius::ROW))
+                    .bg(p.strip)
+                    .border_1()
+                    .border_color(p.hairline)
+                    .text_size(px(text::SMALL))
+                    .child(icon("git-compare", 13., p.muted))
+                    .child(div().text_color(if undone { p.subtle } else { p.fg }).child(summary_text))
+                    .when(total_add > 0, |row| {
+                        row.child(div().font_family(theme::MONO).text_size(px(11.5)).text_color(p.add).child(format!("+{total_add}")))
+                    })
+                    .when(total_del > 0, |row| {
+                        row.child(div().font_family(theme::MONO).text_size(px(11.5)).text_color(p.del).child(format!("-{total_del}")))
+                    })
+                    .when(undone, |row| {
+                        row.child(div().text_size(px(text::FOOTNOTE)).text_color(p.subtle).child("· Undone"))
+                    })
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id(ElementId::Name(format!("turn-cp-review-{turn_index}").into()))
+                            .h(px(22.))
+                            .px(px(8.))
+                            .flex()
+                            .items_center()
+                            .rounded(px(6.))
+                            .text_size(px(text::FOOTNOTE))
+                            .text_color(p.muted)
+                            .hover(|b| b.bg(p.hover).text_color(p.fg))
+                            .cursor_pointer()
+                            .child("Review")
+                            .on_click(self.on(move |shell, _, _, cx| {
+                                shell.open_turn_review(turn_index, cx);
+                            })),
+                    )
+                    .when(!read_only && !is_replay && !cp.files.is_empty(), |row| {
+                        row.child(
+                            div()
+                                .id(ElementId::Name(format!("turn-cp-undo-{turn_index}").into()))
+                                .h(px(22.))
+                                .px(px(8.))
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .rounded(px(6.))
+                                .bg(p.raised)
+                                .border_1()
+                                .border_color(p.border)
+                                .text_size(px(text::FOOTNOTE))
+                                .text_color(p.fg)
+                                .hover(|b| b.bg(p.hover))
+                                .cursor_pointer()
+                                .child(icon("undo", 11., p.muted))
+                                .child(if undone { "Redo" } else { "Undo" })
+                                .on_click(self.on(move |shell, _, _, cx| {
+                                    if undone {
+                                        shell.redo_turn(turn_index, cx);
+                                    } else {
+                                        let s = &mut shell.sessions[shell.active];
+                                        s.confirm_undo_turn = if s.confirm_undo_turn == Some(turn_index) {
+                                            None
+                                        } else {
+                                            Some(turn_index)
+                                        };
+                                        s.undo_conflicts = None;
+                                        shell.remeasure(turn_index);
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                    }),
+            );
+            if confirm_open && !undone {
+                let shown_files: Vec<String> = cp.files.iter().take(5).map(|f| f.path.clone()).collect();
+                let extra = cp.files.len().saturating_sub(shown_files.len());
+                cp_col = cp_col.child(
+                    div()
+                        .p(px(10.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .rounded(px(radius::ROW))
+                        .bg(p.raised)
+                        .border_1()
+                        .border_color(p.border)
+                        .child(
+                            div()
+                                .text_size(px(text::FOOTNOTE))
+                                .text_color(p.fg)
+                                .child(format!(
+                                    "Restore {} {} to pre-turn state?",
+                                    cp.files.len(),
+                                    if cp.files.len() == 1 { "file" } else { "files" }
+                                )),
+                        )
+                        .children(shown_files.into_iter().map(|path| {
+                            div()
+                                .font_family(theme::MONO)
+                                .text_size(px(11.5))
+                                .text_color(p.muted)
+                                .truncate()
+                                .child(path)
+                        }))
+                        .when(extra > 0, |box_div| {
+                            box_div.child(div().text_size(px(text::FOOTNOTE)).text_color(p.subtle).child(format!("… and {extra} more")))
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .id(ElementId::Name(format!("turn-undo-cancel-{turn_index}").into()))
+                                        .h(px(24.))
+                                        .px(px(10.))
+                                        .flex()
+                                        .items_center()
+                                        .rounded(px(radius::CHIP))
+                                        .text_size(px(text::FOOTNOTE))
+                                        .text_color(p.muted)
+                                        .hover(|b| b.bg(p.hover).text_color(p.fg))
+                                        .cursor_pointer()
+                                        .child("Cancel")
+                                        .on_click(self.on(move |shell, _, _, cx| {
+                                            shell.sessions[shell.active].confirm_undo_turn = None;
+                                            shell.remeasure(turn_index);
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .id(ElementId::Name(format!("turn-undo-confirm-{turn_index}").into()))
+                                        .h(px(24.))
+                                        .px(px(10.))
+                                        .flex()
+                                        .items_center()
+                                        .rounded(px(radius::CHIP))
+                                        .bg(p.accent)
+                                        .text_size(px(text::FOOTNOTE))
+                                        .text_color(p.on_accent)
+                                        .hover(|b| b.opacity(0.88))
+                                        .cursor_pointer()
+                                        .child(format!("Undo {}", cp.files.len()))
+                                        .on_click(self.on(move |shell, _, _, cx| {
+                                            shell.undo_turn(turn_index, cx);
+                                        })),
+                                ),
+                        ),
+                );
+            }
+            if let Some(conflict_files) = conflicts {
+                cp_col = cp_col.child(
+                    div()
+                        .p(px(10.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .rounded(px(radius::ROW))
+                        .bg(p.raised)
+                        .border_1()
+                        .border_color(p.warning)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(icon("circle-alert", 13., p.warning))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_size(px(text::FOOTNOTE))
+                                        .text_color(p.warning)
+                                        .child("Undo blocked: these files changed after the turn:"),
+                                )
+                                .child(
+                                    div()
+                                        .id(ElementId::Name(format!("turn-undo-conflict-x-{turn_index}").into()))
+                                        .size(px(18.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(px(4.))
+                                        .hover(|b| b.bg(p.hover))
+                                        .cursor_pointer()
+                                        .child(icon("x", 11., p.subtle))
+                                        .on_click(self.on(move |shell, _, _, cx| {
+                                            shell.sessions[shell.active].undo_conflicts = None;
+                                            shell.remeasure(turn_index);
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .children(conflict_files.into_iter().map(|path| {
+                            div()
+                                .font_family(theme::MONO)
+                                .text_size(px(11.5))
+                                .text_color(p.fg)
+                                .truncate()
+                                .child(path)
+                        })),
+                );
+            }
+            body = body.child(cp_col);
+        }
         if !live && !answer.is_empty() {
             let trimmed = answer.trim_end().to_owned();
             let copy_key = format!("ans-copy-{key}-{turn_index}");
@@ -7325,16 +7551,48 @@ impl Shell {
             .into_any_element()
     }
 
-    /// Review: a summary line with refresh, then the changed files and the selected diff.
+    fn active_review_mode(&self) -> ReviewMode {
+        let session = self.session();
+        match session.review_mode {
+            ReviewMode::TurnChanges(t) => ReviewMode::TurnChanges(t),
+            ReviewMode::WorkingTree => {
+                let outside_git = matches!(
+                    self.workspace_review().and_then(|r| r.changes.as_ref()),
+                    Some(Err(err)) if err.contains("outside a Git repository")
+                );
+                if outside_git {
+                    let latest = session
+                        .conversation
+                        .turns
+                        .iter()
+                        .rposition(|t| t.changes.is_some())
+                        .unwrap_or(0);
+                    ReviewMode::TurnChanges(latest)
+                } else {
+                    ReviewMode::WorkingTree
+                }
+            }
+        }
+    }
+
+    /// Review: Working tree (Git) or Turn changes (shadow-Git checkpoints), plus Undo/hunk revert.
     fn review_tab(&self, cx: &Context<Self>) -> Div {
         let p = self.palette;
-        let summary = match self.workspace_review().and_then(|r| r.changes.as_ref()) {
-            Some(Ok(changes)) if !changes.files.is_empty() => format!(
-                "{} {}",
-                changes.files.len(),
-                if changes.files.len() == 1 { "file changed" } else { "files changed" }
-            ),
-            _ => "Working tree".to_owned(),
+        let mode = self.active_review_mode();
+        let is_cp = matches!(mode, ReviewMode::TurnChanges(_));
+        let pill = |id_name: &'static str, label: &'static str, active: bool| {
+            div()
+                .id(id_name)
+                .h(px(22.))
+                .px(px(8.))
+                .flex()
+                .items_center()
+                .rounded(px(6.))
+                .text_size(px(text::FOOTNOTE))
+                .when(active, |b| b.bg(p.raised).text_color(p.fg))
+                .when(!active, |b| b.text_color(p.muted).hover(|h| h.bg(p.hover).text_color(p.fg)))
+                .cursor_pointer()
+                .child(label)
         };
         div()
             .size_full()
@@ -7342,24 +7600,66 @@ impl Shell {
             .flex_col()
             .child(
                 div()
-                    .h(px(30.))
+                    .h(px(34.))
                     .flex_none()
-                    .px(px(14.))
+                    .px(px(10.))
                     .pr(px(8.))
                     .flex()
                     .items_center()
-                    .text_size(px(text::FOOTNOTE))
-                    .text_color(p.subtle)
-                    .child(div().flex_1().child(summary))
+                    .gap(px(4.))
+                    .child(
+                        pill("review-mode-wt", "Working tree", !is_cp)
+                            .on_click(cx.listener(|shell, _, _, cx| {
+                                shell.sessions[shell.active].review_mode = ReviewMode::WorkingTree;
+                                shell.refresh_changes(cx);
+                            })),
+                    )
+                    .child(
+                        pill("review-mode-cp", "Turn changes", is_cp)
+                            .on_click(cx.listener(|shell, _, _, cx| {
+                                let turn = shell.sessions[shell.active]
+                                    .conversation
+                                    .turns
+                                    .iter()
+                                    .rposition(|t| t.changes.is_some())
+                                    .unwrap_or(0);
+                                shell.open_turn_review(turn, cx);
+                            })),
+                    )
+                    .child(div().flex_1())
                     .child(icon_button(
                         "refresh",
                         p,
                         "refresh-cw",
                         "Refresh changes",
-                        cx.listener(|shell, _, _, cx| shell.refresh_changes(cx)),
+                        cx.listener(|shell, _, _, cx| match shell.active_review_mode() {
+                            ReviewMode::WorkingTree => shell.refresh_changes(cx),
+                            ReviewMode::TurnChanges(t) => {
+                                let sel = shell.sessions[shell.active]
+                                    .cp_selected
+                                    .as_ref()
+                                    .map(|(_, path)| path.clone())
+                                    .or_else(|| {
+                                        shell.sessions[shell.active]
+                                            .conversation
+                                            .turns
+                                            .get(t)
+                                            .and_then(|turn| turn.changes.as_ref())
+                                            .and_then(|c| c.files.first())
+                                            .map(|f| f.path.clone())
+                                    });
+                                shell.refresh_changes(cx);
+                                if let Some(path) = sel {
+                                    shell.select_checkpoint_file(t, path, cx);
+                                }
+                            }
+                        }),
                     )),
             )
-            .child(div().flex_1().min_h_0().child(self.review(cx)))
+            .child(div().flex_1().min_h_0().child(match mode {
+                ReviewMode::WorkingTree => self.review(cx),
+                ReviewMode::TurnChanges(t) => self.review_checkpoints(t, cx),
+            }))
     }
 
     /// The Subagents tab: Prime Agent's RLM children for this session, one row each (status,
@@ -7961,6 +8261,305 @@ impl Shell {
                         }),
                 ),
         }
+    }
+
+    fn review_checkpoints(&self, turn_index: usize, cx: &Context<Self>) -> Div {
+        let p = self.palette;
+        let session = self.session();
+        let cp_turns: Vec<usize> = session
+            .conversation
+            .turns
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| t.changes.as_ref().map(|_| i))
+            .collect();
+        if cp_turns.is_empty() {
+            return pane_note(
+                p,
+                "git-compare",
+                "No turn file changes yet. Changes made during a turn appear here automatically.",
+            );
+        }
+        let active_t = if cp_turns.contains(&turn_index) {
+            turn_index
+        } else {
+            *cp_turns.last().unwrap()
+        };
+        let Some(rec) = session
+            .conversation
+            .turns
+            .get(active_t)
+            .and_then(|t| t.changes.as_ref())
+        else {
+            return pane_note(p, "git-compare", "Select a turn with changes.");
+        };
+
+        let selected_path = session
+            .cp_selected
+            .as_ref()
+            .filter(|(t, _)| *t == active_t)
+            .map(|(_, path)| path.clone());
+        let patch = session.cp_patch.as_ref();
+        let read_only = session.origin == SessionOrigin::LocalOnly || session.replay.is_some();
+        let conflicts = session
+            .undo_conflicts
+            .as_ref()
+            .filter(|(t, _)| *t == active_t)
+            .map(|(_, files)| files.clone());
+        let undone = rec.undone;
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .px(px(10.))
+                    .py(px(6.))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(4.))
+                    .children(cp_turns.iter().map(|&t| {
+                        let chosen = t == active_t;
+                        div()
+                            .id(("cp-turn-pick", t))
+                            .h(px(22.))
+                            .px(px(8.))
+                            .flex()
+                            .items_center()
+                            .rounded(px(6.))
+                            .text_size(px(text::FOOTNOTE))
+                            .when(chosen, |b| b.bg(p.raised).text_color(p.fg))
+                            .when(!chosen, |b| b.text_color(p.muted).hover(|h| h.bg(p.hover)))
+                            .cursor_pointer()
+                            .child(format!("Turn {}", t + 1))
+                            .on_click(cx.listener(move |shell, _, _, cx| shell.open_turn_review(t, cx)))
+                    }))
+                    .child(div().flex_1())
+                    .when(!read_only && !rec.files.is_empty(), |bar| {
+                        bar.child(
+                            div()
+                                .id(("cp-tab-undo", active_t))
+                                .h(px(22.))
+                                .px(px(8.))
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .rounded(px(6.))
+                                .bg(p.raised)
+                                .border_1()
+                                .border_color(p.border)
+                                .text_size(px(text::FOOTNOTE))
+                                .text_color(p.fg)
+                                .hover(|b| b.bg(p.hover))
+                                .cursor_pointer()
+                                .child(icon("undo", 11., p.muted))
+                                .child(if undone { "Redo turn" } else { "Undo turn" })
+                                .on_click(cx.listener(move |shell, _, _, cx| {
+                                    if undone {
+                                        shell.redo_turn(active_t, cx);
+                                    } else {
+                                        shell.undo_turn(active_t, cx);
+                                    }
+                                })),
+                        )
+                    }),
+            )
+            .when(!rec.skipped.is_empty(), |col| {
+                col.child(
+                    div()
+                        .mx(px(10.))
+                        .mb(px(4.))
+                        .px(px(8.))
+                        .py(px(4.))
+                        .rounded(px(6.))
+                        .bg(p.strip)
+                        .text_size(px(text::FOOTNOTE))
+                        .text_color(p.subtle)
+                        .child(format!(
+                            "Skipped {} file(s) >10 MB: {}",
+                            rec.skipped.len(),
+                            rec.skipped.join(", ")
+                        )),
+                )
+            })
+            .when_some(conflicts, |col, conflict_files| {
+                col.child(
+                    div()
+                        .mx(px(10.))
+                        .mb(px(6.))
+                        .p(px(8.))
+                        .rounded(px(6.))
+                        .bg(p.raised)
+                        .border_1()
+                        .border_color(p.warning)
+                        .text_size(px(text::FOOTNOTE))
+                        .text_color(p.warning)
+                        .child(format!("Conflict — modified after turn: {}", conflict_files.join(", "))),
+                )
+            })
+            .child(
+                div()
+                    .id("cp-change-list")
+                    .max_h(px(200.))
+                    .overflow_y_scroll()
+                    .px(px(6.))
+                    .children(rec.files.iter().enumerate().map(|(index, file)| {
+                        let selected = selected_path.as_deref() == Some(file.path.as_str());
+                        let path_click = file.path.clone();
+                        let path_revert = file.path.clone();
+                        let group: SharedString = format!("cp-file-row-{index}").into();
+                        let code = file.status.code();
+                        div()
+                            .id(("cp-change", index))
+                            .group(group.clone())
+                            .h(px(30.))
+                            .px(px(8.))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .rounded(px(8.))
+                            .text_size(px(text::UI))
+                            .when(selected, |row| row.bg(p.raised))
+                            .when(!selected, |row| row.hover(|row| row.bg(p.hover)))
+                            .cursor_pointer()
+                            .child(icon("file", 14., p.subtle))
+                            .child(div().flex_1().min_w_0().truncate().child(file.path.clone()))
+                            .when(!file.binary && file.additions > 0, |row| {
+                                row.child(div().font_family(theme::MONO).text_size(px(11.)).text_color(p.add).child(format!("+{}", file.additions)))
+                            })
+                            .when(!file.binary && file.deletions > 0, |row| {
+                                row.child(div().font_family(theme::MONO).text_size(px(11.)).text_color(p.del).child(format!("-{}", file.deletions)))
+                            })
+                            .child(
+                                div()
+                                    .font_family(theme::MONO)
+                                    .text_size(px(11.))
+                                    .text_color(match code {
+                                        "A" => p.add,
+                                        "D" => p.del,
+                                        _ => p.muted,
+                                    })
+                                    .child(code),
+                            )
+                            .when(!read_only && !undone, |row| {
+                                row.child(
+                                    div()
+                                        .id(("cp-revert-file", index))
+                                        .h(px(20.))
+                                        .px(px(6.))
+                                        .flex()
+                                        .items_center()
+                                        .rounded(px(5.))
+                                        .opacity(0.)
+                                        .group_hover(group, |b| b.opacity(1.))
+                                        .bg(p.card)
+                                        .hover(|b| b.bg(p.hover))
+                                        .text_size(px(11.))
+                                        .text_color(p.muted)
+                                        .child("Revert")
+                                        .on_click(cx.listener(move |shell, _, _, cx| {
+                                            cx.stop_propagation();
+                                            shell.revert_turn_file(active_t, path_revert.clone(), cx);
+                                        })),
+                                )
+                            })
+                            .on_click(cx.listener(move |shell, _, _, cx| {
+                                shell.select_checkpoint_file(active_t, path_click.clone(), cx);
+                            }))
+                    })),
+            )
+            .child(
+                div()
+                    .id("cp-patch")
+                    .flex_1()
+                    .min_h_0()
+                    .mt(px(8.))
+                    .mx(px(10.))
+                    .mb(px(10.))
+                    .p(px(10.))
+                    .rounded(px(radius::ROW))
+                    .bg(p.strip)
+                    .overflow_y_scroll()
+                    .font_family(theme::MONO)
+                    .text_size(px(12.))
+                    .line_height(px(18.))
+                    .child(match patch {
+                        None if selected_path.is_none() => {
+                            div().text_color(p.subtle).child("Select a file to inspect its turn diff.")
+                        }
+                        None => div().text_color(p.subtle).child("Reading turn diff…"),
+                        Some(Err(error)) => div().text_color(p.danger).child(error.clone()),
+                        Some(Ok(diff_text)) => {
+                            let hunks = checkpoints::parse_hunks(diff_text);
+                            if hunks.is_empty() {
+                                div().children(diff_text.lines().map(|line| {
+                                    div().text_color(p.muted).child(line.to_owned())
+                                }))
+                            } else {
+                                let file_path = selected_path.clone().unwrap_or_default();
+                                div().flex().flex_col().gap(px(8.)).children(hunks.into_iter().map(move |hunk| {
+                                    let hunk_idx = hunk.index;
+                                    let hunk_header = hunk.header.clone();
+                                    let path_for_hunk = file_path.clone();
+                                    let hunk_for_btn = hunk.clone();
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .px(px(4.))
+                                                .py(px(2.))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(8.))
+                                                .bg(p.raised)
+                                                .rounded(px(4.))
+                                                .child(div().flex_1().truncate().text_color(p.subtle).child(hunk_header))
+                                                .when(!read_only && !undone, |hdr| {
+                                                    hdr.child(
+                                                        div()
+                                                            .id(("cp-revert-hunk", hunk_idx))
+                                                            .h(px(20.))
+                                                            .px(px(6.))
+                                                            .flex()
+                                                            .items_center()
+                                                            .rounded(px(4.))
+                                                            .bg(p.card)
+                                                            .hover(|b| b.bg(p.hover))
+                                                            .cursor_pointer()
+                                                            .text_size(px(11.))
+                                                            .text_color(p.fg)
+                                                            .child("Revert hunk")
+                                                            .on_click(cx.listener(move |shell, _, _, cx| {
+                                                                shell.revert_turn_hunk(
+                                                                    active_t,
+                                                                    path_for_hunk.clone(),
+                                                                    hunk_for_btn.clone(),
+                                                                    cx,
+                                                                );
+                                                            })),
+                                                    )
+                                                }),
+                                        )
+                                        .children(hunk.lines.into_iter().map(|hline| {
+                                            let (prefix, text, fg, bg) = match hline {
+                                                checkpoints::HunkLine::Added(s) => ("+", s, p.add, Some(p.add_bg)),
+                                                checkpoints::HunkLine::Removed(s) => ("-", s, p.del, Some(p.del_bg)),
+                                                checkpoints::HunkLine::Context(s) => (" ", s, p.muted, None),
+                                            };
+                                            div()
+                                                .px(px(4.))
+                                                .text_color(fg)
+                                                .when_some(bg, |d, bg| d.bg(bg))
+                                                .child(format!("{prefix}{text}"))
+                                        }))
+                                }))
+                            }
+                        }
+                    }),
+            )
     }
 
     /// Vertically centered right-edge navigation ticks showing each query in the active chat.
