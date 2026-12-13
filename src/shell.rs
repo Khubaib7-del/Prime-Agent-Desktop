@@ -30,11 +30,14 @@ use prime_ui_core::{
 use prime_ui::{ImeEvent, ImeInput, ShimmerText, TimerText, ToolCallRowEl};
 
 use crate::{
-    acp::{self, AcpEvent, SessionHandle},
+    acp::{self, AcpEvent, SessionHandle, StopReason},
     approval::{self, Approval, Pager},
     assets::{icon, prime_mark},
     caption,
-    checkpoints::{self, CheckpointId, CheckpointLabel, DiffHunk, Phase as CpPhase, ShadowStore, UndoResult},
+    checkpoints::{
+        self, CheckpointId, CheckpointLabel, DiffHunk, FileChange, Phase as CpPhase, ShadowStore,
+        UndoResult,
+    },
     clock,
     config::{Pickers, split_provider},
     context_info::{self, Ledger},
@@ -558,6 +561,16 @@ impl Session {
             })
             .unwrap_or_else(|| "New session".into())
     }
+}
+
+enum PartialRevertOutcome {
+    Applied {
+        before_undo: CheckpointId,
+        new_after: CheckpointId,
+        remaining_files: Vec<FileChange>,
+        updated_patch: Option<Result<String, String>>,
+    },
+    Conflicts(Vec<String>),
 }
 
 impl Shell {
@@ -1502,16 +1515,23 @@ impl Shell {
         session.list.set_follow_mode(FollowMode::Tail);
         session.sent.push(prompt);
         session.recall = None;
-        self.begin_turn_checkpoint(index, turns, cx);
-        let session = &mut self.sessions[index];
-        let ok = if session
-            .agent
-            .as_ref()
-            .is_some_and(|agent| agent.prompt(content))
-        {
-            session.status = None;
-            true
-        } else {
+        let ok = self.dispatch_after_checkpoint(index, turns, content, cx);
+        self.save_session(index, cx);
+        self.save_prefs();
+        ok
+    }
+
+    fn dispatch_after_checkpoint(
+        &mut self,
+        index: usize,
+        turn_index: usize,
+        content: Vec<serde_json::Value>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(session) = self.sessions.get_mut(index) else {
+            return false;
+        };
+        if session.agent.is_none() {
             self.agent_event(
                 index,
                 AcpEvent::Disconnected {
@@ -1520,11 +1540,92 @@ impl Shell {
                 },
                 cx,
             );
-            false
-        };
-        self.save_session(index, cx);
-        self.save_prefs();
-        ok
+            return false;
+        }
+        // Replay and local-only sessions do not take shadow-Git snapshots; send synchronously.
+        if session.replay.is_some() || session.origin == SessionOrigin::LocalOnly {
+            let ok = session
+                .agent
+                .as_ref()
+                .is_some_and(|agent| agent.prompt(content));
+            if ok {
+                session.status = None;
+            } else {
+                self.agent_event(
+                    index,
+                    AcpEvent::Disconnected {
+                        message: "Prime Agent disconnected.".into(),
+                        stderr_tail: None,
+                    },
+                    cx,
+                );
+            }
+            return ok;
+        }
+        // Freehand-style pre-turn `tools_gate`: complete the `TurnStart` shadow snapshot BEFORE
+        // sending `session/prompt` so fast initial file writes are always captured cleanly.
+        let sid = session.id;
+        let conn_gen = session.connection_gen;
+        let workspace = session.history.workspace.clone();
+        let session_id = session.history.key.clone();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        session.pending_turn_cp = Some((turn_index, rx));
+        session.status = None;
+        cx.spawn(async move |shell, cx| {
+            let cp = cx
+                .background_executor()
+                .spawn(async move {
+                    let store = ShadowStore::open(workspace);
+                    store
+                        .snapshot(CheckpointLabel {
+                            session_id,
+                            turn: turn_index as u32,
+                            phase: CpPhase::TurnStart,
+                        })
+                        .ok()
+                })
+                .await;
+            let _ = tx.send(cp);
+            let _ = shell.update(cx, |shell, cx| {
+                let Some(idx) = shell.index_of(sid) else {
+                    return;
+                };
+                if shell.sessions[idx].connection_gen != conn_gen
+                    || !shell.sessions[idx].conversation.busy
+                    || shell.sessions[idx].conversation.turns.len() <= turn_index
+                {
+                    shell.sessions[idx].pending_turn_cp = None;
+                    return;
+                }
+                if shell.sessions[idx].conversation.stopping {
+                    shell.sessions[idx].pending_turn_cp = None;
+                    shell.agent_event(
+                        idx,
+                        AcpEvent::TurnEnded {
+                            stop_reason: StopReason::Cancelled,
+                        },
+                        cx,
+                    );
+                    return;
+                }
+                let ok = shell.sessions[idx]
+                    .agent
+                    .as_ref()
+                    .is_some_and(|agent| agent.prompt(content));
+                if !ok {
+                    shell.agent_event(
+                        idx,
+                        AcpEvent::Disconnected {
+                            message: "Prime Agent disconnected.".into(),
+                            stderr_tail: None,
+                        },
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+        true
     }
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1757,27 +1858,8 @@ impl Shell {
         session.list.set_follow_mode(FollowMode::Tail);
         session.sent.push(new_prompt);
         session.recall = None;
-        self.begin_turn_checkpoint(index, turn_index, cx);
-        let session = &mut self.sessions[index];
         let content = vec![serde_json::json!({"type":"text","text":wire_prompt})];
-        let ok = if session
-            .agent
-            .as_ref()
-            .is_some_and(|agent| agent.prompt(content))
-        {
-            session.status = None;
-            true
-        } else {
-            self.agent_event(
-                index,
-                AcpEvent::Disconnected {
-                    message: "Prime Agent disconnected.".into(),
-                    stderr_tail: None,
-                },
-                cx,
-            );
-            false
-        };
+        let ok = self.dispatch_after_checkpoint(index, turn_index, content, cx);
         self.save_session(index, cx);
         self.save_prefs();
         cx.notify();
@@ -2114,32 +2196,6 @@ impl Shell {
         cx.notify();
     }
 
-    fn begin_turn_checkpoint(&mut self, index: usize, turn_index: usize, cx: &Context<Self>) {
-        let Some(session) = self.sessions.get_mut(index) else {
-            return;
-        };
-        if session.replay.is_some() || session.origin == SessionOrigin::LocalOnly {
-            return;
-        }
-        let workspace = session.history.workspace.clone();
-        let session_id = session.history.key.clone();
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        session.pending_turn_cp = Some((turn_index, rx));
-        cx.background_executor()
-            .spawn(async move {
-                let store = ShadowStore::open(workspace);
-                let cp = store
-                    .snapshot(CheckpointLabel {
-                        session_id,
-                        turn: turn_index as u32,
-                        phase: CpPhase::TurnStart,
-                    })
-                    .ok();
-                let _ = tx.send(cp);
-            })
-            .detach();
-    }
-
     fn finish_turn_checkpoint(&mut self, index: usize, turn_index: usize, cx: &mut Context<Self>) {
         let Some(session) = self.sessions.get_mut(index) else {
             return;
@@ -2430,6 +2486,86 @@ impl Shell {
         cx.notify();
     }
 
+    fn apply_partial_revert_result(
+        &mut self,
+        idx: usize,
+        turn_index: usize,
+        reverted_path: &str,
+        feedback_key: String,
+        feedback_label: &'static str,
+        result: Result<PartialRevertOutcome, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.sessions[idx].cp_busy = false;
+        match result {
+            Ok(PartialRevertOutcome::Applied {
+                before_undo,
+                new_after,
+                remaining_files,
+                updated_patch,
+            }) => {
+                self.set_feedback(feedback_key, feedback_label, cx);
+                let mut select_next: Option<String> = None;
+                let mut clear_selection = false;
+                let was_selected = idx == self.active
+                    && self.sessions[idx]
+                        .cp_selected
+                        .as_ref()
+                        .is_some_and(|(t, p)| *t == turn_index && p == reverted_path);
+                let mut patch_to_set: Option<Result<String, String>> = None;
+                if let Some(changes) = self.sessions[idx]
+                    .conversation
+                    .turns
+                    .get_mut(turn_index)
+                    .and_then(|t| t.changes.as_mut())
+                {
+                    if remaining_files.is_empty() {
+                        changes.undone = true;
+                        changes.before_undo = Some(before_undo.0);
+                    } else {
+                        changes.after = new_after.0;
+                        changes.undone = false;
+                        changes.before_undo = None;
+                        changes.files = remaining_files;
+                        if was_selected {
+                            if let Some(diff) = updated_patch {
+                                patch_to_set = Some(diff);
+                            } else if let Some(first) = changes.files.first() {
+                                select_next = Some(first.path.clone());
+                            } else {
+                                clear_selection = true;
+                            }
+                        }
+                    }
+                }
+                if let Some(diff) = patch_to_set {
+                    self.sessions[idx].cp_patch = Some(diff);
+                }
+                if idx == self.active {
+                    if let Some(next_path) = select_next {
+                        self.select_checkpoint_file(turn_index, next_path, cx);
+                    } else if clear_selection {
+                        self.sessions[idx].cp_selected = None;
+                        self.sessions[idx].cp_patch = None;
+                    }
+                    self.remeasure(turn_index);
+                    self.refresh_changes(cx);
+                }
+                self.save_session(idx, cx);
+            }
+            Ok(PartialRevertOutcome::Conflicts(files)) => {
+                self.sessions[idx].undo_conflicts = Some((turn_index, files));
+                if idx == self.active {
+                    self.remeasure(turn_index);
+                }
+            }
+            Err(err) => {
+                self.sessions[idx].status = Some(format!("{feedback_label} · {err}"));
+            }
+        }
+        cx.notify();
+    }
+
     fn revert_turn_file(&mut self, turn_index: usize, path: String, cx: &mut Context<Self>) {
         let session = &mut self.sessions[self.active];
         if session.cp_busy {
@@ -2448,44 +2584,55 @@ impl Shell {
         let sid = session.id;
         let workspace = session.history.workspace.clone();
         let session_id = session.history.key.clone();
+        let path_ui = path.clone();
         cx.spawn(async move |shell, cx| {
-            let only = vec![path.clone()];
             let result = cx
                 .background_executor()
                 .spawn(async move {
                     let store = ShadowStore::open(workspace);
-                    store
+                    let only = vec![path.clone()];
+                    let before_id = CheckpointId(rec.before);
+                    let after_id = CheckpointId(rec.after);
+                    match store
                         .restore(
-                            &CheckpointId(rec.after),
-                            &CheckpointId(rec.before),
+                            &after_id,
+                            &before_id,
                             Some(&only),
                             &session_id,
                             turn_index as u32,
                         )
-                        .map_err(|e| e.to_string())
+                        .map_err(|e| e.to_string())?
+                    {
+                        UndoResult::Applied { before_undo, .. } => {
+                            let (new_after, remaining_files) = store
+                                .refresh_turn_after(&before_id, &session_id, turn_index as u32)
+                                .map_err(|e| e.to_string())?;
+                            Ok(PartialRevertOutcome::Applied {
+                                before_undo,
+                                new_after,
+                                remaining_files,
+                                updated_patch: None,
+                            })
+                        }
+                        UndoResult::Conflicts { files } => {
+                            Ok(PartialRevertOutcome::Conflicts(files))
+                        }
+                    }
                 })
                 .await;
             let _ = shell.update(cx, |shell, cx| {
                 let Some(idx) = shell.index_of(sid) else {
                     return;
                 };
-                shell.sessions[idx].cp_busy = false;
-                match result {
-                    Ok(UndoResult::Applied { .. }) => {
-                        shell.set_feedback(format!("cp-file-{turn_index}-{path}"), "Reverted", cx);
-                        shell.save_session(idx, cx);
-                        if idx == shell.active {
-                            shell.refresh_changes(cx);
-                        }
-                    }
-                    Ok(UndoResult::Conflicts { files }) => {
-                        shell.sessions[idx].undo_conflicts = Some((turn_index, files));
-                    }
-                    Err(err) => {
-                        shell.sessions[idx].status = Some(format!("Revert · {err}"));
-                    }
-                }
-                cx.notify();
+                shell.apply_partial_revert_result(
+                    idx,
+                    turn_index,
+                    &path_ui,
+                    format!("cp-file-{turn_index}-{path_ui}"),
+                    "Reverted",
+                    result,
+                    cx,
+                );
             });
         })
         .detach();
@@ -2503,41 +2650,68 @@ impl Shell {
         if session.cp_busy {
             return;
         }
+        let Some(rec) = session
+            .conversation
+            .turns
+            .get(turn_index)
+            .and_then(|t| t.changes.clone())
+        else {
+            return;
+        };
         session.cp_busy = true;
         session.undo_conflicts = None;
         let sid = session.id;
         let workspace = session.history.workspace.clone();
         let session_id = session.history.key.clone();
+        let path_ui = path.clone();
         cx.spawn(async move |shell, cx| {
-            let path_bg = path.clone();
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    ShadowStore::open(workspace)
-                        .revert_hunk(&path_bg, &hunk, &session_id, turn_index as u32)
-                        .map_err(|e| e.to_string())
+                    let store = ShadowStore::open(workspace);
+                    match store
+                        .revert_hunk(&path, &hunk, &session_id, turn_index as u32)
+                        .map_err(|e| e.to_string())?
+                    {
+                        UndoResult::Applied { before_undo, .. } => {
+                            let before_id = CheckpointId(rec.before);
+                            let (new_after, remaining_files) = store
+                                .refresh_turn_after(&before_id, &session_id, turn_index as u32)
+                                .map_err(|e| e.to_string())?;
+                            let updated_patch = remaining_files
+                                .iter()
+                                .find(|f| f.path == path)
+                                .map(|f| {
+                                    store
+                                        .file_diff(&before_id, &new_after, &path, f.source.as_deref())
+                                        .map_err(|e| e.to_string())
+                                });
+                            Ok(PartialRevertOutcome::Applied {
+                                before_undo,
+                                new_after,
+                                remaining_files,
+                                updated_patch,
+                            })
+                        }
+                        UndoResult::Conflicts { files } => {
+                            Ok(PartialRevertOutcome::Conflicts(files))
+                        }
+                    }
                 })
                 .await;
             let _ = shell.update(cx, |shell, cx| {
                 let Some(idx) = shell.index_of(sid) else {
                     return;
                 };
-                shell.sessions[idx].cp_busy = false;
-                match result {
-                    Ok(UndoResult::Applied { .. }) => {
-                        shell.set_feedback(format!("cp-hunk-{turn_index}"), "Reverted hunk", cx);
-                        if idx == shell.active {
-                            shell.refresh_changes(cx);
-                        }
-                    }
-                    Ok(UndoResult::Conflicts { files }) => {
-                        shell.sessions[idx].undo_conflicts = Some((turn_index, files));
-                    }
-                    Err(err) => {
-                        shell.sessions[idx].status = Some(format!("Revert hunk · {err}"));
-                    }
-                }
-                cx.notify();
+                shell.apply_partial_revert_result(
+                    idx,
+                    turn_index,
+                    &path_ui,
+                    format!("cp-hunk-{turn_index}"),
+                    "Reverted hunk",
+                    result,
+                    cx,
+                );
             });
         })
         .detach();
@@ -8437,6 +8611,10 @@ impl Shell {
             .as_ref()
             .filter(|(t, _)| *t == active_t)
             .map(|(_, path)| path.clone());
+        let selected_kind = selected_path
+            .as_deref()
+            .and_then(|sp| rec.files.iter().find(|f| f.path == sp))
+            .map(|f| f.status);
         let patch = session.cp_patch.as_ref();
         let read_only = session.origin == SessionOrigin::LocalOnly || session.replay.is_some();
         let conflicts = session
@@ -8445,6 +8623,8 @@ impl Shell {
             .filter(|(t, _)| *t == active_t)
             .map(|(_, files)| files.clone());
         let undone = rec.undone;
+        let confirm_open = session.confirm_undo_turn == Some(active_t) && !undone;
+        let hunk_feedback = self.feedback_label(&format!("cp-hunk-{active_t}")).map(str::to_owned);
 
         div()
             .size_full()
@@ -8475,6 +8655,22 @@ impl Shell {
                             .on_click(cx.listener(move |shell, _, _, cx| shell.open_turn_review(t, cx)))
                     }))
                     .child(div().flex_1())
+                    .when_some(hunk_feedback, |bar, label| {
+                        bar.child(
+                            div()
+                                .h(px(22.))
+                                .px(px(7.))
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .rounded(px(6.))
+                                .bg(p.strip)
+                                .text_size(px(text::FOOTNOTE))
+                                .text_color(p.add)
+                                .child(icon("check", 11., p.add))
+                                .child(label),
+                        )
+                    })
                     .when(!read_only && !rec.files.is_empty(), |bar| {
                         bar.child(
                             div()
@@ -8492,18 +8688,107 @@ impl Shell {
                                 .text_color(p.fg)
                                 .hover(|b| b.bg(p.hover))
                                 .cursor_pointer()
-                                .child(icon("undo", 11., p.muted))
+                                .child(icon(if undone { "history" } else { "undo" }, 11., p.muted))
                                 .child(if undone { "Redo turn" } else { "Undo turn" })
                                 .on_click(cx.listener(move |shell, _, _, cx| {
                                     if undone {
                                         shell.redo_turn(active_t, cx);
                                     } else {
-                                        shell.undo_turn(active_t, cx);
+                                        let s = &mut shell.sessions[shell.active];
+                                        s.confirm_undo_turn = if s.confirm_undo_turn == Some(active_t) {
+                                            None
+                                        } else {
+                                            Some(active_t)
+                                        };
+                                        s.undo_conflicts = None;
+                                        shell.remeasure(active_t);
+                                        cx.notify();
                                     }
                                 })),
                         )
                     }),
             )
+            .when(confirm_open, |col| {
+                let shown_files: Vec<String> = rec.files.iter().take(4).map(|f| f.path.clone()).collect();
+                let extra = rec.files.len().saturating_sub(shown_files.len());
+                col.child(
+                    div()
+                        .mx(px(10.))
+                        .mb(px(6.))
+                        .p(px(10.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .rounded(px(radius::ROW))
+                        .bg(p.raised)
+                        .border_1()
+                        .border_color(p.border)
+                        .child(
+                            div()
+                                .text_size(px(text::FOOTNOTE))
+                                .text_color(p.fg)
+                                .child(format!(
+                                    "Restore {} {} to pre-turn state?",
+                                    rec.files.len(),
+                                    if rec.files.len() == 1 { "file" } else { "files" }
+                                )),
+                        )
+                        .children(shown_files.into_iter().map(|path| {
+                            div()
+                                .font_family(theme::MONO)
+                                .text_size(px(11.5))
+                                .text_color(p.muted)
+                                .truncate()
+                                .child(path)
+                        }))
+                        .when(extra > 0, |box_div| {
+                            box_div.child(div().text_size(px(text::FOOTNOTE)).text_color(p.subtle).child(format!("… and {extra} more")))
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .id(("cp-undo-cancel", active_t))
+                                        .h(px(22.))
+                                        .px(px(8.))
+                                        .flex()
+                                        .items_center()
+                                        .rounded(px(5.))
+                                        .text_size(px(text::FOOTNOTE))
+                                        .text_color(p.muted)
+                                        .hover(|b| b.bg(p.hover).text_color(p.fg))
+                                        .cursor_pointer()
+                                        .child("Cancel")
+                                        .on_click(cx.listener(move |shell, _, _, cx| {
+                                            shell.sessions[shell.active].confirm_undo_turn = None;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .id(("cp-undo-confirm", active_t))
+                                        .h(px(22.))
+                                        .px(px(9.))
+                                        .flex()
+                                        .items_center()
+                                        .rounded(px(5.))
+                                        .bg(p.fg)
+                                        .text_size(px(text::FOOTNOTE))
+                                        .text_color(p.surface)
+                                        .hover(|b| b.opacity(0.88))
+                                        .cursor_pointer()
+                                        .child(format!("Undo {}", rec.files.len()))
+                                        .on_click(cx.listener(move |shell, _, _, cx| {
+                                            shell.undo_turn(active_t, cx);
+                                        })),
+                                ),
+                        ),
+                )
+            })
             .when(!rec.skipped.is_empty(), |col| {
                 col.child(
                     div()
@@ -8532,9 +8817,36 @@ impl Shell {
                         .bg(p.raised)
                         .border_1()
                         .border_color(p.warning)
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
                         .text_size(px(text::FOOTNOTE))
                         .text_color(p.warning)
-                        .child(format!("Conflict — modified after turn: {}", conflict_files.join(", "))),
+                        .child(icon("circle-alert", 13., p.warning))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(format!("Conflict — modified after turn: {}", conflict_files.join(", "))),
+                        )
+                        .child(
+                            div()
+                                .id(("cp-conflict-x", active_t))
+                                .size(px(18.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(4.))
+                                .hover(|b| b.bg(p.hover))
+                                .cursor_pointer()
+                                .child(icon("x", 11., p.subtle))
+                                .on_click(cx.listener(move |shell, _, _, cx| {
+                                    shell.sessions[shell.active].undo_conflicts = None;
+                                    shell.remeasure(active_t);
+                                    cx.notify();
+                                })),
+                        ),
                 )
             })
             .child(
@@ -8547,6 +8859,9 @@ impl Shell {
                         let selected = selected_path.as_deref() == Some(file.path.as_str());
                         let path_click = file.path.clone();
                         let path_revert = file.path.clone();
+                        let row_feedback = self
+                            .feedback_label(&format!("cp-file-{active_t}-{}", file.path))
+                            .map(str::to_owned);
                         let group: SharedString = format!("cp-file-row-{index}").into();
                         let code = file.status.code();
                         div()
@@ -8581,6 +8896,18 @@ impl Shell {
                                     })
                                     .child(code),
                             )
+                            .when_some(row_feedback, |row, label| {
+                                row.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(3.))
+                                        .text_size(px(11.))
+                                        .text_color(p.add)
+                                        .child(icon("check", 11., p.add))
+                                        .child(label),
+                                )
+                            })
                             .when(!read_only && !undone, |row| {
                                 row.child(
                                     div()
@@ -8655,7 +8982,17 @@ impl Shell {
                                                 .bg(p.raised)
                                                 .rounded(px(4.))
                                                 .child(div().flex_1().truncate().text_color(p.subtle).child(hunk_header))
-                                                .when(!read_only && !undone, |hdr| {
+                                                .when(
+                                                    !read_only
+                                                        && !undone
+                                                        && matches!(
+                                                            selected_kind,
+                                                            Some(
+                                                                checkpoints::ChangeKind::Modified
+                                                                    | checkpoints::ChangeKind::Renamed
+                                                            )
+                                                        ),
+                                                    |hdr| {
                                                     hdr.child(
                                                         div()
                                                             .id(("cp-revert-hunk", hunk_idx))
