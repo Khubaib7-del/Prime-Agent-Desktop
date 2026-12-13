@@ -32,6 +32,9 @@ pub struct History {
     /// Unsent composer draft text saved per session.
     #[serde(default)]
     pub draft: String,
+    /// User-selected permission mode (`ask` / `auto_edit` / `plan_only`).
+    #[serde(default)]
+    pub permission_mode: Option<String>,
 }
 
 impl History {
@@ -51,6 +54,7 @@ impl History {
             pickers: Pickers::default(),
             ledger: Ledger::default(),
             draft: String::new(),
+            permission_mode: None,
         }
     }
 

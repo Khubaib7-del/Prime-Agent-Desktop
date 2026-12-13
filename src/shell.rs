@@ -30,7 +30,11 @@ use prime_ui_core::{
 use prime_ui::{ImeEvent, ImeInput, ShimmerText, TimerText, ToolCallRowEl};
 
 use crate::{
-    acp::{self, AcpEvent, SessionHandle, StopReason},
+    acp::{self, AcpEvent, ClientOptions, SessionHandle, StopReason},
+    app_mcp::{
+        AppMcpConfig, AppMcpEvent, AppMcpServer, ModeEnvelope, PermissionMode, PlanState,
+        PlanStep, PlanStepStatus, WorkspaceSnapshot,
+    },
     approval::{self, Approval, Pager},
     assets::{icon, prime_mark},
     caption,
@@ -60,6 +64,7 @@ use crate::{
     session::History,
     session_merge::{EngineSessionEntry, LocalSessionEntry, SessionOrigin, merge_sessions},
     settings::{self, Page, SettingsEvent, SettingsView},
+    settings_store::{AppliedSetting, SensitiveProposal},
     splash, stream, strip,
     subagents::{EntryKind, Phase, Subagent},
     theme::{self, Palette, radius, text},
@@ -185,10 +190,41 @@ struct CtxMenu {
 enum Menu {
     Model,
     Plus,
+    Mode,
+    Permission,
     /// The right pane's `+` (open a tab, pin "Commonly used" ones).
     Tabs,
     /// The centered `+` when the right pane has no open tabs.
     EmptyTabs,
+}
+
+struct PendingAsk {
+    question: String,
+    options: Vec<String>,
+    allow_free_text: bool,
+    reply: Option<std::sync::mpsc::SyncSender<Result<String, String>>>,
+    input: Entity<ImeInput>,
+}
+
+impl Drop for PendingAsk {
+    fn drop(&mut self) {
+        if let Some(reply) = self.reply.take() {
+            let _ = reply.send(Err("Question cancelled.".into()));
+        }
+    }
+}
+
+struct PendingSettingApproval {
+    proposal: SensitiveProposal,
+    reply: Option<std::sync::mpsc::SyncSender<bool>>,
+}
+
+impl Drop for PendingSettingApproval {
+    fn drop(&mut self) {
+        if let Some(reply) = self.reply.take() {
+            let _ = reply.send(false);
+        }
+    }
 }
 
 /// A right-pane tab being dragged to a new place in the strip.
@@ -323,13 +359,19 @@ pub struct Shell {
     gear: Reveal,
     sidebar_scroll: ScrollHandle,
     context_scroll: ScrollHandle,
-    /// The gliding highlights (src/glide.rs): composer `+` menu, model picker, sidebar,
+    /// The gliding highlights (src/glide.rs): composer `+` menu, model picker, mode/permission menus, sidebar,
     /// context menu and its submenu.
     glide_plus: Glide,
     glide_model: Glide,
+    glide_mode: Glide,
+    glide_perm: Glide,
     glide_sidebar: Glide,
     glide_ctx: Glide,
     glide_sub: Glide,
+    /// First-party loopback App MCP server & active setting Undo toast.
+    app_mcp: Option<AppMcpServer>,
+    setting_toast: Option<(AppliedSetting, Instant)>,
+    last_system_dark: bool,
     /// The effort selector: the thumb's slide, a press or drag in progress, and where the track
     /// starts (window x).
     effort_slide: RefCell<Tween>,
@@ -396,6 +438,15 @@ struct Session {
     /// Pending `session/request_permission` requests, oldest first, and which one the card shows.
     permissions: Vec<Approval>,
     pager: Pager,
+    /// Composer execution mode envelope and permission gating policy.
+    mode: ModeEnvelope,
+    permission_mode: PermissionMode,
+    /// Structured plan steps from `plan_set`/`plan_update_step` or ACP `plan` frames.
+    plan: Option<PlanState>,
+    plan_collapsed: bool,
+    /// Active `ask_user` / sensitive-setting App MCP prompts waiting in the dock.
+    pending_ask: Option<PendingAsk>,
+    pending_setting_approval: Option<PendingSettingApproval>,
     /// What Prime Agent reported about the context window (src/context_info.rs).
     ledger: Ledger,
     /// The current model's context window from its provider's model list, when stated.
@@ -509,6 +560,12 @@ impl Session {
                 window.refresh();
             }
         });
+        let permission_mode = history
+            .permission_mode
+            .as_deref()
+            .or_else(|| pickers.permission_mode().map(|o| o.current.as_str()))
+            .and_then(PermissionMode::parse)
+            .unwrap_or_default();
         Self {
             id,
             history,
@@ -543,6 +600,12 @@ impl Session {
             status: None,
             permissions: Vec::new(),
             pager: Pager::default(),
+            mode: ModeEnvelope::Code,
+            permission_mode,
+            plan: None,
+            plan_collapsed: false,
+            pending_ask: None,
+            pending_setting_approval: None,
             ledger,
             window: context_window,
             replay: None,
@@ -588,6 +651,10 @@ impl Shell {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let prefs = Prefs::load();
         motion::set_user_reduced(prefs.reduce_motion);
+        let last_system_dark = matches!(
+            window.appearance(),
+            WindowAppearance::Dark | WindowAppearance::VibrantDark
+        );
         let palette = palette_for(&prefs, window);
         // "System" follows Windows' app mode while the app runs.
         cx.observe_window_appearance(window, |shell, window, cx| {
@@ -652,6 +719,15 @@ impl Shell {
             }
         })
         .detach();
+        let (app_mcp, app_mcp_rx) = match AppMcpServer::start(AppMcpConfig::default()) {
+            Ok((srv, rx)) => (Some(srv), Some(rx)),
+            Err(error) => {
+                if storage_error.is_none() {
+                    storage_error = Some(format!("App MCP · {error}"));
+                }
+                (None, None)
+            }
+        };
         let mut shell = Self {
             weak: cx.weak_entity(),
             focus: cx.focus_handle(),
@@ -700,9 +776,14 @@ impl Shell {
             context_scroll: ScrollHandle::new(),
             glide_plus: Glide::new(),
             glide_model: Glide::new(),
+            glide_mode: Glide::new(),
+            glide_perm: Glide::new(),
             glide_sidebar: Glide::new(),
             glide_ctx: Glide::new(),
             glide_sub: Glide::new(),
+            app_mcp,
+            setting_toast: None,
+            last_system_dark,
             effort_slide: RefCell::new(Tween::new(Duration::from_millis(180), Curve::Spring)),
             effort_drag: None,
             effort_track_x: Rc::default(),
@@ -723,6 +804,20 @@ impl Shell {
         };
         if let Some(problem) = providers::sync_at_launch(secret::store()) {
             shell.storage_error = Some(format!("Providers · {problem}"));
+        }
+        shell.sync_app_mcp();
+        if let Some(rx) = app_mcp_rx {
+            cx.spawn(async move |shell, cx| {
+                while let Ok(ev) = rx.recv().await {
+                    let ok = shell.update(cx, |shell, cx| {
+                        shell.handle_app_mcp_event(ev, cx);
+                    });
+                    if ok.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
         }
         match replay {
             Some(path) => shell.start_replay(active, PathBuf::from(path), cx),
@@ -996,6 +1091,15 @@ impl Shell {
     /// Starts Prime Agent for a session that has none. New sessions connect at once so the model
     /// and effort pickers come from the agent's own `session/new` options.
     fn connect(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
+        let mcp_servers = self
+            .app_mcp
+            .as_ref()
+            .map(|srv| vec![srv.spec()])
+            .unwrap_or_default();
+        let options = ClientOptions {
+            mcp_servers,
+            ..ClientOptions::default()
+        };
         let session = &mut self.sessions[index];
         if session.origin == SessionOrigin::LocalOnly || session.replay.is_some() {
             return false;
@@ -1006,10 +1110,11 @@ impl Shell {
         session.connection_gen += 1;
         let sid = session.id;
         let conn_gen = session.connection_gen;
-        match SessionHandle::start(
+        match SessionHandle::start_with_options(
             session.history.workspace.clone(),
             session.history.resume.clone(),
             providers::agent_env(secret::store()),
+            options,
         ) {
             Ok((agent, events)) => {
                 session.agent = Some(agent);
@@ -1172,20 +1277,103 @@ impl Shell {
         let mut save_after = false;
         let mut trigger_sync = false;
         let draft_now = self.sessions[index].draft_input.read(cx).text().to_owned();
+        let mut sync_mcp_after = false;
         let session = &mut self.sessions[index];
         let event = match event {
             AcpEvent::PermissionRequest(permission) if !session.conversation.stopping => {
+                let kind_str = match permission.kind {
+                    approval::ApprovalKind::Command | approval::ApprovalKind::Python => "execute",
+                    approval::ApprovalKind::Edit => "edit",
+                    approval::ApprovalKind::Delete => "delete",
+                    approval::ApprovalKind::Move => "move",
+                    approval::ApprovalKind::Read => "read",
+                    approval::ApprovalKind::Fetch => "fetch",
+                    approval::ApprovalKind::Search => "search",
+                    approval::ApprovalKind::Other => "other",
+                };
+                if session.replay.is_none()
+                    && let Some(approve) = session.permission_mode.auto_decision_for_acp_kind(kind_str)
+                    && let Some(agent) = &session.agent
+                {
+                    let opt_id = if approve {
+                        permission
+                            .options
+                            .iter()
+                            .find(|o| {
+                                matches!(
+                                    o.choice,
+                                    Some(approval::Choice::AllowOnce | approval::Choice::AllowAlways)
+                                )
+                            })
+                            .or_else(|| permission.options.first())
+                            .map(|o| o.id.clone())
+                    } else {
+                        permission
+                            .options
+                            .iter()
+                            .find(|o| {
+                                matches!(
+                                    o.choice,
+                                    Some(approval::Choice::RejectOnce | approval::Choice::RejectAlways)
+                                )
+                            })
+                            .map(|o| o.id.clone())
+                    };
+                    if agent.answer_permission(permission.id.clone(), opt_id) {
+                        cx.notify();
+                        return;
+                    }
+                }
                 session.permissions.push(permission);
                 cx.notify();
                 return;
             }
             AcpEvent::PermissionRequest(_) => return,
+            AcpEvent::Plan(entries) => {
+                let steps: Vec<PlanStep> = entries
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(i, v)| {
+                        let title = v["content"]
+                            .as_str()
+                            .or_else(|| v["title"].as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())?
+                            .to_owned();
+                        let status = v["status"]
+                            .as_str()
+                            .and_then(PlanStepStatus::parse)
+                            .unwrap_or(PlanStepStatus::Pending);
+                        let note = v["activeForm"]
+                            .as_str()
+                            .or_else(|| v["note"].as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                        Some(PlanStep {
+                            id: v["id"]
+                                .as_str()
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| format!("step-{}", i + 1)),
+                            title,
+                            status,
+                            note,
+                        })
+                    })
+                    .collect();
+                if !steps.is_empty() {
+                    session.plan = Some(PlanState { title: None, steps });
+                }
+                cx.notify();
+                return;
+            }
             AcpEvent::SessionReady {
                 session_id,
                 config,
                 replaying,
             } => {
                 session.history.resume = Some(session_id.clone());
+                sync_mcp_after = index == self.active;
                 session.connection = Connection::Ready;
                 session.status = None;
                 session.pickers.options = config;
@@ -1333,6 +1521,8 @@ impl Shell {
         if was_busy && !session.conversation.busy {
             session.permissions.clear();
             session.pager = Pager::default();
+            session.pending_ask = None;
+            session.pending_setting_approval = None;
             if index != self.active && session.replay.is_none() {
                 session.history.meta.set_unread(true);
             }
@@ -1353,6 +1543,9 @@ impl Shell {
         }
         if trigger_sync {
             self.sync_workspace_sessions(index, cx);
+        }
+        if sync_mcp_after {
+            self.sync_app_mcp();
         }
         cx.notify();
     }
@@ -1384,6 +1577,7 @@ impl Shell {
         }
         // The pane follows the session: its tabs, open or closed, normal or wide.
         self.sync_pane(true, cx);
+        self.sync_app_mcp();
         self.save_prefs();
         cx.notify();
     }
@@ -1752,9 +1946,13 @@ impl Shell {
         }
         let reply = self.sessions[index].reply_to.take();
         let session = &self.sessions[index];
-        let wire_prompt = match &reply {
-            Some(quoted) => crate::export::format_reply_prompt(quoted, &prompt),
+        let body_prompt = match session.mode.prompt_prefix() {
+            Some(prefix) => format!("{prefix}{prompt}"),
             None => prompt.clone(),
+        };
+        let wire_prompt = match &reply {
+            Some(quoted) => crate::export::format_reply_prompt(quoted, &body_prompt),
+            None => body_prompt,
         };
         let mut content = vec![serde_json::json!({"type":"text","text":wire_prompt})];
         content.extend(
@@ -2100,7 +2298,10 @@ impl Shell {
 
     fn stop(&mut self, cx: &mut Context<Self>) {
         let session = &mut self.sessions[self.active];
+        session.pending_ask = None;
+        session.pending_setting_approval = None;
         if !session.conversation.busy || session.conversation.stopping {
+            cx.notify();
             return;
         }
         if session.replay.is_some() {
@@ -2196,6 +2397,239 @@ impl Shell {
                 );
             }
         }
+    }
+
+    fn sync_app_mcp(&self) {
+        let Some(srv) = &self.app_mcp else { return };
+        let session = self.session();
+        let session_id = session
+            .history
+            .resume
+            .clone()
+            .unwrap_or_else(|| session.id.0.to_string());
+        srv.set_workspace_snapshot(WorkspaceSnapshot {
+            workspace: session.history.workspace.clone(),
+            session_id,
+            mode: session.mode,
+            permission_mode: session.permission_mode,
+        });
+    }
+
+    fn session_index_for_mcp(&self, session_id: &str) -> usize {
+        self.sessions
+            .iter()
+            .position(|s| {
+                !s.deleted
+                    && (s.history.resume.as_deref() == Some(session_id)
+                        || s.id.0.to_string() == session_id)
+            })
+            .unwrap_or(self.active)
+    }
+
+    fn palette_from_system(&self, system_dark: bool) -> Palette {
+        let palette = if self.prefs.theme.is_dark(system_dark) {
+            Palette::dark()
+        } else {
+            Palette::light()
+        };
+        palette.with_accent(self.prefs.accent)
+    }
+
+    fn handle_app_mcp_event(&mut self, event: AppMcpEvent, cx: &mut Context<Self>) {
+        match event {
+            AppMcpEvent::PlanUpdated { session_id, plan } => {
+                let idx = self.session_index_for_mcp(&session_id);
+                if let Some(session) = self.sessions.get_mut(idx) {
+                    session.plan = Some(plan);
+                }
+                cx.notify();
+            }
+            AppMcpEvent::SettingApplied { applied, .. } => {
+                self.apply_setting_value(&applied.key, &applied.new_value, cx);
+                self.setting_toast = Some((applied, Instant::now()));
+                cx.notify();
+            }
+            AppMcpEvent::SettingApprovalRequested {
+                session_id,
+                proposal,
+                reply,
+            } => {
+                let idx = self.session_index_for_mcp(&session_id);
+                if let Some(session) = self.sessions.get_mut(idx) {
+                    session.pending_setting_approval = Some(PendingSettingApproval {
+                        proposal,
+                        reply: Some(reply),
+                    });
+                }
+                cx.notify();
+            }
+            AppMcpEvent::AskUser {
+                session_id,
+                question,
+                options,
+                allow_free_text,
+                reply,
+            } => {
+                let idx = self.session_index_for_mcp(&session_id);
+                let Some(sid) = self.sessions.get(idx).map(|s| s.id) else {
+                    let _ = reply.send(Err("Session unavailable.".into()));
+                    return;
+                };
+                let theme = self.palette.theme;
+                let input = cx.new(|cx| {
+                    let mut ed = ImeInput::new(cx, "Type your answer…");
+                    ed.set_bare(true);
+                    ed.set_theme(theme, cx);
+                    ed
+                });
+                cx.subscribe(&input, move |shell, _, event: &ImeEvent, cx| {
+                    if let ImeEvent::Enter { .. } = event {
+                        shell.submit_pending_ask_text(sid, cx);
+                    }
+                })
+                .detach();
+                if let Some(session) = self.sessions.get_mut(idx) {
+                    session.pending_ask = Some(PendingAsk {
+                        question,
+                        options,
+                        allow_free_text,
+                        reply: Some(reply),
+                        input,
+                    });
+                }
+                cx.notify();
+            }
+            AppMcpEvent::AuditEntry { .. } => {}
+        }
+    }
+
+    fn apply_setting_value(&mut self, key: &str, value: &serde_json::Value, cx: &mut Context<Self>) {
+        match key {
+            "theme" => {
+                if let Some(choice) = value.as_str().and_then(ThemeChoice::parse) {
+                    self.save_theme(choice);
+                    let pal = self.palette_from_system(self.last_system_dark);
+                    self.apply_palette(pal, cx);
+                }
+            }
+            "accent" => {
+                if let Some(raw) = value.as_str()
+                    && let Some(acc) = Accent::ALL.into_iter().find(|a| a.key() == raw)
+                {
+                    self.prefs.accent = acc;
+                    if let Err(error) = self.prefs.save() {
+                        self.storage_error = Some(format!("Preferences · {error}"));
+                    }
+                    let pal = self.palette_from_system(self.last_system_dark);
+                    self.apply_palette(pal, cx);
+                }
+            }
+            "reduce_motion" => {
+                if let Some(on) = value.as_bool() {
+                    self.set_reduce_motion(on, cx);
+                }
+            }
+            "auto_update" => {
+                if let Some(on) = value.as_bool() {
+                    self.set_check_updates(on, cx);
+                }
+            }
+            "mode" => {
+                if let Some(m) = value.as_str().and_then(ModeEnvelope::parse) {
+                    self.set_mode(m, cx);
+                }
+            }
+            "permission_mode" => {
+                if let Some(pm) = value.as_str().and_then(PermissionMode::parse) {
+                    self.set_permission_mode(pm, cx);
+                }
+            }
+            "sidebar_open" => {
+                if let Some(on) = value.as_bool()
+                    && self.sidebar.open != on
+                {
+                    self.sidebar.toggle(Instant::now());
+                    self.save_prefs();
+                }
+            }
+            "right_pane_open" => {
+                if let Some(on) = value.as_bool()
+                    && self.session().history.pane.shown != on
+                {
+                    self.toggle_details(cx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn undo_setting(&mut self, cx: &mut Context<Self>) {
+        let Some((applied, _)) = self.setting_toast.take() else {
+            return;
+        };
+        let sid = self.sessions[self.active].history.key.clone();
+        if let Some(srv) = &self.app_mcp
+            && let Ok(reverted) = srv.settings().undo(&sid, Some(&applied.undo_id))
+        {
+            self.apply_setting_value(&reverted.key, &reverted.new_value, cx);
+        }
+        cx.notify();
+    }
+
+    fn set_mode(&mut self, mode: ModeEnvelope, cx: &mut Context<Self>) {
+        self.sessions[self.active].mode = mode;
+        self.menu.close();
+        self.sync_app_mcp();
+        cx.notify();
+    }
+
+    fn set_permission_mode(&mut self, perm: PermissionMode, cx: &mut Context<Self>) {
+        let active = self.active;
+        self.sessions[active].permission_mode = perm;
+        self.sessions[active].history.permission_mode = Some(perm.as_str().to_owned());
+        self.sessions[active].pickers.select("permission_mode", perm.as_str());
+        self.menu.close();
+        self.save_session(active, cx);
+        self.sync_app_mcp();
+        cx.notify();
+    }
+
+    fn submit_pending_ask_text(&mut self, sid: SessionId, cx: &mut Context<Self>) {
+        let Some(idx) = self.index_of(sid) else { return };
+        let answer = {
+            let Some(ask) = self.sessions[idx].pending_ask.as_ref() else {
+                return;
+            };
+            ask.input.read(cx).text().trim().to_owned()
+        };
+        if answer.is_empty() {
+            return;
+        }
+        self.answer_pending_ask(idx, Ok(answer), cx);
+    }
+
+    fn answer_pending_ask(&mut self, idx: usize, answer: Result<String, String>, cx: &mut Context<Self>) {
+        let Some(mut ask) = self.sessions.get_mut(idx).and_then(|s| s.pending_ask.take()) else {
+            return;
+        };
+        if let Some(reply) = ask.reply.take() {
+            let _ = reply.send(answer);
+        }
+        cx.notify();
+    }
+
+    fn answer_pending_setting(&mut self, idx: usize, approve: bool, cx: &mut Context<Self>) {
+        let Some(mut pending) = self
+            .sessions
+            .get_mut(idx)
+            .and_then(|s| s.pending_setting_approval.take())
+        else {
+            return;
+        };
+        if let Some(reply) = pending.reply.take() {
+            let _ = reply.send(approve);
+        }
+        cx.notify();
     }
 
     fn away_from_latest(&self) -> bool {
@@ -3093,6 +3527,9 @@ impl Shell {
         }
         for s in self.sessions.iter().filter(|s| !s.deleted) {
             s.edit_input.update(cx, |input, cx| input.set_theme(palette.theme, cx));
+            if let Some(ask) = &s.pending_ask {
+                ask.input.update(cx, |input, cx| input.set_theme(palette.theme, cx));
+            }
         }
         self.commands_input.update(cx, |input, cx| input.set_theme(palette.theme, cx));
         self.rename_input.update(cx, |input, cx| input.set_theme(palette.theme, cx));
@@ -3542,6 +3979,8 @@ impl Shell {
         session.replaying = false;
         session.skip_replay = false;
         session.conversation.busy = false;
+        session.pending_ask = None;
+        session.pending_setting_approval = None;
         if self.renaming == Some(index) {
             self.renaming = None;
         }
@@ -5591,6 +6030,66 @@ impl Shell {
                             cx.listener(|shell, _, window, cx| shell.insert_mention(window, cx)),
                         ))
                     })
+                    .child(
+                        div()
+                            .id("mode-picker")
+                            .relative()
+                            .h(px(28.))
+                            .px(px(8.))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .rounded(px(radius::CHIP))
+                            .text_size(px(text::SMALL))
+                            .text_color(if session.mode != ModeEnvelope::Code || menu_open == Some(Menu::Mode) {
+                                p.fg
+                            } else {
+                                p.muted
+                            })
+                            .hover(|b| b.bg(p.hover).text_color(p.fg))
+                            .when(menu_open == Some(Menu::Mode), |b| b.bg(p.hover))
+                            .cursor_pointer()
+                            .child(icon(mode_icon(session.mode), 13., p.muted))
+                            .child(session.mode.label())
+                            .child(icon("chevron-down", 12., p.subtle))
+                            .child(self.triggers.track(Menu::Mode))
+                            .tooltip(tooltip(p, "Prompt mode envelope"))
+                            .on_click(cx.listener(|shell, _, _, cx| shell.toggle_menu(Menu::Mode, cx))),
+                    )
+                    .child(
+                        div()
+                            .id("perm-picker")
+                            .relative()
+                            .h(px(28.))
+                            .px(px(8.))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .rounded(px(radius::CHIP))
+                            .text_size(px(text::SMALL))
+                            .text_color(if session.permission_mode != PermissionMode::Ask || menu_open == Some(Menu::Permission) {
+                                p.fg
+                            } else {
+                                p.muted
+                            })
+                            .hover(|b| b.bg(p.hover).text_color(p.fg))
+                            .when(menu_open == Some(Menu::Permission), |b| b.bg(p.hover))
+                            .cursor_pointer()
+                            .child(icon(
+                                if session.permission_mode == PermissionMode::FullAuto {
+                                    "security-check"
+                                } else {
+                                    "shield"
+                                },
+                                13.,
+                                p.muted,
+                            ))
+                            .child(session.permission_mode.label())
+                            .child(icon("chevron-down", 12., p.subtle))
+                            .child(self.triggers.track(Menu::Permission))
+                            .tooltip(tooltip(p, "Tool approval policy"))
+                            .on_click(cx.listener(|shell, _, _, cx| shell.toggle_menu(Menu::Permission, cx))),
+                    )
                     .when_some(connection_note, |row, (glyph, note, color)| {
                         row.child(
                             div()
@@ -5655,6 +6154,16 @@ impl Shell {
         {
             let (body, want, width) = match menu {
                 Menu::Model => (self.model_menu(cx), self.model_menu_height(), MODEL_MENU_W),
+                Menu::Mode => (
+                    self.mode_menu(cx),
+                    MENU_PAD + ModeEnvelope::ALL.len() as f32 * 40. + 2.,
+                    264.,
+                ),
+                Menu::Permission => (
+                    self.permission_menu(cx),
+                    MENU_PAD + PermissionMode::ALL.len() as f32 * 40. + 2.,
+                    286.,
+                ),
                 Menu::Plus | Menu::Tabs | Menu::EmptyTabs => {
                     (self.plus_menu(cx), MENU_PAD + 3. * ROW_H + 2., PLUS_MENU_W)
                 }
@@ -5664,10 +6173,14 @@ impl Shell {
             let (top, bottom) = (f32::from(bounds.top()), f32::from(bounds.bottom()));
             let room = glass::place(top, bottom, f32::from(window.viewport_size().height), want);
             let y = glass::edge_y(room, top, bottom);
-            // The model menu lines up with the pill at the composer's right, `+` with its left.
+            // Model aligns right, Mode/Permission anchor beside their pills, `+` aligns left.
             let (x, anchor) = match (menu, room.above) {
                 (Menu::Model, true) => (bounds.right(), gpui::Anchor::BottomRight),
                 (Menu::Model, false) => (bounds.right(), gpui::Anchor::TopRight),
+                (Menu::Mode, true) => (bounds.left() + px(64.), gpui::Anchor::BottomLeft),
+                (Menu::Mode, false) => (bounds.left() + px(64.), gpui::Anchor::TopLeft),
+                (Menu::Permission, true) => (bounds.left() + px(142.), gpui::Anchor::BottomLeft),
+                (Menu::Permission, false) => (bounds.left() + px(142.), gpui::Anchor::TopLeft),
                 (_, true) => (bounds.left(), gpui::Anchor::BottomLeft),
                 (_, false) => (bounds.left(), gpui::Anchor::TopLeft),
             };
@@ -5742,6 +6255,8 @@ impl Shell {
             self.ctx = None;
             self.glide_plus.reset();
             self.glide_model.reset();
+            self.glide_mode.reset();
+            self.glide_perm.reset();
             self.effort_slide.borrow_mut().reset();
             self.effort_drag = None;
         }
@@ -6082,19 +6597,480 @@ impl Shell {
             )
     }
 
-    /// Above the composer, only while a run is live: the pending approval (one card, paged when
-    /// several wait) and a one-line run status.
+    fn mode_menu(&self, cx: &Context<Self>) -> Div {
+        let p = self.palette;
+        let current = self.session().mode;
+        let glide = &self.glide_mode;
+        glide.select(None);
+        let mut list = self
+            .menu_shell()
+            .relative()
+            .child(glide.origin())
+            .child(glide.layer(p.hover, p.hover, 7.));
+        for mode in ModeEnvelope::ALL {
+            let active = mode == current;
+            let key: SharedString = format!("mode-{}", mode.as_str()).into();
+            list = list.child(
+                div()
+                    .id(ElementId::Name(key.clone()))
+                    .relative()
+                    .h(px(40.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .rounded(px(7.))
+                    .child(glide.row(key.clone()))
+                    .on_hover(glide.hover_listener(key))
+                    .when(active, |r| r.bg(p.hover))
+                    .cursor_pointer()
+                    .child(icon(mode_icon(mode), 14., if active { p.fg } else { p.muted }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(div().text_size(px(text::SMALL)).text_color(p.fg).child(mode.label()))
+                            .child(div().truncate().text_size(px(11.)).text_color(p.subtle).child(mode.description())),
+                    )
+                    .when(active, |r| r.child(icon("check", 13., p.fg)))
+                    .on_click(cx.listener(move |shell, _, _, cx| shell.set_mode(mode, cx))),
+            );
+        }
+        list
+    }
+
+    fn permission_menu(&self, cx: &Context<Self>) -> Div {
+        let p = self.palette;
+        let current = self.session().permission_mode;
+        let glide = &self.glide_perm;
+        glide.select(None);
+        let mut list = self
+            .menu_shell()
+            .relative()
+            .child(glide.origin())
+            .child(glide.layer(p.hover, p.hover, 7.));
+        for perm in PermissionMode::ALL {
+            let active = perm == current;
+            let key: SharedString = format!("perm-{}", perm.as_str()).into();
+            list = list.child(
+                div()
+                    .id(ElementId::Name(key.clone()))
+                    .relative()
+                    .h(px(40.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .rounded(px(7.))
+                    .child(glide.row(key.clone()))
+                    .on_hover(glide.hover_listener(key))
+                    .when(active, |r| r.bg(p.hover))
+                    .cursor_pointer()
+                    .child(icon(
+                        if perm == PermissionMode::FullAuto {
+                            "security-check"
+                        } else {
+                            "shield"
+                        },
+                        14.,
+                        if active { p.fg } else { p.muted },
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(div().text_size(px(text::SMALL)).text_color(p.fg).child(perm.label()))
+                            .child(div().truncate().text_size(px(11.)).text_color(p.subtle).child(perm.description())),
+                    )
+                    .when(active, |r| r.child(icon("check", 13., p.fg)))
+                    .on_click(cx.listener(move |shell, _, _, cx| shell.set_permission_mode(perm, cx))),
+            );
+        }
+        list
+    }
+
+    /// Above the composer: live collapsible Plan Card, unified DockPrompt (ACP permission,
+    /// App MCP sensitive setting approval, or App MCP ask_user), Setting Undo toast, and run status.
     fn run_dock(&self, cx: &Context<Self>) -> Option<Div> {
         let p = self.palette;
+        let active_idx = self.active;
         let session = self.session();
         let busy = session.conversation.busy;
-        if !busy && session.permissions.is_empty() {
+        let has_plan = session.plan.as_ref().is_some_and(|pl| !pl.steps.is_empty());
+        let has_toast = self
+            .setting_toast
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(10));
+        let has_prompt = !session.permissions.is_empty()
+            || session.pending_setting_approval.is_some()
+            || session.pending_ask.is_some();
+        if !busy && !has_prompt && !has_plan && !has_toast {
             return None;
         }
         let mut dock = div().w_full().flex().flex_col().gap(px(6.));
+        if let Some(plan) = session.plan.as_ref().filter(|pl| !pl.steps.is_empty()) {
+            let done = plan
+                .steps
+                .iter()
+                .filter(|s| s.status == PlanStepStatus::Done)
+                .count();
+            let total = plan.steps.len();
+            let collapsed = session.plan_collapsed;
+            dock = dock.child(
+                div()
+                    .id("live-plan-card")
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .rounded(px(radius::CARD))
+                    .bg(p.raised)
+                    .border_1()
+                    .border_color(p.border)
+                    .child(
+                        div()
+                            .id("live-plan-toggle")
+                            .h(px(34.))
+                            .px(px(12.))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .cursor_pointer()
+                            .hover(|b| b.bg(p.hover))
+                            .child(icon("list-checks", 14., p.fg))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(text::SMALL))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.fg)
+                                    .child(plan.title.clone().unwrap_or_else(|| "Execution Plan".into())),
+                            )
+                            .child(
+                                div()
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded(px(5.))
+                                    .bg(p.surface)
+                                    .text_size(px(11.))
+                                    .text_color(p.muted)
+                                    .child(format!("{done}/{total}")),
+                            )
+                            .child(icon(
+                                if collapsed { "chevron-right" } else { "chevron-down" },
+                                13.,
+                                p.subtle,
+                            ))
+                            .on_click(cx.listener(|shell, _, _, cx| {
+                                let s = &mut shell.sessions[shell.active];
+                                s.plan_collapsed = !s.plan_collapsed;
+                                cx.notify();
+                            })),
+                    )
+                    .when(!collapsed, |card| {
+                        card.child(
+                            div()
+                                .px(px(12.))
+                                .pb(px(10.))
+                                .pt(px(2.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(5.))
+                                .border_t_1()
+                                .border_color(p.hairline)
+                                .children(plan.steps.iter().map(|step| {
+                                    let (glyph, tint) = match step.status {
+                                        PlanStepStatus::Done => ("check", p.success),
+                                        PlanStepStatus::InProgress => ("loader-circle", p.fg),
+                                        PlanStepStatus::Skipped => ("ban", p.subtle),
+                                        PlanStepStatus::Pending => ("clock", p.subtle),
+                                    };
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .text_size(px(text::SMALL))
+                                        .child(icon(glyph, 13., tint))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_color(if step.status == PlanStepStatus::InProgress {
+                                                    p.fg
+                                                } else if step.status == PlanStepStatus::Done {
+                                                    p.muted
+                                                } else {
+                                                    p.subtle
+                                                })
+                                                .child(step.title.clone()),
+                                        )
+                                        .when_some(step.note.clone(), |row, note| {
+                                            row.child(
+                                                div()
+                                                    .max_w(px(180.))
+                                                    .truncate()
+                                                    .text_size(px(11.))
+                                                    .text_color(p.subtle)
+                                                    .child(note),
+                                            )
+                                        })
+                                })),
+                        )
+                    }),
+            );
+        }
         let len = session.permissions.len();
         if let Some(approval) = session.permissions.get(session.pager.page(len)) {
             dock = dock.child(self.approval_card(approval, session.pager.label(len), cx));
+        } else if let Some(pending) = &session.pending_setting_approval {
+            let prop = &pending.proposal;
+            dock = dock.child(
+                div()
+                    .id("dock-setting-approval")
+                    .w_full()
+                    .p(px(12.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .rounded(px(radius::CARD))
+                    .bg(p.raised)
+                    .border_1()
+                    .border_color(p.border)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(icon("settings", 15., p.fg))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_size(px(text::UI))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.fg)
+                                    .child(format!("Approve setting change: {}", prop.key)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .p(px(8.))
+                            .rounded(px(6.))
+                            .bg(p.surface)
+                            .font_family(theme::MONO)
+                            .text_size(px(12.))
+                            .text_color(p.muted)
+                            .child(prop.summary.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .id("setting-deny")
+                                    .h(px(28.))
+                                    .px(px(12.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(radius::CHIP))
+                                    .text_size(px(text::SMALL))
+                                    .text_color(p.danger)
+                                    .hover(|b| b.bg(p.hover))
+                                    .cursor_pointer()
+                                    .child("Deny")
+                                    .on_click(cx.listener(move |shell, _, _, cx| {
+                                        shell.answer_pending_setting(active_idx, false, cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("setting-approve")
+                                    .h(px(28.))
+                                    .px(px(12.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(radius::CHIP))
+                                    .bg(p.fg)
+                                    .text_size(px(text::SMALL))
+                                    .text_color(p.surface)
+                                    .hover(|b| b.opacity(0.88))
+                                    .cursor_pointer()
+                                    .child("Approve")
+                                    .on_click(cx.listener(move |shell, _, _, cx| {
+                                        shell.answer_pending_setting(active_idx, true, cx);
+                                    })),
+                            ),
+                    ),
+            );
+        } else if let Some(ask) = &session.pending_ask {
+            let sid = session.id;
+            dock = dock.child(
+                div()
+                    .id("dock-ask-user")
+                    .w_full()
+                    .p(px(12.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .rounded(px(radius::CARD))
+                    .bg(p.raised)
+                    .border_1()
+                    .border_color(p.border)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(icon("message-square", 15., p.fg))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_size(px(text::UI))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.fg)
+                                    .child(ask.question.clone()),
+                            ),
+                    )
+                    .when(!ask.options.is_empty(), |card| {
+                        card.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(6.))
+                                .children(ask.options.iter().enumerate().map(|(oi, opt)| {
+                                    let chosen = opt.clone();
+                                    div()
+                                        .id(("ask-option", oi))
+                                        .h(px(28.))
+                                        .px(px(10.))
+                                        .flex()
+                                        .items_center()
+                                        .rounded(px(radius::CHIP))
+                                        .bg(p.surface)
+                                        .border_1()
+                                        .border_color(p.border)
+                                        .text_size(px(text::SMALL))
+                                        .text_color(p.fg)
+                                        .hover(|b| b.bg(p.hover))
+                                        .cursor_pointer()
+                                        .child(opt.clone())
+                                        .on_click(cx.listener(move |shell, _, _, cx| {
+                                            shell.answer_pending_ask(active_idx, Ok(chosen.clone()), cx);
+                                        }))
+                                })),
+                        )
+                    })
+                    .when(ask.allow_free_text, |card| {
+                        card.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .px(px(10.))
+                                        .py(px(6.))
+                                        .rounded(px(radius::CHIP))
+                                        .bg(p.surface)
+                                        .border_1()
+                                        .border_color(p.border)
+                                        .child(ask.input.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .id("ask-send")
+                                        .h(px(30.))
+                                        .px(px(12.))
+                                        .flex()
+                                        .items_center()
+                                        .rounded(px(radius::CHIP))
+                                        .bg(p.fg)
+                                        .text_size(px(text::SMALL))
+                                        .text_color(p.surface)
+                                        .hover(|b| b.opacity(0.88))
+                                        .cursor_pointer()
+                                        .child("Send")
+                                        .on_click(cx.listener(move |shell, _, _, cx| {
+                                            shell.submit_pending_ask_text(sid, cx);
+                                        })),
+                                ),
+                        )
+                    }),
+            );
+        }
+        if let Some((applied, _)) = self
+            .setting_toast
+            .as_ref()
+            .filter(|(_, at)| at.elapsed() < Duration::from_secs(10))
+        {
+            dock = dock.child(
+                div()
+                    .id("setting-undo-toast")
+                    .w_full()
+                    .h(px(32.))
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .rounded(px(radius::ROW))
+                    .bg(p.raised)
+                    .border_1()
+                    .border_color(p.border)
+                    .text_size(px(text::SMALL))
+                    .child(icon("check", 13., p.fg))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(p.fg)
+                            .child(format!("Setting updated · {}", applied.key)),
+                    )
+                    .child(
+                        div()
+                            .id("setting-undo-btn")
+                            .h(px(22.))
+                            .px(px(8.))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .rounded(px(6.))
+                            .bg(p.surface)
+                            .border_1()
+                            .border_color(p.border)
+                            .text_size(px(11.5))
+                            .text_color(p.fg)
+                            .hover(|b| b.bg(p.hover))
+                            .cursor_pointer()
+                            .child(icon("undo", 11., p.muted))
+                            .child("Undo")
+                            .on_click(cx.listener(|shell, _, _, cx| shell.undo_setting(cx))),
+                    )
+                    .child(
+                        div()
+                            .id("setting-undo-x")
+                            .size(px(20.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(5.))
+                            .hover(|b| b.bg(p.hover))
+                            .cursor_pointer()
+                            .child(icon("x", 11., p.subtle))
+                            .on_click(cx.listener(|shell, _, _, cx| {
+                                shell.setting_toast = None;
+                                cx.notify();
+                            })),
+                    ),
+            );
         }
         if busy {
             let turn = session.conversation.turns.last();
@@ -6107,6 +7083,10 @@ impl Shell {
                 "Stopping…".to_owned()
             } else if len > 0 {
                 if len == 1 { "Waiting for your approval".to_owned() } else { format!("{len} approvals waiting") }
+            } else if session.pending_ask.is_some() {
+                "Waiting for your answer".to_owned()
+            } else if session.pending_setting_approval.is_some() {
+                "Waiting for setting approval".to_owned()
             } else {
                 capitalize(session.conversation.activity())
             };
@@ -6317,7 +7297,7 @@ impl Shell {
                                         .rounded(px(6.))
                                         .hover(|b| b.bg(p.hover))
                                         .cursor_pointer()
-                                        .child(icon("arrow-left", 12., p.muted))
+                                        .child(icon("chevron-left", 13., p.muted))
                                         .on_click(cx.listener(|shell, _, _, cx| {
                                             let session = &mut shell.sessions[shell.active];
                                             let len = session.permissions.len();
@@ -6366,7 +7346,7 @@ impl Shell {
                             .rounded(px(radius::CHIP))
                             .text_size(px(text::UI))
                             .map(|b| match button.tone {
-                                approval::Tone::Primary => b.bg(p.accent).text_color(p.on_accent).hover(|b| b.opacity(0.88)),
+                                approval::Tone::Primary => b.bg(p.fg).text_color(p.surface).hover(|b| b.opacity(0.88)),
                                 approval::Tone::Plain => b.bg(p.card).text_color(p.fg).hover(|b| b.bg(p.hover)),
                                 approval::Tone::Deny => b.text_color(p.danger).hover(|b| b.bg(p.hover)),
                             })
@@ -9799,6 +10779,10 @@ impl Focusable for Shell {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.last_system_dark = matches!(
+            window.appearance(),
+            WindowAppearance::Dark | WindowAppearance::VibrantDark
+        );
         if !self.pending_engine_sessions.is_empty() {
             let pending = std::mem::take(&mut self.pending_engine_sessions);
             for hist in pending {
@@ -10103,6 +11087,16 @@ fn active_turn_index(turn_count: usize, following_tail: bool, scroll_top_ix: usi
         Some(turn_count - 1)
     } else {
         Some(scroll_top_ix.min(turn_count - 1))
+    }
+}
+
+fn mode_icon(mode: ModeEnvelope) -> &'static str {
+    match mode {
+        ModeEnvelope::Code => "code",
+        ModeEnvelope::Plan => "list-checks",
+        ModeEnvelope::Architect => "layers",
+        ModeEnvelope::Debug => "wrench",
+        ModeEnvelope::Ask => "message-square",
     }
 }
 
