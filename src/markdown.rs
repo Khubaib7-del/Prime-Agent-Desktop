@@ -34,7 +34,7 @@ fn runs_el(p: Palette, id: SharedString, runs: &[Inline]) -> AnyElement {
                     ..HighlightStyle::default()
                 },
                 RunStyle::Code => HighlightStyle {
-                    background_color: Some(p.raised),
+                    background_color: Some(p.code_inline_bg),
                     ..HighlightStyle::default()
                 },
                 RunStyle::Link => HighlightStyle {
@@ -208,27 +208,101 @@ fn block_el(
                 .into_any_element()
         }
         Block::Rule => div().my(px(4.)).h(px(1.)).bg(p.hairline).into_any_element(),
-        Block::Table(head, rows) => div()
-            .flex()
-            .flex_col()
-            .rounded(px(radius::ROW))
-            .border_1()
-            .border_color(p.border)
-            .text_size(px(text::UI))
-            .child(
-                div()
-                    .flex()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .children(head.iter().map(|cell| div().flex_1().px(px(10.)).py(px(6.)).child(cell.clone()))),
-            )
-            .children(rows.iter().map(|row| {
-                div()
-                    .flex()
-                    .border_t_1()
-                    .border_color(p.hairline)
-                    .children(row.iter().map(|cell| div().flex_1().px(px(10.)).py(px(6.)).child(cell.clone())))
-            }))
-            .into_any_element(),
+        Block::Table(head, rows) => {
+            let table_key = format!("tbl-copy-{key}-{k}");
+            let copy_feedback = actions.and_then(|a| (a.feedback_label)(&table_key));
+            let on_copy_cb = actions.map(|a| Rc::clone(&a.on_copy));
+            let copy_label = copy_feedback.as_deref().unwrap_or("Copy");
+            let copy_icon = if copy_feedback.is_some() { "check" } else { "copy" };
+            let copy_fg = if copy_feedback.is_some() { p.fg } else { p.subtle };
+            let md = crate::strip::format_markdown_table(&crate::strip::PastedTable {
+                headers: head.clone(),
+                rows: rows.clone(),
+                raw: String::new(),
+            });
+            div()
+                .flex()
+                .flex_col()
+                .rounded(px(radius::ROW))
+                .overflow_hidden()
+                .border_1()
+                .border_color(p.border)
+                .bg(p.surface)
+                .text_size(px(text::UI))
+                .child(
+                    div()
+                        .h(px(28.))
+                        .pl(px(10.))
+                        .pr(px(6.))
+                        .bg(p.raised)
+                        .border_b_1()
+                        .border_color(p.hairline)
+                        .flex()
+                        .items_center()
+                        .text_size(px(text::FOOTNOTE))
+                        .text_color(p.subtle)
+                        .child(div().flex_1().child(format!("table · {}×{}", rows.len(), head.len())))
+                        .child(
+                            div()
+                                .id(ElementId::Name(id("tbl-copy")))
+                                .h(px(22.))
+                                .px(px(6.))
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .rounded(px(5.))
+                                .text_color(copy_fg)
+                                .hover(|b| b.bg(p.hover).text_color(p.fg))
+                                .cursor_pointer()
+                                .child(icon(copy_icon, 12., copy_fg))
+                                .child(copy_label.to_owned())
+                                .on_click(move |_, _, cx| {
+                                    if let Some(cb) = &on_copy_cb {
+                                        cb(table_key.clone(), md.clone(), cx);
+                                    } else {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(md.clone()));
+                                    }
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .bg(p.raised)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .children(head.iter().enumerate().map(|(c, cell)| {
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .px(px(10.))
+                                .py(px(6.))
+                                .child(runs_el(
+                                    p,
+                                    format!("{key}-{k}-th-{c}").into(),
+                                    &prime_ui_core::chat::markdown::inline(cell),
+                                ))
+                        })),
+                )
+                .children(rows.iter().enumerate().map(|(r, row)| {
+                    div()
+                        .flex()
+                        .border_t_1()
+                        .border_color(p.hairline)
+                        .children(row.iter().enumerate().map(|(c, cell)| {
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .px(px(10.))
+                                .py(px(6.))
+                                .child(runs_el(
+                                    p,
+                                    format!("{key}-{k}-td-{r}-{c}").into(),
+                                    &prime_ui_core::chat::markdown::inline(cell),
+                                ))
+                        }))
+                }))
+                .into_any_element()
+        }
     }
 }
 

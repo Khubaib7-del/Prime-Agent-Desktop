@@ -30,11 +30,18 @@ use prime_ui_core::{
 use prime_ui::{ImeEvent, ImeInput, ShimmerText, TimerText, ToolCallRowEl};
 
 use crate::{
-    acp::{self, AcpEvent, SessionHandle},
+    acp::{self, AcpEvent, ClientOptions, SessionHandle, StopReason},
+    app_mcp::{
+        AppMcpConfig, AppMcpEvent, AppMcpServer, ModeEnvelope, PermissionMode, PlanState,
+        PlanStep, PlanStepStatus, WorkspaceSnapshot,
+    },
     approval::{self, Approval, Pager},
     assets::{icon, prime_mark},
     caption,
-    checkpoints::{self, CheckpointId, CheckpointLabel, DiffHunk, Phase as CpPhase, ShadowStore, UndoResult},
+    checkpoints::{
+        self, CheckpointId, CheckpointLabel, DiffHunk, FileChange, Phase as CpPhase, ShadowStore,
+        UndoResult,
+    },
     clock,
     config::{Pickers, split_provider},
     context_info::{self, Ledger},
@@ -57,6 +64,7 @@ use crate::{
     session::History,
     session_merge::{EngineSessionEntry, LocalSessionEntry, SessionOrigin, merge_sessions},
     settings::{self, Page, SettingsEvent, SettingsView},
+    settings_store::{AppliedSetting, SensitiveProposal},
     splash, stream, strip,
     subagents::{EntryKind, Phase, Subagent},
     theme::{self, Palette, radius, text},
@@ -182,8 +190,41 @@ struct CtxMenu {
 enum Menu {
     Model,
     Plus,
+    Mode,
+    Permission,
     /// The right pane's `+` (open a tab, pin "Commonly used" ones).
     Tabs,
+    /// The centered `+` when the right pane has no open tabs.
+    EmptyTabs,
+}
+
+struct PendingAsk {
+    question: String,
+    options: Vec<String>,
+    allow_free_text: bool,
+    reply: Option<std::sync::mpsc::SyncSender<Result<String, String>>>,
+    input: Entity<ImeInput>,
+}
+
+impl Drop for PendingAsk {
+    fn drop(&mut self) {
+        if let Some(reply) = self.reply.take() {
+            let _ = reply.send(Err("Question cancelled.".into()));
+        }
+    }
+}
+
+struct PendingSettingApproval {
+    proposal: SensitiveProposal,
+    reply: Option<std::sync::mpsc::SyncSender<bool>>,
+}
+
+impl Drop for PendingSettingApproval {
+    fn drop(&mut self) {
+        if let Some(reply) = self.reply.take() {
+            let _ = reply.send(false);
+        }
+    }
 }
 
 /// A right-pane tab being dragged to a new place in the strip.
@@ -314,22 +355,32 @@ pub struct Shell {
     updater: Entity<Updater>,
     /// Settings' opening and closing, and the sidebar gear's quarter turn.
     settings_reveal: Reveal,
+    pending_settings_apply: bool,
     gear: Reveal,
-    /// The gliding highlights (src/glide.rs): composer `+` menu, model picker, sidebar,
+    sidebar_scroll: ScrollHandle,
+    context_scroll: ScrollHandle,
+    /// The gliding highlights (src/glide.rs): composer `+` menu, model picker, mode/permission menus, sidebar,
     /// context menu and its submenu.
     glide_plus: Glide,
     glide_model: Glide,
+    glide_mode: Glide,
+    glide_perm: Glide,
     glide_sidebar: Glide,
     glide_ctx: Glide,
     glide_sub: Glide,
+    /// First-party loopback App MCP server & active setting Undo toast.
+    app_mcp: Option<AppMcpServer>,
+    setting_toast: Option<(AppliedSetting, Instant)>,
+    last_system_dark: bool,
     /// The effort selector: the thumb's slide, a press or drag in progress, and where the track
     /// starts (window x).
     effort_slide: RefCell<Tween>,
     effort_drag: Option<effort::Drag>,
     effort_track_x: Rc<Cell<f32>>,
-    /// The sidebar's context menu, where its submenu was painted, and the menu a press last
-    /// closed (so the ⋯ press that closed it does not reopen it).
+    /// The sidebar's context menu, its reveal animation, where its submenu was painted, and the menu
+    /// a press last closed (so the ⋯ press that closed it does not reopen it).
     ctx: Option<CtxMenu>,
+    ctx_reveal: Reveal,
     ctx_sub_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     ctx_closed: Option<(CtxTarget, Instant)>,
     /// The thread being renamed inline, and its field.
@@ -337,8 +388,9 @@ pub struct Shell {
     rename_input: Entity<ImeInput>,
     /// Short-lived action confirmation labels (`"Copied"`, `"Saved"`), automatically cleared after 2 s.
     action_feedback: HashMap<String, (String, Instant)>,
-    /// Turn whose assistant overflow `⋯` action menu is currently open.
+    /// Turn whose assistant overflow `⋯` action menu is currently open, and debounce for trigger click.
     open_turn_menu: Option<usize>,
+    turn_menu_closed: Option<(usize, Instant)>,
     /// The sidebar's Archived section is open.
     archived_open: bool,
 }
@@ -363,6 +415,8 @@ struct Session {
     draft_input: Entity<PromptInput>,
     sent: Vec<String>,
     recall: Option<usize>,
+    recall_draft: Option<String>,
+    pasted: Vec<strip::PastedItem>,
     attachments: Vec<Attachment>,
     attaching: bool,
     /// Files and folders picked from the `@` popover (sent while their chip is in the draft).
@@ -384,6 +438,15 @@ struct Session {
     /// Pending `session/request_permission` requests, oldest first, and which one the card shows.
     permissions: Vec<Approval>,
     pager: Pager,
+    /// Composer execution mode envelope and permission gating policy.
+    mode: ModeEnvelope,
+    permission_mode: PermissionMode,
+    /// Structured plan steps from `plan_set`/`plan_update_step` or ACP `plan` frames.
+    plan: Option<PlanState>,
+    plan_collapsed: bool,
+    /// Active `ask_user` / sensitive-setting App MCP prompts waiting in the dock.
+    pending_ask: Option<PendingAsk>,
+    pending_setting_approval: Option<PendingSettingApproval>,
     /// What Prime Agent reported about the context window (src/context_info.rs).
     ledger: Ledger,
     /// The current model's context window from its provider's model list, when stated.
@@ -497,6 +560,12 @@ impl Session {
                 window.refresh();
             }
         });
+        let permission_mode = history
+            .permission_mode
+            .as_deref()
+            .or_else(|| pickers.permission_mode().map(|o| o.current.as_str()))
+            .and_then(PermissionMode::parse)
+            .unwrap_or_default();
         Self {
             id,
             history,
@@ -515,6 +584,8 @@ impl Session {
             draft_input,
             sent,
             recall: None,
+            recall_draft: None,
+            pasted: Vec::new(),
             attachments: Vec::new(),
             attaching: false,
             mentions: Vec::new(),
@@ -529,6 +600,12 @@ impl Session {
             status: None,
             permissions: Vec::new(),
             pager: Pager::default(),
+            mode: ModeEnvelope::Code,
+            permission_mode,
+            plan: None,
+            plan_collapsed: false,
+            pending_ask: None,
+            pending_setting_approval: None,
             ledger,
             window: context_window,
             replay: None,
@@ -560,10 +637,24 @@ impl Session {
     }
 }
 
+enum PartialRevertOutcome {
+    Applied {
+        before_undo: CheckpointId,
+        new_after: CheckpointId,
+        remaining_files: Vec<FileChange>,
+        updated_patch: Option<Result<String, String>>,
+    },
+    Conflicts(Vec<String>),
+}
+
 impl Shell {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let prefs = Prefs::load();
         motion::set_user_reduced(prefs.reduce_motion);
+        let last_system_dark = matches!(
+            window.appearance(),
+            WindowAppearance::Dark | WindowAppearance::VibrantDark
+        );
         let palette = palette_for(&prefs, window);
         // "System" follows Windows' app mode while the app runs.
         cx.observe_window_appearance(window, |shell, window, cx| {
@@ -628,6 +719,15 @@ impl Shell {
             }
         })
         .detach();
+        let (app_mcp, app_mcp_rx) = match AppMcpServer::start(AppMcpConfig::default()) {
+            Ok((srv, rx)) => (Some(srv), Some(rx)),
+            Err(error) => {
+                if storage_error.is_none() {
+                    storage_error = Some(format!("App MCP · {error}"));
+                }
+                (None, None)
+            }
+        };
         let mut shell = Self {
             weak: cx.weak_entity(),
             focus: cx.focus_handle(),
@@ -670,26 +770,54 @@ impl Shell {
             composer_bounds: Rc::default(),
             updater,
             settings_reveal: Reveal::with_durations(motion::reduced(), SETTINGS_OPEN, SETTINGS_CLOSE),
+            pending_settings_apply: false,
             gear: Reveal::with_durations(motion::reduced(), GEAR_IN, GEAR_OUT),
+            sidebar_scroll: ScrollHandle::new(),
+            context_scroll: ScrollHandle::new(),
             glide_plus: Glide::new(),
             glide_model: Glide::new(),
+            glide_mode: Glide::new(),
+            glide_perm: Glide::new(),
             glide_sidebar: Glide::new(),
             glide_ctx: Glide::new(),
             glide_sub: Glide::new(),
+            app_mcp,
+            setting_toast: None,
+            last_system_dark,
             effort_slide: RefCell::new(Tween::new(Duration::from_millis(180), Curve::Spring)),
             effort_drag: None,
             effort_track_x: Rc::default(),
             ctx: None,
+            ctx_reveal: Reveal::with_durations(
+                motion::reduced(),
+                Duration::from_millis(140),
+                Duration::from_millis(100),
+            ),
             ctx_sub_bounds: Rc::default(),
             ctx_closed: None,
             renaming: None,
             rename_input,
             action_feedback: HashMap::new(),
             open_turn_menu: None,
+            turn_menu_closed: None,
             archived_open,
         };
         if let Some(problem) = providers::sync_at_launch(secret::store()) {
             shell.storage_error = Some(format!("Providers · {problem}"));
+        }
+        shell.sync_app_mcp();
+        if let Some(rx) = app_mcp_rx {
+            cx.spawn(async move |shell, cx| {
+                while let Ok(ev) = rx.recv().await {
+                    let ok = shell.update(cx, |shell, cx| {
+                        shell.handle_app_mcp_event(ev, cx);
+                    });
+                    if ok.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
         }
         match replay {
             Some(path) => shell.start_replay(active, PathBuf::from(path), cx),
@@ -963,6 +1091,15 @@ impl Shell {
     /// Starts Prime Agent for a session that has none. New sessions connect at once so the model
     /// and effort pickers come from the agent's own `session/new` options.
     fn connect(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
+        let mcp_servers = self
+            .app_mcp
+            .as_ref()
+            .map(|srv| vec![srv.spec()])
+            .unwrap_or_default();
+        let options = ClientOptions {
+            mcp_servers,
+            ..ClientOptions::default()
+        };
         let session = &mut self.sessions[index];
         if session.origin == SessionOrigin::LocalOnly || session.replay.is_some() {
             return false;
@@ -973,10 +1110,11 @@ impl Shell {
         session.connection_gen += 1;
         let sid = session.id;
         let conn_gen = session.connection_gen;
-        match SessionHandle::start(
+        match SessionHandle::start_with_options(
             session.history.workspace.clone(),
             session.history.resume.clone(),
             providers::agent_env(secret::store()),
+            options,
         ) {
             Ok((agent, events)) => {
                 session.agent = Some(agent);
@@ -1139,20 +1277,103 @@ impl Shell {
         let mut save_after = false;
         let mut trigger_sync = false;
         let draft_now = self.sessions[index].draft_input.read(cx).text().to_owned();
+        let mut sync_mcp_after = false;
         let session = &mut self.sessions[index];
         let event = match event {
             AcpEvent::PermissionRequest(permission) if !session.conversation.stopping => {
+                let kind_str = match permission.kind {
+                    approval::ApprovalKind::Command | approval::ApprovalKind::Python => "execute",
+                    approval::ApprovalKind::Edit => "edit",
+                    approval::ApprovalKind::Delete => "delete",
+                    approval::ApprovalKind::Move => "move",
+                    approval::ApprovalKind::Read => "read",
+                    approval::ApprovalKind::Fetch => "fetch",
+                    approval::ApprovalKind::Search => "search",
+                    approval::ApprovalKind::Other => "other",
+                };
+                if session.replay.is_none()
+                    && let Some(approve) = session.permission_mode.auto_decision_for_acp_kind(kind_str)
+                    && let Some(agent) = &session.agent
+                {
+                    let opt_id = if approve {
+                        permission
+                            .options
+                            .iter()
+                            .find(|o| {
+                                matches!(
+                                    o.choice,
+                                    Some(approval::Choice::AllowOnce | approval::Choice::AllowAlways)
+                                )
+                            })
+                            .or_else(|| permission.options.first())
+                            .map(|o| o.id.clone())
+                    } else {
+                        permission
+                            .options
+                            .iter()
+                            .find(|o| {
+                                matches!(
+                                    o.choice,
+                                    Some(approval::Choice::RejectOnce | approval::Choice::RejectAlways)
+                                )
+                            })
+                            .map(|o| o.id.clone())
+                    };
+                    if agent.answer_permission(permission.id.clone(), opt_id) {
+                        cx.notify();
+                        return;
+                    }
+                }
                 session.permissions.push(permission);
                 cx.notify();
                 return;
             }
             AcpEvent::PermissionRequest(_) => return,
+            AcpEvent::Plan(entries) => {
+                let steps: Vec<PlanStep> = entries
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(i, v)| {
+                        let title = v["content"]
+                            .as_str()
+                            .or_else(|| v["title"].as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())?
+                            .to_owned();
+                        let status = v["status"]
+                            .as_str()
+                            .and_then(PlanStepStatus::parse)
+                            .unwrap_or(PlanStepStatus::Pending);
+                        let note = v["activeForm"]
+                            .as_str()
+                            .or_else(|| v["note"].as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                        Some(PlanStep {
+                            id: v["id"]
+                                .as_str()
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| format!("step-{}", i + 1)),
+                            title,
+                            status,
+                            note,
+                        })
+                    })
+                    .collect();
+                if !steps.is_empty() {
+                    session.plan = Some(PlanState { title: None, steps });
+                }
+                cx.notify();
+                return;
+            }
             AcpEvent::SessionReady {
                 session_id,
                 config,
                 replaying,
             } => {
                 session.history.resume = Some(session_id.clone());
+                sync_mcp_after = index == self.active;
                 session.connection = Connection::Ready;
                 session.status = None;
                 session.pickers.options = config;
@@ -1223,7 +1444,7 @@ impl Shell {
                 return;
             }
             AcpEvent::Usage(usage) => {
-                session.ledger.usage = Some(usage);
+                session.ledger.record_usage(usage);
                 let persist = session.history.should_persist(&session.conversation.turns, &draft_now);
                 if persist {
                     self.save_session(index, cx);
@@ -1300,6 +1521,8 @@ impl Shell {
         if was_busy && !session.conversation.busy {
             session.permissions.clear();
             session.pager = Pager::default();
+            session.pending_ask = None;
+            session.pending_setting_approval = None;
             if index != self.active && session.replay.is_none() {
                 session.history.meta.set_unread(true);
             }
@@ -1320,6 +1543,9 @@ impl Shell {
         }
         if trigger_sync {
             self.sync_workspace_sessions(index, cx);
+        }
+        if sync_mcp_after {
+            self.sync_app_mcp();
         }
         cx.notify();
     }
@@ -1351,6 +1577,7 @@ impl Shell {
         }
         // The pane follows the session: its tabs, open or closed, normal or wide.
         self.sync_pane(true, cx);
+        self.sync_app_mcp();
         self.save_prefs();
         cx.notify();
     }
@@ -1405,9 +1632,14 @@ impl Shell {
                         (read.caret(), read.text().to_owned())
                     };
                     let session = &mut self.sessions[index];
-                    // Prune mentions whose chip text was removed so deleted chips aren't resent.
+                    // Prune mentions whose word-boundary chip token was removed or altered.
                     let before_len = session.mentions.len();
-                    session.mentions.retain(|m| text.contains(&m.token()));
+                    let tokens: Vec<String> = session.mentions.iter().map(Mention::token).collect();
+                    let valid_ranges = mention::ranges(&text, &tokens);
+                    session.mentions.retain(|m| {
+                        let tok = m.token();
+                        valid_ranges.iter().any(|r| text.get(r.clone()) == Some(tok.as_str()))
+                    });
                     if session.mentions.len() != before_len {
                         let chips: Vec<String> = session.mentions.iter().map(Mention::token).collect();
                         let input_clone = input.clone();
@@ -1426,6 +1658,64 @@ impl Shell {
                 }
                 cx.notify()
             }
+            PromptEvent::Paste if index == self.active => {
+                if self.sessions[index].conversation.busy || self.sessions[index].replay.is_some() {
+                    return;
+                }
+                let Some(item) = cx.read_from_clipboard() else {
+                    return;
+                };
+                let mut paths = Vec::new();
+                let mut pasted_image = None;
+                for entry in item.entries() {
+                    match entry {
+                        gpui::ClipboardEntry::ExternalPaths(ext) => {
+                            paths.extend(ext.paths().iter().cloned());
+                        }
+                        gpui::ClipboardEntry::Image(img) if pasted_image.is_none() => {
+                            pasted_image = Some(img.clone());
+                        }
+                        _ => {}
+                    }
+                }
+                if !paths.is_empty() {
+                    self.attach_paths(paths, cx);
+                    return;
+                }
+                if let Some(img) = pasted_image {
+                    let session = &mut self.sessions[index];
+                    if session.attachments.len() >= MAX_ATTACHMENTS {
+                        session.status = Some(format!(
+                            "Each prompt can include up to {MAX_ATTACHMENTS} files."
+                        ));
+                    } else {
+                        let name = format!("clipboard-{}.{}", img.id, img.format.extension());
+                        match Attachment::from_image_bytes(name, img.bytes) {
+                            Ok(att) => {
+                                session.status = None;
+                                session.attachments.push(att);
+                            }
+                            Err(err) => session.status = Some(err),
+                        }
+                    }
+                    cx.notify();
+                    return;
+                }
+                if let Some(raw_text) = item.text() {
+                    let normalized = raw_text.replace("\r\n", "\n").replace('\r', "\n");
+                    if let Some(table) = strip::parse_table(&normalized) {
+                        self.sessions[index].pasted.push(strip::PastedItem::Table(table));
+                        cx.notify();
+                    } else if let Some(large) = strip::classify_large_paste(&normalized) {
+                        self.sessions[index].pasted.push(large);
+                        cx.notify();
+                    } else {
+                        let input_clone = input.clone();
+                        input_clone.update(cx, |editor, cx| editor.insert(&normalized, window, cx));
+                    }
+                }
+            }
+            PromptEvent::Paste => {}
             PromptEvent::Popup(key) if index == self.active => self.mention_key(*key, window, cx),
             PromptEvent::Popup(_) => {}
             PromptEvent::RecallPrevious | PromptEvent::RecallNext if index == self.active => {
@@ -1439,6 +1729,9 @@ impl Shell {
                 if !current.trim().is_empty() && session.recall.is_none() {
                     return;
                 }
+                if session.recall.is_none() && previous {
+                    session.recall_draft = Some(current);
+                }
                 let last = session.sent.len() - 1;
                 let next = match (session.recall, previous) {
                     (None, true) => Some(last),
@@ -1448,7 +1741,10 @@ impl Shell {
                     (Some(_), false) => None,
                 };
                 session.recall = next;
-                let text = next.map(|i| session.sent[i].clone()).unwrap_or_default();
+                let text = match next {
+                    Some(i) => session.sent[i].clone(),
+                    None => session.recall_draft.take().unwrap_or_default(),
+                };
                 let input_clone = input.clone();
                 input_clone.update(cx, |editor, cx| editor.set_text(&text, cx));
             }
@@ -1468,15 +1764,13 @@ impl Shell {
         false
     }
 
-    fn toggle_tool_expanded(&mut self, turn: usize, index: usize, cx: &mut Context<Self>) {
+    fn toggle_tool_expanded(&mut self, is_prior: bool, turn: usize, index: usize, cx: &mut Context<Self>) {
         let session = &mut self.sessions[self.active];
-        if let Some(Step::Tool(tool)) = session
-            .conversation
-            .turns
-            .get_mut(turn)
-            .and_then(|t| t.steps.get_mut(index))
-        {
-            tool.expanded = !tool.expanded;
+        if let Some(t) = session.conversation.turns.get_mut(turn) {
+            let steps = if is_prior { &mut t.prior_steps } else { &mut t.steps };
+            if let Some(Step::Tool(tool)) = steps.get_mut(index) {
+                tool.expanded = !tool.expanded;
+            }
         }
         self.remeasure(turn);
         cx.notify();
@@ -1502,16 +1796,23 @@ impl Shell {
         session.list.set_follow_mode(FollowMode::Tail);
         session.sent.push(prompt);
         session.recall = None;
-        self.begin_turn_checkpoint(index, turns, cx);
-        let session = &mut self.sessions[index];
-        let ok = if session
-            .agent
-            .as_ref()
-            .is_some_and(|agent| agent.prompt(content))
-        {
-            session.status = None;
-            true
-        } else {
+        let ok = self.dispatch_after_checkpoint(index, turns, content, cx);
+        self.save_session(index, cx);
+        self.save_prefs();
+        ok
+    }
+
+    fn dispatch_after_checkpoint(
+        &mut self,
+        index: usize,
+        turn_index: usize,
+        content: Vec<serde_json::Value>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(session) = self.sessions.get_mut(index) else {
+            return false;
+        };
+        if session.agent.is_none() {
             self.agent_event(
                 index,
                 AcpEvent::Disconnected {
@@ -1520,11 +1821,92 @@ impl Shell {
                 },
                 cx,
             );
-            false
-        };
-        self.save_session(index, cx);
-        self.save_prefs();
-        ok
+            return false;
+        }
+        // Replay and local-only sessions do not take shadow-Git snapshots; send synchronously.
+        if session.replay.is_some() || session.origin == SessionOrigin::LocalOnly {
+            let ok = session
+                .agent
+                .as_ref()
+                .is_some_and(|agent| agent.prompt(content));
+            if ok {
+                session.status = None;
+            } else {
+                self.agent_event(
+                    index,
+                    AcpEvent::Disconnected {
+                        message: "Prime Agent disconnected.".into(),
+                        stderr_tail: None,
+                    },
+                    cx,
+                );
+            }
+            return ok;
+        }
+        // Freehand-style pre-turn `tools_gate`: complete the `TurnStart` shadow snapshot BEFORE
+        // sending `session/prompt` so fast initial file writes are always captured cleanly.
+        let sid = session.id;
+        let conn_gen = session.connection_gen;
+        let workspace = session.history.workspace.clone();
+        let session_id = session.history.key.clone();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        session.pending_turn_cp = Some((turn_index, rx));
+        session.status = None;
+        cx.spawn(async move |shell, cx| {
+            let cp = cx
+                .background_executor()
+                .spawn(async move {
+                    let store = ShadowStore::open(workspace);
+                    store
+                        .snapshot(CheckpointLabel {
+                            session_id,
+                            turn: turn_index as u32,
+                            phase: CpPhase::TurnStart,
+                        })
+                        .ok()
+                })
+                .await;
+            let _ = tx.send(cp);
+            let _ = shell.update(cx, |shell, cx| {
+                let Some(idx) = shell.index_of(sid) else {
+                    return;
+                };
+                if shell.sessions[idx].connection_gen != conn_gen
+                    || !shell.sessions[idx].conversation.busy
+                    || shell.sessions[idx].conversation.turns.len() <= turn_index
+                {
+                    shell.sessions[idx].pending_turn_cp = None;
+                    return;
+                }
+                if shell.sessions[idx].conversation.stopping {
+                    shell.sessions[idx].pending_turn_cp = None;
+                    shell.agent_event(
+                        idx,
+                        AcpEvent::TurnEnded {
+                            stop_reason: StopReason::Cancelled,
+                        },
+                        cx,
+                    );
+                    return;
+                }
+                let ok = shell.sessions[idx]
+                    .agent
+                    .as_ref()
+                    .is_some_and(|agent| agent.prompt(content));
+                if !ok {
+                    shell.agent_event(
+                        idx,
+                        AcpEvent::Disconnected {
+                            message: "Prime Agent disconnected.".into(),
+                            stderr_tail: None,
+                        },
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+        true
     }
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1537,19 +1919,40 @@ impl Shell {
         {
             return;
         }
-        let prompt = self.sessions[index].draft_input.read(cx).text().to_owned();
+        let raw_prompt = self.sessions[index].draft_input.read(cx).text().to_owned();
         let session = &self.sessions[index];
-        if prompt.trim().is_empty() && session.attachments.is_empty() {
+        if raw_prompt.trim().is_empty() && session.attachments.is_empty() && session.pasted.is_empty() {
             return;
         }
+        let prompt = if session.pasted.is_empty() {
+            raw_prompt
+        } else {
+            let mut blocks = Vec::new();
+            for item in &session.pasted {
+                match item {
+                    strip::PastedItem::Table(t) => blocks.push(strip::format_markdown_table(t)),
+                    strip::PastedItem::LargeText { raw, .. } => blocks.push(raw.clone()),
+                }
+            }
+            let pasted_joined = blocks.join("\n\n");
+            if raw_prompt.trim().is_empty() {
+                pasted_joined
+            } else {
+                format!("{raw_prompt}\n\n{pasted_joined}")
+            }
+        };
         if !self.ensure_connected(index, cx) {
             return;
         }
         let reply = self.sessions[index].reply_to.take();
         let session = &self.sessions[index];
-        let wire_prompt = match &reply {
-            Some(quoted) => crate::export::format_reply_prompt(quoted, &prompt),
+        let body_prompt = match session.mode.prompt_prefix() {
+            Some(prefix) => format!("{prefix}{prompt}"),
             None => prompt.clone(),
+        };
+        let wire_prompt = match &reply {
+            Some(quoted) => crate::export::format_reply_prompt(quoted, &body_prompt),
+            None => body_prompt,
         };
         let mut content = vec![serde_json::json!({"type":"text","text":wire_prompt})];
         content.extend(
@@ -1574,6 +1977,8 @@ impl Shell {
                     last_turn.reply_to = reply;
                 }
                 session.attachments.clear();
+                session.pasted.clear();
+                session.recall_draft = None;
                 session.mentions.clear();
                 session.mention_dismissed = None;
                 session.draft_input.clone()
@@ -1641,7 +2046,23 @@ impl Shell {
     }
 
     fn clear_reply(&mut self, cx: &mut Context<Self>) {
-        self.sessions[self.active].reply_to = None;
+        if self.sessions[self.active].reply_to.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn inline_pasted_item(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let session = &mut self.sessions[self.active];
+        if index >= session.pasted.len() || session.conversation.busy {
+            return;
+        }
+        let item = session.pasted.remove(index);
+        let text = match item {
+            strip::PastedItem::Table(t) => strip::format_markdown_table(&t),
+            strip::PastedItem::LargeText { raw, .. } => raw,
+        };
+        let draft = session.draft_input.clone();
+        draft.update(cx, |editor, cx| editor.insert(&text, window, cx));
         cx.notify();
     }
 
@@ -1757,27 +2178,8 @@ impl Shell {
         session.list.set_follow_mode(FollowMode::Tail);
         session.sent.push(new_prompt);
         session.recall = None;
-        self.begin_turn_checkpoint(index, turn_index, cx);
-        let session = &mut self.sessions[index];
         let content = vec![serde_json::json!({"type":"text","text":wire_prompt})];
-        let ok = if session
-            .agent
-            .as_ref()
-            .is_some_and(|agent| agent.prompt(content))
-        {
-            session.status = None;
-            true
-        } else {
-            self.agent_event(
-                index,
-                AcpEvent::Disconnected {
-                    message: "Prime Agent disconnected.".into(),
-                    stderr_tail: None,
-                },
-                cx,
-            );
-            false
-        };
+        let ok = self.dispatch_after_checkpoint(index, turn_index, content, cx);
         self.save_session(index, cx);
         self.save_prefs();
         cx.notify();
@@ -1896,7 +2298,10 @@ impl Shell {
 
     fn stop(&mut self, cx: &mut Context<Self>) {
         let session = &mut self.sessions[self.active];
+        session.pending_ask = None;
+        session.pending_setting_approval = None;
         if !session.conversation.busy || session.conversation.stopping {
+            cx.notify();
             return;
         }
         if session.replay.is_some() {
@@ -1992,6 +2397,239 @@ impl Shell {
                 );
             }
         }
+    }
+
+    fn sync_app_mcp(&self) {
+        let Some(srv) = &self.app_mcp else { return };
+        let session = self.session();
+        let session_id = session
+            .history
+            .resume
+            .clone()
+            .unwrap_or_else(|| session.id.0.to_string());
+        srv.set_workspace_snapshot(WorkspaceSnapshot {
+            workspace: session.history.workspace.clone(),
+            session_id,
+            mode: session.mode,
+            permission_mode: session.permission_mode,
+        });
+    }
+
+    fn session_index_for_mcp(&self, session_id: &str) -> usize {
+        self.sessions
+            .iter()
+            .position(|s| {
+                !s.deleted
+                    && (s.history.resume.as_deref() == Some(session_id)
+                        || s.id.0.to_string() == session_id)
+            })
+            .unwrap_or(self.active)
+    }
+
+    fn palette_from_system(&self, system_dark: bool) -> Palette {
+        let palette = if self.prefs.theme.is_dark(system_dark) {
+            Palette::dark()
+        } else {
+            Palette::light()
+        };
+        palette.with_accent(self.prefs.accent)
+    }
+
+    fn handle_app_mcp_event(&mut self, event: AppMcpEvent, cx: &mut Context<Self>) {
+        match event {
+            AppMcpEvent::PlanUpdated { session_id, plan } => {
+                let idx = self.session_index_for_mcp(&session_id);
+                if let Some(session) = self.sessions.get_mut(idx) {
+                    session.plan = Some(plan);
+                }
+                cx.notify();
+            }
+            AppMcpEvent::SettingApplied { applied, .. } => {
+                self.apply_setting_value(&applied.key, &applied.new_value, cx);
+                self.setting_toast = Some((applied, Instant::now()));
+                cx.notify();
+            }
+            AppMcpEvent::SettingApprovalRequested {
+                session_id,
+                proposal,
+                reply,
+            } => {
+                let idx = self.session_index_for_mcp(&session_id);
+                if let Some(session) = self.sessions.get_mut(idx) {
+                    session.pending_setting_approval = Some(PendingSettingApproval {
+                        proposal,
+                        reply: Some(reply),
+                    });
+                }
+                cx.notify();
+            }
+            AppMcpEvent::AskUser {
+                session_id,
+                question,
+                options,
+                allow_free_text,
+                reply,
+            } => {
+                let idx = self.session_index_for_mcp(&session_id);
+                let Some(sid) = self.sessions.get(idx).map(|s| s.id) else {
+                    let _ = reply.send(Err("Session unavailable.".into()));
+                    return;
+                };
+                let theme = self.palette.theme;
+                let input = cx.new(|cx| {
+                    let mut ed = ImeInput::new(cx, "Type your answer…");
+                    ed.set_bare(true);
+                    ed.set_theme(theme, cx);
+                    ed
+                });
+                cx.subscribe(&input, move |shell, _, event: &ImeEvent, cx| {
+                    if let ImeEvent::Enter { .. } = event {
+                        shell.submit_pending_ask_text(sid, cx);
+                    }
+                })
+                .detach();
+                if let Some(session) = self.sessions.get_mut(idx) {
+                    session.pending_ask = Some(PendingAsk {
+                        question,
+                        options,
+                        allow_free_text,
+                        reply: Some(reply),
+                        input,
+                    });
+                }
+                cx.notify();
+            }
+            AppMcpEvent::AuditEntry { .. } => {}
+        }
+    }
+
+    fn apply_setting_value(&mut self, key: &str, value: &serde_json::Value, cx: &mut Context<Self>) {
+        match key {
+            "theme" => {
+                if let Some(choice) = value.as_str().and_then(ThemeChoice::parse) {
+                    self.save_theme(choice);
+                    let pal = self.palette_from_system(self.last_system_dark);
+                    self.apply_palette(pal, cx);
+                }
+            }
+            "accent" => {
+                if let Some(raw) = value.as_str()
+                    && let Some(acc) = Accent::ALL.into_iter().find(|a| a.key() == raw)
+                {
+                    self.prefs.accent = acc;
+                    if let Err(error) = self.prefs.save() {
+                        self.storage_error = Some(format!("Preferences · {error}"));
+                    }
+                    let pal = self.palette_from_system(self.last_system_dark);
+                    self.apply_palette(pal, cx);
+                }
+            }
+            "reduce_motion" => {
+                if let Some(on) = value.as_bool() {
+                    self.set_reduce_motion(on, cx);
+                }
+            }
+            "auto_update" => {
+                if let Some(on) = value.as_bool() {
+                    self.set_check_updates(on, cx);
+                }
+            }
+            "mode" => {
+                if let Some(m) = value.as_str().and_then(ModeEnvelope::parse) {
+                    self.set_mode(m, cx);
+                }
+            }
+            "permission_mode" => {
+                if let Some(pm) = value.as_str().and_then(PermissionMode::parse) {
+                    self.set_permission_mode(pm, cx);
+                }
+            }
+            "sidebar_open" => {
+                if let Some(on) = value.as_bool()
+                    && self.sidebar.open != on
+                {
+                    self.sidebar.toggle(Instant::now());
+                    self.save_prefs();
+                }
+            }
+            "right_pane_open" => {
+                if let Some(on) = value.as_bool()
+                    && self.session().history.pane.shown != on
+                {
+                    self.toggle_details(cx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn undo_setting(&mut self, cx: &mut Context<Self>) {
+        let Some((applied, _)) = self.setting_toast.take() else {
+            return;
+        };
+        let sid = self.sessions[self.active].history.key.clone();
+        if let Some(srv) = &self.app_mcp
+            && let Ok(reverted) = srv.settings().undo(&sid, Some(&applied.undo_id))
+        {
+            self.apply_setting_value(&reverted.key, &reverted.new_value, cx);
+        }
+        cx.notify();
+    }
+
+    fn set_mode(&mut self, mode: ModeEnvelope, cx: &mut Context<Self>) {
+        self.sessions[self.active].mode = mode;
+        self.menu.close();
+        self.sync_app_mcp();
+        cx.notify();
+    }
+
+    fn set_permission_mode(&mut self, perm: PermissionMode, cx: &mut Context<Self>) {
+        let active = self.active;
+        self.sessions[active].permission_mode = perm;
+        self.sessions[active].history.permission_mode = Some(perm.as_str().to_owned());
+        self.sessions[active].pickers.select("permission_mode", perm.as_str());
+        self.menu.close();
+        self.save_session(active, cx);
+        self.sync_app_mcp();
+        cx.notify();
+    }
+
+    fn submit_pending_ask_text(&mut self, sid: SessionId, cx: &mut Context<Self>) {
+        let Some(idx) = self.index_of(sid) else { return };
+        let answer = {
+            let Some(ask) = self.sessions[idx].pending_ask.as_ref() else {
+                return;
+            };
+            ask.input.read(cx).text().trim().to_owned()
+        };
+        if answer.is_empty() {
+            return;
+        }
+        self.answer_pending_ask(idx, Ok(answer), cx);
+    }
+
+    fn answer_pending_ask(&mut self, idx: usize, answer: Result<String, String>, cx: &mut Context<Self>) {
+        let Some(mut ask) = self.sessions.get_mut(idx).and_then(|s| s.pending_ask.take()) else {
+            return;
+        };
+        if let Some(reply) = ask.reply.take() {
+            let _ = reply.send(answer);
+        }
+        cx.notify();
+    }
+
+    fn answer_pending_setting(&mut self, idx: usize, approve: bool, cx: &mut Context<Self>) {
+        let Some(mut pending) = self
+            .sessions
+            .get_mut(idx)
+            .and_then(|s| s.pending_setting_approval.take())
+        else {
+            return;
+        };
+        if let Some(reply) = pending.reply.take() {
+            let _ = reply.send(approve);
+        }
+        cx.notify();
     }
 
     fn away_from_latest(&self) -> bool {
@@ -2112,32 +2750,6 @@ impl Shell {
         })
         .detach();
         cx.notify();
-    }
-
-    fn begin_turn_checkpoint(&mut self, index: usize, turn_index: usize, cx: &Context<Self>) {
-        let Some(session) = self.sessions.get_mut(index) else {
-            return;
-        };
-        if session.replay.is_some() || session.origin == SessionOrigin::LocalOnly {
-            return;
-        }
-        let workspace = session.history.workspace.clone();
-        let session_id = session.history.key.clone();
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        session.pending_turn_cp = Some((turn_index, rx));
-        cx.background_executor()
-            .spawn(async move {
-                let store = ShadowStore::open(workspace);
-                let cp = store
-                    .snapshot(CheckpointLabel {
-                        session_id,
-                        turn: turn_index as u32,
-                        phase: CpPhase::TurnStart,
-                    })
-                    .ok();
-                let _ = tx.send(cp);
-            })
-            .detach();
     }
 
     fn finish_turn_checkpoint(&mut self, index: usize, turn_index: usize, cx: &mut Context<Self>) {
@@ -2430,6 +3042,86 @@ impl Shell {
         cx.notify();
     }
 
+    fn apply_partial_revert_result(
+        &mut self,
+        idx: usize,
+        turn_index: usize,
+        reverted_path: &str,
+        feedback_key: String,
+        feedback_label: &'static str,
+        result: Result<PartialRevertOutcome, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.sessions[idx].cp_busy = false;
+        match result {
+            Ok(PartialRevertOutcome::Applied {
+                before_undo,
+                new_after,
+                remaining_files,
+                updated_patch,
+            }) => {
+                self.set_feedback(feedback_key, feedback_label, cx);
+                let mut select_next: Option<String> = None;
+                let mut clear_selection = false;
+                let was_selected = idx == self.active
+                    && self.sessions[idx]
+                        .cp_selected
+                        .as_ref()
+                        .is_some_and(|(t, p)| *t == turn_index && p == reverted_path);
+                let mut patch_to_set: Option<Result<String, String>> = None;
+                if let Some(changes) = self.sessions[idx]
+                    .conversation
+                    .turns
+                    .get_mut(turn_index)
+                    .and_then(|t| t.changes.as_mut())
+                {
+                    if remaining_files.is_empty() {
+                        changes.undone = true;
+                        changes.before_undo = Some(before_undo.0);
+                    } else {
+                        changes.after = new_after.0;
+                        changes.undone = false;
+                        changes.before_undo = None;
+                        changes.files = remaining_files;
+                        if was_selected {
+                            if let Some(diff) = updated_patch {
+                                patch_to_set = Some(diff);
+                            } else if let Some(first) = changes.files.first() {
+                                select_next = Some(first.path.clone());
+                            } else {
+                                clear_selection = true;
+                            }
+                        }
+                    }
+                }
+                if let Some(diff) = patch_to_set {
+                    self.sessions[idx].cp_patch = Some(diff);
+                }
+                if idx == self.active {
+                    if let Some(next_path) = select_next {
+                        self.select_checkpoint_file(turn_index, next_path, cx);
+                    } else if clear_selection {
+                        self.sessions[idx].cp_selected = None;
+                        self.sessions[idx].cp_patch = None;
+                    }
+                    self.remeasure(turn_index);
+                    self.refresh_changes(cx);
+                }
+                self.save_session(idx, cx);
+            }
+            Ok(PartialRevertOutcome::Conflicts(files)) => {
+                self.sessions[idx].undo_conflicts = Some((turn_index, files));
+                if idx == self.active {
+                    self.remeasure(turn_index);
+                }
+            }
+            Err(err) => {
+                self.sessions[idx].status = Some(format!("{feedback_label} · {err}"));
+            }
+        }
+        cx.notify();
+    }
+
     fn revert_turn_file(&mut self, turn_index: usize, path: String, cx: &mut Context<Self>) {
         let session = &mut self.sessions[self.active];
         if session.cp_busy {
@@ -2448,44 +3140,55 @@ impl Shell {
         let sid = session.id;
         let workspace = session.history.workspace.clone();
         let session_id = session.history.key.clone();
+        let path_ui = path.clone();
         cx.spawn(async move |shell, cx| {
-            let only = vec![path.clone()];
             let result = cx
                 .background_executor()
                 .spawn(async move {
                     let store = ShadowStore::open(workspace);
-                    store
+                    let only = vec![path.clone()];
+                    let before_id = CheckpointId(rec.before);
+                    let after_id = CheckpointId(rec.after);
+                    match store
                         .restore(
-                            &CheckpointId(rec.after),
-                            &CheckpointId(rec.before),
+                            &after_id,
+                            &before_id,
                             Some(&only),
                             &session_id,
                             turn_index as u32,
                         )
-                        .map_err(|e| e.to_string())
+                        .map_err(|e| e.to_string())?
+                    {
+                        UndoResult::Applied { before_undo, .. } => {
+                            let (new_after, remaining_files) = store
+                                .refresh_turn_after(&before_id, &session_id, turn_index as u32)
+                                .map_err(|e| e.to_string())?;
+                            Ok(PartialRevertOutcome::Applied {
+                                before_undo,
+                                new_after,
+                                remaining_files,
+                                updated_patch: None,
+                            })
+                        }
+                        UndoResult::Conflicts { files } => {
+                            Ok(PartialRevertOutcome::Conflicts(files))
+                        }
+                    }
                 })
                 .await;
             let _ = shell.update(cx, |shell, cx| {
                 let Some(idx) = shell.index_of(sid) else {
                     return;
                 };
-                shell.sessions[idx].cp_busy = false;
-                match result {
-                    Ok(UndoResult::Applied { .. }) => {
-                        shell.set_feedback(format!("cp-file-{turn_index}-{path}"), "Reverted", cx);
-                        shell.save_session(idx, cx);
-                        if idx == shell.active {
-                            shell.refresh_changes(cx);
-                        }
-                    }
-                    Ok(UndoResult::Conflicts { files }) => {
-                        shell.sessions[idx].undo_conflicts = Some((turn_index, files));
-                    }
-                    Err(err) => {
-                        shell.sessions[idx].status = Some(format!("Revert · {err}"));
-                    }
-                }
-                cx.notify();
+                shell.apply_partial_revert_result(
+                    idx,
+                    turn_index,
+                    &path_ui,
+                    format!("cp-file-{turn_index}-{path_ui}"),
+                    "Reverted",
+                    result,
+                    cx,
+                );
             });
         })
         .detach();
@@ -2503,41 +3206,68 @@ impl Shell {
         if session.cp_busy {
             return;
         }
+        let Some(rec) = session
+            .conversation
+            .turns
+            .get(turn_index)
+            .and_then(|t| t.changes.clone())
+        else {
+            return;
+        };
         session.cp_busy = true;
         session.undo_conflicts = None;
         let sid = session.id;
         let workspace = session.history.workspace.clone();
         let session_id = session.history.key.clone();
+        let path_ui = path.clone();
         cx.spawn(async move |shell, cx| {
-            let path_bg = path.clone();
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    ShadowStore::open(workspace)
-                        .revert_hunk(&path_bg, &hunk, &session_id, turn_index as u32)
-                        .map_err(|e| e.to_string())
+                    let store = ShadowStore::open(workspace);
+                    match store
+                        .revert_hunk(&path, &hunk, &session_id, turn_index as u32)
+                        .map_err(|e| e.to_string())?
+                    {
+                        UndoResult::Applied { before_undo, .. } => {
+                            let before_id = CheckpointId(rec.before);
+                            let (new_after, remaining_files) = store
+                                .refresh_turn_after(&before_id, &session_id, turn_index as u32)
+                                .map_err(|e| e.to_string())?;
+                            let updated_patch = remaining_files
+                                .iter()
+                                .find(|f| f.path == path)
+                                .map(|f| {
+                                    store
+                                        .file_diff(&before_id, &new_after, &path, f.source.as_deref())
+                                        .map_err(|e| e.to_string())
+                                });
+                            Ok(PartialRevertOutcome::Applied {
+                                before_undo,
+                                new_after,
+                                remaining_files,
+                                updated_patch,
+                            })
+                        }
+                        UndoResult::Conflicts { files } => {
+                            Ok(PartialRevertOutcome::Conflicts(files))
+                        }
+                    }
                 })
                 .await;
             let _ = shell.update(cx, |shell, cx| {
                 let Some(idx) = shell.index_of(sid) else {
                     return;
                 };
-                shell.sessions[idx].cp_busy = false;
-                match result {
-                    Ok(UndoResult::Applied { .. }) => {
-                        shell.set_feedback(format!("cp-hunk-{turn_index}"), "Reverted hunk", cx);
-                        if idx == shell.active {
-                            shell.refresh_changes(cx);
-                        }
-                    }
-                    Ok(UndoResult::Conflicts { files }) => {
-                        shell.sessions[idx].undo_conflicts = Some((turn_index, files));
-                    }
-                    Err(err) => {
-                        shell.sessions[idx].status = Some(format!("Revert hunk · {err}"));
-                    }
-                }
-                cx.notify();
+                shell.apply_partial_revert_result(
+                    idx,
+                    turn_index,
+                    &path_ui,
+                    format!("cp-hunk-{turn_index}"),
+                    "Reverted hunk",
+                    result,
+                    cx,
+                );
             });
         })
         .detach();
@@ -2797,6 +3527,9 @@ impl Shell {
         }
         for s in self.sessions.iter().filter(|s| !s.deleted) {
             s.edit_input.update(cx, |input, cx| input.set_theme(palette.theme, cx));
+            if let Some(ask) = &s.pending_ask {
+                ask.input.update(cx, |input, cx| input.set_theme(palette.theme, cx));
+            }
         }
         self.commands_input.update(cx, |input, cx| input.set_theme(palette.theme, cx));
         self.rename_input.update(cx, |input, cx| input.set_theme(palette.theme, cx));
@@ -2828,7 +3561,14 @@ impl Shell {
             return;
         }
         self.menu.close();
-        self.ctx = None;
+        if self.ctx.is_some() {
+            self.ctx = None;
+            self.ctx_reveal = Reveal::with_durations(
+                motion::reduced(),
+                Duration::from_millis(140),
+                Duration::from_millis(100),
+            );
+        }
         let palette = self.palette;
         let (theme, accent) = (self.prefs.theme, self.prefs.accent);
         let updater = self.updater.clone();
@@ -2850,10 +3590,18 @@ impl Shell {
     }
 
     fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_reveal.set_reduced(motion::reduced());
         self.settings_reveal.set(false, Instant::now());
+        self.pending_settings_apply = true;
+        let handle = self.draft().read(cx).focus_handle().clone();
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    fn apply_closed_settings(&mut self, cx: &mut Context<Self>) {
         self.providers_file = ProvidersFile::load().unwrap_or_default();
         // Refresh idle connections so newly saved API keys, toggled models or default model changes
-        // take effect without restarting the app (busy or approval-waiting threads stay untouched).
+        // take effect without stalling the close animation (busy or approval-waiting threads stay untouched).
         for s in &mut self.sessions {
             if !s.deleted
                 && s.replay.is_none()
@@ -2873,9 +3621,6 @@ impl Shell {
         {
             let _ = self.connect(self.active, cx);
         }
-        let handle = self.draft().read(cx).focus_handle().clone();
-        window.focus(&handle, cx);
-        cx.notify();
     }
 
     // ── thread menu, context menus and inline rename ──
@@ -2906,13 +3651,27 @@ impl Shell {
         self.glide_ctx.select(None);
         self.glide_sub.reset();
         self.ctx = Some(CtxMenu { target, at, entries, sub: None, pending: None, pointer: None, confirm_delete: false, in_sub: false });
+        self.ctx_reveal = Reveal::with_durations(
+            motion::reduced(),
+            Duration::from_millis(140),
+            Duration::from_millis(100),
+        );
+        self.ctx_reveal.set(true, Instant::now());
         window.focus(&self.focus, cx);
         cx.notify();
     }
 
     fn close_ctx(&mut self, refocus: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(menu) = self.ctx.take() {
-            self.ctx_closed = Some((menu.target, Instant::now()));
+        if let Some(menu) = self.ctx.as_ref() {
+            if !self.ctx_reveal.shown() {
+                return;
+            }
+            self.ctx_closed = Some((menu.target.clone(), Instant::now()));
+            self.ctx_reveal.set_reduced(motion::reduced());
+            self.ctx_reveal.set(false, Instant::now());
+            if motion::reduced() {
+                self.ctx = None;
+            }
             if refocus && self.renaming.is_none() {
                 let handle = self.draft().read(cx).focus_handle().clone();
                 window.focus(&handle, cx);
@@ -3175,7 +3934,10 @@ impl Shell {
         let session = &self.sessions[index];
         let title = session.history.meta.title_or(session.title());
         self.renaming = Some(index);
-        self.rename_input.update(cx, |input, cx| input.set_text(&title, cx));
+        self.rename_input.update(cx, |input, cx| {
+            input.set_text(&title, cx);
+            input.select_all_text(cx);
+        });
         let handle = self.rename_input.read(cx).focus().clone();
         window.focus(&handle, cx);
         cx.notify();
@@ -3217,6 +3979,8 @@ impl Shell {
         session.replaying = false;
         session.skip_replay = false;
         session.conversation.busy = false;
+        session.pending_ask = None;
+        session.pending_setting_approval = None;
         if self.renaming == Some(index) {
             self.renaming = None;
         }
@@ -3241,9 +4005,11 @@ impl Shell {
         if let Err(error) = self.prefs.save() {
             self.storage_error = Some(format!("Preferences · {error}"));
         }
-        self.gear = Reveal::with_durations(motion::reduced(), GEAR_IN, GEAR_OUT);
-        self.commands_reveal = Reveal::new(motion::reduced());
-        self.mention_reveal = Reveal::new(motion::reduced());
+        self.gear.set_reduced(motion::reduced());
+        self.settings_reveal.set_reduced(motion::reduced());
+        self.commands_reveal.set_reduced(motion::reduced());
+        self.mention_reveal.set_reduced(motion::reduced());
+        self.ctx_reveal.set_reduced(motion::reduced());
         cx.notify();
     }
 
@@ -3708,7 +4474,14 @@ impl Shell {
     }
 
     fn close_mentions(&mut self, cx: &mut Context<Self>) {
-        if self.mention_popup.take().is_some() {
+        if self.mention_popup.is_some() {
+            self.mention_reveal.set_reduced(motion::reduced());
+            if self.mention_reveal.shown() {
+                self.mention_reveal.set(false, Instant::now());
+            }
+            if motion::reduced() {
+                self.mention_popup = None;
+            }
             let draft = self.draft().clone();
             draft.update(cx, |input, _| input.set_popup(false));
             cx.notify();
@@ -3716,6 +4489,9 @@ impl Shell {
     }
 
     fn mention_key(&mut self, key: PopupKey, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.mention_reveal.shown() {
+            return;
+        }
         let Some(popup) = &mut self.mention_popup else { return };
         let rows = popup.matches.len();
         match key {
@@ -4093,6 +4869,7 @@ impl Shell {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .track_scroll(&self.sidebar_scroll)
                     .child(list),
             )
             .when_some(self.storage_error.clone(), |pane, error| {
@@ -4241,12 +5018,17 @@ impl Shell {
     fn context_menu(&self, cx: &Context<Self>) -> Vec<AnyElement> {
         let Some(menu) = self.ctx.as_ref() else { return Vec::new() };
         let p = self.palette;
+        let now = Instant::now();
+        let (shown, _) = self.ctx_reveal.value(now);
+        let slide = 4. * (1. - shown);
         let mut out = Vec::new();
         self.glide_ctx.select(menu.sub.map(|i| SharedString::from(i.to_string())));
         let body = if menu.confirm_delete { self.delete_confirm(cx) } else { self.menu_rows(&menu.entries, false, cx) };
         let main = glass::surface(p, radius::MENU)
             .id("context-menu")
             .occlude()
+            .opacity(shown)
+            .mt(px(slide))
             .w(px(if menu.confirm_delete { CTX_CONFIRM_W } else { CTX_MENU_W }))
             .on_mouse_down_out(cx.listener(|shell, event: &MouseDownEvent, window, cx| {
                 let in_sub = shell.ctx.as_ref().is_some_and(|m| m.sub.is_some())
@@ -4268,6 +5050,7 @@ impl Shell {
             .into_any_element(),
         );
         if !menu.confirm_delete
+            && self.ctx_reveal.shown()
             && let Some(i) = menu.sub
             && let Some(row) = self.glide_ctx.bounds(&i.to_string())
         {
@@ -4604,7 +5387,9 @@ impl Shell {
         let can_send = !read_only
             && !session.attaching
             && !self.os_dialog_open
-            && (!draft_text.trim().is_empty() || !session.attachments.is_empty());
+            && (!draft_text.trim().is_empty()
+                || !session.attachments.is_empty()
+                || !session.pasted.is_empty());
         let enabled = if busy {
             !session.conversation.stopping
         } else {
@@ -4638,7 +5423,8 @@ impl Shell {
 
         // ── the strip above the text field: attached files, then links typed in the draft ──
         let links = strip::links(&draft_text, 3);
-        let has_strip = !session.attachments.is_empty() || !links.is_empty();
+        let has_strip =
+            !session.attachments.is_empty() || !session.pasted.is_empty() || !links.is_empty();
         let attachments = div()
             .flex()
             .flex_wrap()
@@ -4781,6 +5567,201 @@ impl Shell {
                             ),
                     )
                     .tooltip(tooltip(p, "Sent as text in your message; not fetched"))
+            }))
+            .children(session.pasted.iter().enumerate().map(|(index, item)| match item {
+                strip::PastedItem::Table(table) => {
+                    let cols = table.headers.len();
+                    let rows = table.rows.len();
+                    let vis_cols = cols.min(4);
+                    let preview_rows: Vec<&Vec<String>> = table.rows.iter().take(2).collect();
+                    let extra_rows = rows.saturating_sub(preview_rows.len());
+                    div()
+                        .id(("pasted-table", index))
+                        .min_w(px(210.))
+                        .max_w(px(340.))
+                        .p(px(7.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.))
+                        .rounded(px(10.))
+                        .bg(p.card)
+                        .border_1()
+                        .border_color(p.hairline)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(icon("file-sheet", 13., p.muted))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.fg)
+                                        .child(format!("Table · {rows}×{cols}")),
+                                )
+                                .child(
+                                    div()
+                                        .id(("pasted-table-edit", index))
+                                        .px(px(6.))
+                                        .py(px(2.))
+                                        .rounded(px(5.))
+                                        .text_size(px(11.))
+                                        .text_color(p.muted)
+                                        .hover(|b| b.bg(p.hover).text_color(p.fg))
+                                        .cursor_pointer()
+                                        .child("Inline")
+                                        .on_click(cx.listener(move |shell, _, window, cx| {
+                                            shell.inline_pasted_item(index, window, cx);
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .id(("pasted-table-remove", index))
+                                        .size(px(18.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(px(5.))
+                                        .hover(|b| b.bg(p.hover))
+                                        .cursor_pointer()
+                                        .child(icon("x", 11., p.muted))
+                                        .on_click(cx.listener(move |shell, _, _, cx| {
+                                            let s = &mut shell.sessions[shell.active];
+                                            if index < s.pasted.len() && !s.conversation.busy {
+                                                s.pasted.remove(index);
+                                                cx.notify();
+                                            }
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .rounded(px(6.))
+                                .overflow_hidden()
+                                .border_1()
+                                .border_color(p.hairline)
+                                .bg(p.surface)
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .bg(p.raised)
+                                        .children(table.headers.iter().take(vis_cols).map(|h| {
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(48.))
+                                                .px(px(6.))
+                                                .py(px(2.))
+                                                .truncate()
+                                                .text_size(px(11.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(p.fg)
+                                                .child(h.clone())
+                                        })),
+                                )
+                                .children(preview_rows.into_iter().map(|r| {
+                                    div()
+                                        .flex()
+                                        .border_t_1()
+                                        .border_color(p.hairline)
+                                        .children(r.iter().take(vis_cols).map(|cell| {
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(48.))
+                                                .px(px(6.))
+                                                .py(px(2.))
+                                                .truncate()
+                                                .text_size(px(11.))
+                                                .text_color(p.muted)
+                                                .child(cell.clone())
+                                        }))
+                                }))
+                                .when(extra_rows > 0 || cols > vis_cols, |g| {
+                                    g.child(
+                                        div()
+                                            .px(px(6.))
+                                            .py(px(2.))
+                                            .border_t_1()
+                                            .border_color(p.hairline)
+                                            .text_size(px(10.5))
+                                            .text_color(p.subtle)
+                                            .child(format!("+{extra_rows} more rows")),
+                                    )
+                                }),
+                        )
+                }
+                strip::PastedItem::LargeText { line_count, char_count, preview, .. } => {
+                    div()
+                        .id(("pasted-text", index))
+                        .h(px(44.))
+                        .pl(px(8.))
+                        .pr(px(4.))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .rounded(px(10.))
+                        .bg(p.card)
+                        .border_1()
+                        .border_color(p.hairline)
+                        .child(icon("file-text", 15., p.muted))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .max_w(px(190.))
+                                        .truncate()
+                                        .text_size(px(text::SMALL))
+                                        .text_color(p.fg)
+                                        .child(preview.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(p.subtle)
+                                        .child(format!("Pasted · {line_count} lines · {char_count} chars")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(("pasted-text-edit", index))
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(5.))
+                                .text_size(px(11.))
+                                .text_color(p.muted)
+                                .hover(|b| b.bg(p.hover).text_color(p.fg))
+                                .cursor_pointer()
+                                .child("Inline")
+                                .on_click(cx.listener(move |shell, _, window, cx| {
+                                    shell.inline_pasted_item(index, window, cx);
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id(("pasted-text-remove", index))
+                                .size(px(20.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(6.))
+                                .hover(|b| b.bg(p.hover))
+                                .cursor_pointer()
+                                .child(icon("x", 12., p.muted))
+                                .on_click(cx.listener(move |shell, _, _, cx| {
+                                    let s = &mut shell.sessions[shell.active];
+                                    if index < s.pasted.len() && !s.conversation.busy {
+                                        s.pasted.remove(index);
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                }
             }));
 
         // ── one model pill: the maker's logo and the model; effort lives in its popover ──
@@ -4888,12 +5869,12 @@ impl Shell {
             .items_center()
             .justify_center()
             .rounded_full()
-            .bg(if enabled { p.accent } else { p.card })
+            .bg(if enabled { p.fg } else { p.card })
             .when(enabled, |b| b.cursor_pointer().hover(|b| b.opacity(0.88)))
             .child(icon(
                 if busy { "square" } else { "arrow-up" },
                 if busy { 13. } else { 17. },
-                if enabled { p.on_accent } else { p.subtle },
+                if enabled { p.surface } else { p.subtle },
             ))
             .tooltip(tooltip(p, if busy { "Stop" } else { "Send" }))
             .on_click(cx.listener(|shell, _, window, cx| {
@@ -4981,7 +5962,7 @@ impl Shell {
                         .bg(p.surface)
                         .border_1()
                         .border_color(p.hairline)
-                        .child(div().w(px(3.)).h(px(26.)).rounded_full().bg(p.accent))
+                        .child(div().w(px(3.)).h(px(26.)).rounded_full().bg(p.border))
                         .child(
                             div()
                                 .min_w_0()
@@ -4993,7 +5974,7 @@ impl Shell {
                                     div()
                                         .text_size(px(11.5))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(p.accent)
+                                        .text_color(p.fg)
                                         .child(sender),
                                 )
                                 .child(
@@ -5049,6 +6030,66 @@ impl Shell {
                             cx.listener(|shell, _, window, cx| shell.insert_mention(window, cx)),
                         ))
                     })
+                    .child(
+                        div()
+                            .id("mode-picker")
+                            .relative()
+                            .h(px(28.))
+                            .px(px(8.))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .rounded(px(radius::CHIP))
+                            .text_size(px(text::SMALL))
+                            .text_color(if session.mode != ModeEnvelope::Code || menu_open == Some(Menu::Mode) {
+                                p.fg
+                            } else {
+                                p.muted
+                            })
+                            .hover(|b| b.bg(p.hover).text_color(p.fg))
+                            .when(menu_open == Some(Menu::Mode), |b| b.bg(p.hover))
+                            .cursor_pointer()
+                            .child(icon(mode_icon(session.mode), 13., p.muted))
+                            .child(session.mode.label())
+                            .child(icon("chevron-down", 12., p.subtle))
+                            .child(self.triggers.track(Menu::Mode))
+                            .tooltip(tooltip(p, "Prompt mode envelope"))
+                            .on_click(cx.listener(|shell, _, _, cx| shell.toggle_menu(Menu::Mode, cx))),
+                    )
+                    .child(
+                        div()
+                            .id("perm-picker")
+                            .relative()
+                            .h(px(28.))
+                            .px(px(8.))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .rounded(px(radius::CHIP))
+                            .text_size(px(text::SMALL))
+                            .text_color(if session.permission_mode != PermissionMode::Ask || menu_open == Some(Menu::Permission) {
+                                p.fg
+                            } else {
+                                p.muted
+                            })
+                            .hover(|b| b.bg(p.hover).text_color(p.fg))
+                            .when(menu_open == Some(Menu::Permission), |b| b.bg(p.hover))
+                            .cursor_pointer()
+                            .child(icon(
+                                if session.permission_mode == PermissionMode::FullAuto {
+                                    "security-check"
+                                } else {
+                                    "shield"
+                                },
+                                13.,
+                                p.muted,
+                            ))
+                            .child(session.permission_mode.label())
+                            .child(icon("chevron-down", 12., p.subtle))
+                            .child(self.triggers.track(Menu::Permission))
+                            .tooltip(tooltip(p, "Tool approval policy"))
+                            .on_click(cx.listener(|shell, _, _, cx| shell.toggle_menu(Menu::Permission, cx))),
+                    )
                     .when_some(connection_note, |row, (glyph, note, color)| {
                         row.child(
                             div()
@@ -5103,38 +6144,62 @@ impl Shell {
             )
             .child(drop_overlay);
 
-        if let Some(menu) = menu_open.filter(|menu| *menu != Menu::Tabs)
+        let composer_menu = self.menu.open().map(|m| (m, true, self.menu.opened_at())).or_else(|| {
+            self.menu.closing().and_then(|(m, at)| {
+                (!motion::reduced() && at.elapsed() < motion::GOOEY_CLOSE).then_some((m, false, at))
+            })
+        });
+        if let Some((menu, opening, at)) = composer_menu.filter(|(m, _, _)| !matches!(m, Menu::Tabs | Menu::EmptyTabs))
             && let Some(bounds) = self.composer_bounds.get()
         {
             let (body, want, width) = match menu {
                 Menu::Model => (self.model_menu(cx), self.model_menu_height(), MODEL_MENU_W),
-                Menu::Plus | Menu::Tabs => (self.plus_menu(cx), MENU_PAD + 3. * ROW_H + 2., PLUS_MENU_W),
+                Menu::Mode => (
+                    self.mode_menu(cx),
+                    MENU_PAD + ModeEnvelope::ALL.len() as f32 * 40. + 2.,
+                    264.,
+                ),
+                Menu::Permission => (
+                    self.permission_menu(cx),
+                    MENU_PAD + PermissionMode::ALL.len() as f32 * 40. + 2.,
+                    286.,
+                ),
+                Menu::Plus | Menu::Tabs | Menu::EmptyTabs => {
+                    (self.plus_menu(cx), MENU_PAD + 3. * ROW_H + 2., PLUS_MENU_W)
+                }
             };
             // Above the composer when it fits, else below it, else capped and scrolling on the
             // roomier side: the menu never covers the composer (src/glass.rs).
             let (top, bottom) = (f32::from(bounds.top()), f32::from(bounds.bottom()));
             let room = glass::place(top, bottom, f32::from(window.viewport_size().height), want);
             let y = glass::edge_y(room, top, bottom);
-            // The model menu lines up with the pill at the composer's right, `+` with its left.
+            // Model aligns right, Mode/Permission anchor beside their pills, `+` aligns left.
             let (x, anchor) = match (menu, room.above) {
                 (Menu::Model, true) => (bounds.right(), gpui::Anchor::BottomRight),
                 (Menu::Model, false) => (bounds.right(), gpui::Anchor::TopRight),
+                (Menu::Mode, true) => (bounds.left() + px(64.), gpui::Anchor::BottomLeft),
+                (Menu::Mode, false) => (bounds.left() + px(64.), gpui::Anchor::TopLeft),
+                (Menu::Permission, true) => (bounds.left() + px(142.), gpui::Anchor::BottomLeft),
+                (Menu::Permission, false) => (bounds.left() + px(142.), gpui::Anchor::TopLeft),
                 (_, true) => (bounds.left(), gpui::Anchor::BottomLeft),
                 (_, false) => (bounds.left(), gpui::Anchor::TopLeft),
             };
-            // The gooey opening: a small round drop at the menu's corner swells into the sheet,
-            // its height trailing its width, then the rows fade in. It only opens that way; the
-            // open sheet keeps its gap from the composer (src/glass.rs) and has no shadow.
-            let morph = motion::gooey(self.menu.opened_at().elapsed(), motion::reduced());
+            let morph = if opening {
+                motion::gooey(at.elapsed(), motion::reduced())
+            } else {
+                motion::gooey_close(at.elapsed(), motion::reduced())
+            };
             let full_h = want.min(room.max_h);
             let sheet = glass::surface(p, motion::lerp(GOOEY_START / 2., radius::MENU, morph.shape))
                 .id("composer-menu")
                 .occlude()
                 .w(px(motion::lerp(GOOEY_START, width, morph.width)))
                 .h(px(motion::lerp(GOOEY_START, full_h, morph.height)))
-                .on_mouse_down_out(cx.listener(|shell, event: &MouseDownEvent, _, cx| {
-                    shell.press_outside_menu(event.position, cx)
-                }))
+                .when(opening, |s| {
+                    s.on_mouse_down_out(cx.listener(|shell, event: &MouseDownEvent, _, cx| {
+                        shell.press_outside_menu(event.position, cx)
+                    }))
+                })
                 .child(
                     div()
                         .id("composer-menu-rows")
@@ -5183,13 +6248,15 @@ impl Shell {
     /// A click on a popover's trigger: opens it, or closes it when it is open (src/popover.rs).
     fn toggle_menu(&mut self, menu: Menu, cx: &mut Context<Self>) {
         let opened = self.menu.toggle(menu);
-        if opened && menu == Menu::Tabs {
+        if opened && matches!(menu, Menu::Tabs | Menu::EmptyTabs) {
             self.pins_editing = false;
         }
         if opened {
             self.ctx = None;
             self.glide_plus.reset();
             self.glide_model.reset();
+            self.glide_mode.reset();
+            self.glide_perm.reset();
             self.effort_slide.borrow_mut().reset();
             self.effort_drag = None;
         }
@@ -5218,11 +6285,17 @@ impl Shell {
         window.focus(&handle, cx);
     }
 
-    /// Whether a composer menu is still opening (frames are needed).
+    /// Whether a popover menu is still opening or reversing closed (frames are needed).
     fn menu_morphing(&self) -> bool {
-        self.menu.open().is_some_and(|menu| menu != Menu::Tabs)
-            && !motion::reduced()
-            && self.menu.opened_at().elapsed() < motion::GOOEY
+        if motion::reduced() {
+            return false;
+        }
+        let open_moving = self.menu.open().is_some() && self.menu.opened_at().elapsed() < motion::GOOEY;
+        let close_moving = self
+            .menu
+            .closing()
+            .is_some_and(|(_, at)| at.elapsed() < motion::GOOEY_CLOSE);
+        open_moving || close_moving
     }
 
     /// The rows' column inside a composer menu; the sheet around it is drawn where the menu
@@ -5524,19 +6597,480 @@ impl Shell {
             )
     }
 
-    /// Above the composer, only while a run is live: the pending approval (one card, paged when
-    /// several wait) and a one-line run status.
+    fn mode_menu(&self, cx: &Context<Self>) -> Div {
+        let p = self.palette;
+        let current = self.session().mode;
+        let glide = &self.glide_mode;
+        glide.select(None);
+        let mut list = self
+            .menu_shell()
+            .relative()
+            .child(glide.origin())
+            .child(glide.layer(p.hover, p.hover, 7.));
+        for mode in ModeEnvelope::ALL {
+            let active = mode == current;
+            let key: SharedString = format!("mode-{}", mode.as_str()).into();
+            list = list.child(
+                div()
+                    .id(ElementId::Name(key.clone()))
+                    .relative()
+                    .h(px(40.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .rounded(px(7.))
+                    .child(glide.row(key.clone()))
+                    .on_hover(glide.hover_listener(key))
+                    .when(active, |r| r.bg(p.hover))
+                    .cursor_pointer()
+                    .child(icon(mode_icon(mode), 14., if active { p.fg } else { p.muted }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(div().text_size(px(text::SMALL)).text_color(p.fg).child(mode.label()))
+                            .child(div().truncate().text_size(px(11.)).text_color(p.subtle).child(mode.description())),
+                    )
+                    .when(active, |r| r.child(icon("check", 13., p.fg)))
+                    .on_click(cx.listener(move |shell, _, _, cx| shell.set_mode(mode, cx))),
+            );
+        }
+        list
+    }
+
+    fn permission_menu(&self, cx: &Context<Self>) -> Div {
+        let p = self.palette;
+        let current = self.session().permission_mode;
+        let glide = &self.glide_perm;
+        glide.select(None);
+        let mut list = self
+            .menu_shell()
+            .relative()
+            .child(glide.origin())
+            .child(glide.layer(p.hover, p.hover, 7.));
+        for perm in PermissionMode::ALL {
+            let active = perm == current;
+            let key: SharedString = format!("perm-{}", perm.as_str()).into();
+            list = list.child(
+                div()
+                    .id(ElementId::Name(key.clone()))
+                    .relative()
+                    .h(px(40.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .rounded(px(7.))
+                    .child(glide.row(key.clone()))
+                    .on_hover(glide.hover_listener(key))
+                    .when(active, |r| r.bg(p.hover))
+                    .cursor_pointer()
+                    .child(icon(
+                        if perm == PermissionMode::FullAuto {
+                            "security-check"
+                        } else {
+                            "shield"
+                        },
+                        14.,
+                        if active { p.fg } else { p.muted },
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(div().text_size(px(text::SMALL)).text_color(p.fg).child(perm.label()))
+                            .child(div().truncate().text_size(px(11.)).text_color(p.subtle).child(perm.description())),
+                    )
+                    .when(active, |r| r.child(icon("check", 13., p.fg)))
+                    .on_click(cx.listener(move |shell, _, _, cx| shell.set_permission_mode(perm, cx))),
+            );
+        }
+        list
+    }
+
+    /// Above the composer: live collapsible Plan Card, unified DockPrompt (ACP permission,
+    /// App MCP sensitive setting approval, or App MCP ask_user), Setting Undo toast, and run status.
     fn run_dock(&self, cx: &Context<Self>) -> Option<Div> {
         let p = self.palette;
+        let active_idx = self.active;
         let session = self.session();
         let busy = session.conversation.busy;
-        if !busy && session.permissions.is_empty() {
+        let has_plan = session.plan.as_ref().is_some_and(|pl| !pl.steps.is_empty());
+        let has_toast = self
+            .setting_toast
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(10));
+        let has_prompt = !session.permissions.is_empty()
+            || session.pending_setting_approval.is_some()
+            || session.pending_ask.is_some();
+        if !busy && !has_prompt && !has_plan && !has_toast {
             return None;
         }
         let mut dock = div().w_full().flex().flex_col().gap(px(6.));
+        if let Some(plan) = session.plan.as_ref().filter(|pl| !pl.steps.is_empty()) {
+            let done = plan
+                .steps
+                .iter()
+                .filter(|s| s.status == PlanStepStatus::Done)
+                .count();
+            let total = plan.steps.len();
+            let collapsed = session.plan_collapsed;
+            dock = dock.child(
+                div()
+                    .id("live-plan-card")
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .rounded(px(radius::CARD))
+                    .bg(p.raised)
+                    .border_1()
+                    .border_color(p.border)
+                    .child(
+                        div()
+                            .id("live-plan-toggle")
+                            .h(px(34.))
+                            .px(px(12.))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .cursor_pointer()
+                            .hover(|b| b.bg(p.hover))
+                            .child(icon("list-checks", 14., p.fg))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(text::SMALL))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.fg)
+                                    .child(plan.title.clone().unwrap_or_else(|| "Execution Plan".into())),
+                            )
+                            .child(
+                                div()
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded(px(5.))
+                                    .bg(p.surface)
+                                    .text_size(px(11.))
+                                    .text_color(p.muted)
+                                    .child(format!("{done}/{total}")),
+                            )
+                            .child(icon(
+                                if collapsed { "chevron-right" } else { "chevron-down" },
+                                13.,
+                                p.subtle,
+                            ))
+                            .on_click(cx.listener(|shell, _, _, cx| {
+                                let s = &mut shell.sessions[shell.active];
+                                s.plan_collapsed = !s.plan_collapsed;
+                                cx.notify();
+                            })),
+                    )
+                    .when(!collapsed, |card| {
+                        card.child(
+                            div()
+                                .px(px(12.))
+                                .pb(px(10.))
+                                .pt(px(2.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(5.))
+                                .border_t_1()
+                                .border_color(p.hairline)
+                                .children(plan.steps.iter().map(|step| {
+                                    let (glyph, tint) = match step.status {
+                                        PlanStepStatus::Done => ("check", p.success),
+                                        PlanStepStatus::InProgress => ("loader-circle", p.fg),
+                                        PlanStepStatus::Skipped => ("ban", p.subtle),
+                                        PlanStepStatus::Pending => ("clock", p.subtle),
+                                    };
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .text_size(px(text::SMALL))
+                                        .child(icon(glyph, 13., tint))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_color(if step.status == PlanStepStatus::InProgress {
+                                                    p.fg
+                                                } else if step.status == PlanStepStatus::Done {
+                                                    p.muted
+                                                } else {
+                                                    p.subtle
+                                                })
+                                                .child(step.title.clone()),
+                                        )
+                                        .when_some(step.note.clone(), |row, note| {
+                                            row.child(
+                                                div()
+                                                    .max_w(px(180.))
+                                                    .truncate()
+                                                    .text_size(px(11.))
+                                                    .text_color(p.subtle)
+                                                    .child(note),
+                                            )
+                                        })
+                                })),
+                        )
+                    }),
+            );
+        }
         let len = session.permissions.len();
         if let Some(approval) = session.permissions.get(session.pager.page(len)) {
             dock = dock.child(self.approval_card(approval, session.pager.label(len), cx));
+        } else if let Some(pending) = &session.pending_setting_approval {
+            let prop = &pending.proposal;
+            dock = dock.child(
+                div()
+                    .id("dock-setting-approval")
+                    .w_full()
+                    .p(px(12.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .rounded(px(radius::CARD))
+                    .bg(p.raised)
+                    .border_1()
+                    .border_color(p.border)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(icon("settings", 15., p.fg))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_size(px(text::UI))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.fg)
+                                    .child(format!("Approve setting change: {}", prop.key)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .p(px(8.))
+                            .rounded(px(6.))
+                            .bg(p.surface)
+                            .font_family(theme::MONO)
+                            .text_size(px(12.))
+                            .text_color(p.muted)
+                            .child(prop.summary.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .id("setting-deny")
+                                    .h(px(28.))
+                                    .px(px(12.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(radius::CHIP))
+                                    .text_size(px(text::SMALL))
+                                    .text_color(p.danger)
+                                    .hover(|b| b.bg(p.hover))
+                                    .cursor_pointer()
+                                    .child("Deny")
+                                    .on_click(cx.listener(move |shell, _, _, cx| {
+                                        shell.answer_pending_setting(active_idx, false, cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("setting-approve")
+                                    .h(px(28.))
+                                    .px(px(12.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(radius::CHIP))
+                                    .bg(p.fg)
+                                    .text_size(px(text::SMALL))
+                                    .text_color(p.surface)
+                                    .hover(|b| b.opacity(0.88))
+                                    .cursor_pointer()
+                                    .child("Approve")
+                                    .on_click(cx.listener(move |shell, _, _, cx| {
+                                        shell.answer_pending_setting(active_idx, true, cx);
+                                    })),
+                            ),
+                    ),
+            );
+        } else if let Some(ask) = &session.pending_ask {
+            let sid = session.id;
+            dock = dock.child(
+                div()
+                    .id("dock-ask-user")
+                    .w_full()
+                    .p(px(12.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .rounded(px(radius::CARD))
+                    .bg(p.raised)
+                    .border_1()
+                    .border_color(p.border)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(icon("message-square", 15., p.fg))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_size(px(text::UI))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.fg)
+                                    .child(ask.question.clone()),
+                            ),
+                    )
+                    .when(!ask.options.is_empty(), |card| {
+                        card.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(6.))
+                                .children(ask.options.iter().enumerate().map(|(oi, opt)| {
+                                    let chosen = opt.clone();
+                                    div()
+                                        .id(("ask-option", oi))
+                                        .h(px(28.))
+                                        .px(px(10.))
+                                        .flex()
+                                        .items_center()
+                                        .rounded(px(radius::CHIP))
+                                        .bg(p.surface)
+                                        .border_1()
+                                        .border_color(p.border)
+                                        .text_size(px(text::SMALL))
+                                        .text_color(p.fg)
+                                        .hover(|b| b.bg(p.hover))
+                                        .cursor_pointer()
+                                        .child(opt.clone())
+                                        .on_click(cx.listener(move |shell, _, _, cx| {
+                                            shell.answer_pending_ask(active_idx, Ok(chosen.clone()), cx);
+                                        }))
+                                })),
+                        )
+                    })
+                    .when(ask.allow_free_text, |card| {
+                        card.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .px(px(10.))
+                                        .py(px(6.))
+                                        .rounded(px(radius::CHIP))
+                                        .bg(p.surface)
+                                        .border_1()
+                                        .border_color(p.border)
+                                        .child(ask.input.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .id("ask-send")
+                                        .h(px(30.))
+                                        .px(px(12.))
+                                        .flex()
+                                        .items_center()
+                                        .rounded(px(radius::CHIP))
+                                        .bg(p.fg)
+                                        .text_size(px(text::SMALL))
+                                        .text_color(p.surface)
+                                        .hover(|b| b.opacity(0.88))
+                                        .cursor_pointer()
+                                        .child("Send")
+                                        .on_click(cx.listener(move |shell, _, _, cx| {
+                                            shell.submit_pending_ask_text(sid, cx);
+                                        })),
+                                ),
+                        )
+                    }),
+            );
+        }
+        if let Some((applied, _)) = self
+            .setting_toast
+            .as_ref()
+            .filter(|(_, at)| at.elapsed() < Duration::from_secs(10))
+        {
+            dock = dock.child(
+                div()
+                    .id("setting-undo-toast")
+                    .w_full()
+                    .h(px(32.))
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .rounded(px(radius::ROW))
+                    .bg(p.raised)
+                    .border_1()
+                    .border_color(p.border)
+                    .text_size(px(text::SMALL))
+                    .child(icon("check", 13., p.fg))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(p.fg)
+                            .child(format!("Setting updated · {}", applied.key)),
+                    )
+                    .child(
+                        div()
+                            .id("setting-undo-btn")
+                            .h(px(22.))
+                            .px(px(8.))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .rounded(px(6.))
+                            .bg(p.surface)
+                            .border_1()
+                            .border_color(p.border)
+                            .text_size(px(11.5))
+                            .text_color(p.fg)
+                            .hover(|b| b.bg(p.hover))
+                            .cursor_pointer()
+                            .child(icon("undo", 11., p.muted))
+                            .child("Undo")
+                            .on_click(cx.listener(|shell, _, _, cx| shell.undo_setting(cx))),
+                    )
+                    .child(
+                        div()
+                            .id("setting-undo-x")
+                            .size(px(20.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(5.))
+                            .hover(|b| b.bg(p.hover))
+                            .cursor_pointer()
+                            .child(icon("x", 11., p.subtle))
+                            .on_click(cx.listener(|shell, _, _, cx| {
+                                shell.setting_toast = None;
+                                cx.notify();
+                            })),
+                    ),
+            );
         }
         if busy {
             let turn = session.conversation.turns.last();
@@ -5549,6 +7083,10 @@ impl Shell {
                 "Stopping…".to_owned()
             } else if len > 0 {
                 if len == 1 { "Waiting for your approval".to_owned() } else { format!("{len} approvals waiting") }
+            } else if session.pending_ask.is_some() {
+                "Waiting for your answer".to_owned()
+            } else if session.pending_setting_approval.is_some() {
+                "Waiting for setting approval".to_owned()
             } else {
                 capitalize(session.conversation.activity())
             };
@@ -5759,7 +7297,7 @@ impl Shell {
                                         .rounded(px(6.))
                                         .hover(|b| b.bg(p.hover))
                                         .cursor_pointer()
-                                        .child(icon("arrow-left", 12., p.muted))
+                                        .child(icon("chevron-left", 13., p.muted))
                                         .on_click(cx.listener(|shell, _, _, cx| {
                                             let session = &mut shell.sessions[shell.active];
                                             let len = session.permissions.len();
@@ -5808,7 +7346,7 @@ impl Shell {
                             .rounded(px(radius::CHIP))
                             .text_size(px(text::UI))
                             .map(|b| match button.tone {
-                                approval::Tone::Primary => b.bg(p.accent).text_color(p.on_accent).hover(|b| b.opacity(0.88)),
+                                approval::Tone::Primary => b.bg(p.fg).text_color(p.surface).hover(|b| b.opacity(0.88)),
                                 approval::Tone::Plain => b.bg(p.card).text_color(p.fg).hover(|b| b.bg(p.hover)),
                                 approval::Tone::Deny => b.text_color(p.danger).hover(|b| b.bg(p.hover)),
                             })
@@ -6051,7 +7589,13 @@ impl Shell {
                         }
                         for (offset, step) in slice.iter().enumerate().skip(hidden) {
                             let index = group.range.start + offset;
-                            trail = trail.child(self.trail_row(turn_index, index, step, live));
+                            trail = trail.child(self.trail_row(
+                                if id_prefix == "prior" { "prior" } else { "md" },
+                                turn_index,
+                                index,
+                                step,
+                                live,
+                            ));
                         }
                     }
                     out.push(trail.into_any_element());
@@ -6133,7 +7677,7 @@ impl Shell {
                 .rounded(px(radius::CARD))
                 .bg(p.raised)
                 .border_1()
-                .border_color(p.accent)
+                .border_color(p.border)
                 .child(session.edit_input.clone())
                 .child(
                     div()
@@ -6166,9 +7710,9 @@ impl Shell {
                                 .flex()
                                 .items_center()
                                 .rounded(px(radius::CHIP))
-                                .bg(p.accent)
+                                .bg(p.fg)
                                 .text_size(px(text::SMALL))
-                                .text_color(p.on_accent)
+                                .text_color(p.surface)
                                 .hover(|b| b.opacity(0.88))
                                 .cursor_pointer()
                                 .child(if live { "Stop & resend" } else { "Save & resend" })
@@ -6187,7 +7731,7 @@ impl Shell {
                 .flex_col()
                 .gap(px(6.))
                 .rounded(px(radius::CARD))
-                .bg(p.raised)
+                .bg(p.bubble_user)
                 .text_size(px(text::BODY))
                 .line_height(px(23.))
                 .when_some(turn.reply_to.clone(), |bubble, quoted| {
@@ -6207,7 +7751,7 @@ impl Shell {
                             .rounded(px(6.))
                             .bg(p.surface)
                             .border_l_2()
-                            .border_color(p.accent)
+                            .border_color(p.border)
                             .hover(|b| b.bg(p.hover))
                             .cursor_pointer()
                             .on_click(self.on(move |shell, _: &ClickEvent, _, cx| {
@@ -6231,7 +7775,7 @@ impl Shell {
                                         div()
                                             .text_size(px(11.))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(p.accent)
+                                            .text_color(p.fg)
                                             .child(sender),
                                     )
                                     .child(
@@ -6716,9 +8260,9 @@ impl Shell {
                                         .flex()
                                         .items_center()
                                         .rounded(px(radius::CHIP))
-                                        .bg(p.accent)
+                                        .bg(p.fg)
                                         .text_size(px(text::FOOTNOTE))
-                                        .text_color(p.on_accent)
+                                        .text_color(p.surface)
                                         .hover(|b| b.opacity(0.88))
                                         .cursor_pointer()
                                         .child(format!("Undo {}", cp.files.len()))
@@ -6838,11 +8382,17 @@ impl Shell {
                         .tooltip(tooltip(p, "More actions"))
                         .child(icon("ellipsis", 14., if more_open { p.fg } else { p.subtle }))
                         .on_click(self.on(move |shell, _, _, cx| {
-                            shell.open_turn_menu = if shell.open_turn_menu == Some(turn_index) {
-                                None
+                            if shell.open_turn_menu == Some(turn_index) {
+                                shell.open_turn_menu = None;
+                            } else if shell
+                                .turn_menu_closed
+                                .as_ref()
+                                .is_some_and(|(t, at)| *t == turn_index && at.elapsed() < Duration::from_millis(250))
+                            {
+                                shell.turn_menu_closed = None;
                             } else {
-                                Some(turn_index)
-                            };
+                                shell.open_turn_menu = Some(turn_index);
+                            }
                             cx.notify();
                         })),
                 )
@@ -6861,9 +8411,12 @@ impl Shell {
                                             .p(px(4.))
                                             .flex()
                                             .flex_col()
-                                            .on_mouse_down_out(self.on(|shell, _, _, cx| {
-                                                shell.open_turn_menu = None;
-                                                cx.notify();
+                                            .on_mouse_down_out(self.on(move |shell, _, _, cx| {
+                                                if shell.open_turn_menu == Some(turn_index) {
+                                                    shell.turn_menu_closed = Some((turn_index, Instant::now()));
+                                                    shell.open_turn_menu = None;
+                                                    cx.notify();
+                                                }
                                             }))
                                             .child(
                                                 menu_item(
@@ -7039,8 +8592,9 @@ impl Shell {
         div().w_full().flex().justify_center().child(body).into_any_element()
     }
 
-    fn trail_row(&self, turn: usize, index: usize, step: &Step, live: bool) -> AnyElement {
+    fn trail_row(&self, id_prefix: &'static str, turn: usize, index: usize, step: &Step, live: bool) -> AnyElement {
         let p = self.palette;
+        let is_prior = id_prefix == "prior";
         match step {
             Step::Thought(thought) => {
                 let thinking = live && thought.seconds.is_none();
@@ -7054,7 +8608,7 @@ impl Shell {
                     .flex_col()
                     .child(
                         div()
-                            .id(ElementId::Name(format!("thought-{turn}-{index}").into()))
+                            .id(ElementId::Name(format!("{id_prefix}-thought-{turn}-{index}").into()))
                             .h(px(28.))
                             .flex()
                             .items_center()
@@ -7068,13 +8622,11 @@ impl Shell {
                             .child(icon(if thought.expanded { "chevron-down" } else { "chevron-right" }, 13., p.subtle))
                             .on_click(self.on(move |shell, _: &ClickEvent, _, cx| {
                                 let session = &mut shell.sessions[shell.active];
-                                if let Some(Step::Thought(t)) = session
-                                    .conversation
-                                    .turns
-                                    .get_mut(turn)
-                                    .and_then(|t| t.steps.get_mut(index))
-                                {
-                                    t.expanded = !t.expanded;
+                                if let Some(t_obj) = session.conversation.turns.get_mut(turn) {
+                                    let list = if is_prior { &mut t_obj.prior_steps } else { &mut t_obj.steps };
+                                    if let Some(Step::Thought(t)) = list.get_mut(index) {
+                                        t.expanded = !t.expanded;
+                                    }
                                 }
                                 shell.remeasure(turn);
                                 cx.notify();
@@ -7102,28 +8654,31 @@ impl Shell {
                 let has_more_output = !tool.output.is_empty()
                     && (tool.output.lines().count() > 1 || tool.output.chars().count() > 180);
                 // The call a subagent's "Show in transcript" jumped to.
-                let focused = self.focused_tool.as_ref().is_some_and(|(key, t, id)| {
-                    *t == turn && *id == tool.id && *key == self.session().history.key
-                });
+                let focused = !is_prior
+                    && self.focused_tool.as_ref().is_some_and(|(key, t, id)| {
+                        *t == turn && *id == tool.id && *key == self.session().history.key
+                    });
+                let key_id = format!("{}-{turn}-{index}", self.session().history.key);
                 div()
                     .flex()
                     .flex_col()
                     .child(
                         div()
-                            .id(ElementId::Name(format!("tool-{turn}-{index}").into()))
+                            .id(ElementId::Name(format!("{id_prefix}-tool-{turn}-{index}").into()))
                             .flex()
-                            .items_start()
+                            .items_center()
                             .gap(px(2.))
+                            .pr(px(8.))
                             .rounded(px(8.))
                             .border_1()
                             .border_color(if focused { p.border } else { gpui::transparent_black() })
-                            .when(focused, |row| row.bg(p.raised))
+                            .when(focused || expanded, |row| row.bg(p.raised))
                             .hover(|row| row.bg(p.hover))
                             .cursor_pointer()
                             .child(
                                 div()
                                     .h(px(32.))
-                                    .pl(px(6.))
+                                    .pl(px(8.))
                                     .flex()
                                     .items_center()
                                     .child(icon(tool_icon(&tool.kind), 15., p.subtle)),
@@ -7133,10 +8688,19 @@ impl Shell {
                                     .flex_1()
                                     .min_w_0()
                                     .overflow_hidden()
-                                    .child(ToolCallRowEl::new(kit_call(tool), clock::now()).theme(p.theme)),
+                                    .child(
+                                        ToolCallRowEl::new(kit_call(tool), clock::now())
+                                            .theme(p.theme)
+                                            .hide_kind_dot(true),
+                                    ),
                             )
+                            .child(icon(
+                                if expanded { "chevron-down" } else { "chevron-right" },
+                                13.,
+                                p.subtle,
+                            ))
                             .on_click(self.on(move |shell, _: &ClickEvent, _, cx| {
-                                shell.toggle_tool_expanded(turn, index, cx);
+                                shell.toggle_tool_expanded(is_prior, turn, index, cx);
                             })),
                     )
                     .when(failed && !live, |c| {
@@ -7149,14 +8713,14 @@ impl Shell {
                                 .items_center()
                                 .gap(px(8.))
                                 .child(retry_button(
-                                    ElementId::Name(format!("retry-tool-{turn}-{index}").into()),
+                                    ElementId::Name(format!("{id_prefix}-retry-tool-{turn}-{index}").into()),
                                     p,
                                     self.on(move |shell, _, window, cx| shell.retry_turn(turn, window, cx)),
                                 ))
                                 .when(has_more_output, |row| {
                                     row.child(
                                         div()
-                                            .id(ElementId::Name(format!("tool-details-{turn}-{index}").into()))
+                                            .id(ElementId::Name(format!("{id_prefix}-tool-details-{turn}-{index}").into()))
                                             .h(px(24.))
                                             .px(px(8.))
                                             .flex()
@@ -7168,32 +8732,178 @@ impl Shell {
                                             .cursor_pointer()
                                             .child(if expanded { "Hide details" } else { "Show details" })
                                             .on_click(self.on(move |shell, _: &ClickEvent, _, cx| {
-                                                shell.toggle_tool_expanded(turn, index, cx);
+                                                shell.toggle_tool_expanded(is_prior, turn, index, cx);
                                             })),
                                     )
                                 }),
                         )
                     })
                     .when(expanded, |c| {
-                        let body = if tool.output.is_empty() {
-                            tool.target.clone().unwrap_or_else(|| tool.title.clone())
+                        let cmd_text = tool
+                            .command
+                            .clone()
+                            .or_else(|| tool.code.clone())
+                            .or_else(|| tool.target.clone())
+                            .unwrap_or_else(|| tool.title.clone());
+                        let out_text = if tool.output.trim().is_empty() {
+                            if live && tool.live() {
+                                "Running…".to_owned()
+                            } else {
+                                "No output captured.".to_owned()
+                            }
                         } else {
                             tool.output.clone()
                         };
+                        let cmd_copy = cmd_text.clone();
+                        let out_copy = tool.output.clone();
+                        let cmd_fb_key = format!("tool-cmd-{id_prefix}-{key_id}");
+                        let out_fb_key = format!("tool-out-{id_prefix}-{key_id}");
+                        let cmd_fb = self.feedback_label(&cmd_fb_key).map(str::to_owned);
+                        let out_fb = self.feedback_label(&out_fb_key).map(str::to_owned);
                         c.child(
                             div()
-                                .ml(px(30.))
+                                .id(ElementId::Name(format!("{id_prefix}-tool-drawer-{turn}-{index}").into()))
+                                .ml(px(28.))
                                 .my(px(4.))
                                 .p(px(10.))
-                                .max_h(px(260.))
-                                .overflow_hidden()
+                                .max_h(px(280.))
+                                .overflow_y_scroll()
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.))
                                 .rounded(px(radius::ROW))
                                 .bg(p.strip)
-                                .font_family(theme::MONO)
-                                .text_size(px(12.))
-                                .line_height(px(18.))
-                                .text_color(p.muted)
-                                .children(body.lines().take(80).map(|l| div().child(l.to_owned()))),
+                                .border_1()
+                                .border_color(p.hairline)
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(p.subtle)
+                                                        .child("Command"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id(ElementId::Name(format!("{id_prefix}-cmd-copy-{turn}-{index}").into()))
+                                                        .h(px(20.))
+                                                        .px(px(6.))
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(4.))
+                                                        .rounded(px(5.))
+                                                        .text_size(px(11.))
+                                                        .text_color(if cmd_fb.is_some() { p.fg } else { p.subtle })
+                                                        .hover(|b| b.bg(p.hover).text_color(p.fg))
+                                                        .cursor_pointer()
+                                                        .child(icon(if cmd_fb.is_some() { "check" } else { "copy" }, 11., p.subtle))
+                                                        .child(cmd_fb.unwrap_or_else(|| "Copy".into()))
+                                                        .on_click(self.on(move |shell, _: &ClickEvent, _, cx| {
+                                                            shell.copy_with_feedback(
+                                                                cmd_fb_key.clone(),
+                                                                "Copied",
+                                                                cmd_copy.clone(),
+                                                                cx,
+                                                            );
+                                                        })),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .p(px(8.))
+                                                .rounded(px(6.))
+                                                .bg(p.surface)
+                                                .font_family(theme::MONO)
+                                                .text_size(px(12.))
+                                                .line_height(px(17.))
+                                                .text_color(p.fg)
+                                                .children(cmd_text.lines().take(40).map(|l| div().child(l.to_owned()))),
+                                        ),
+                                )
+                                .when(!tool.locations.is_empty(), |d| {
+                                    d.child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .gap(px(4.))
+                                            .children(tool.locations.iter().map(|loc| {
+                                                div()
+                                                    .px(px(6.))
+                                                    .py(px(2.))
+                                                    .rounded(px(5.))
+                                                    .bg(p.surface)
+                                                    .font_family(theme::MONO)
+                                                    .text_size(px(11.))
+                                                    .text_color(p.muted)
+                                                    .child(loc.clone())
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(p.subtle)
+                                                        .child("Output"),
+                                                )
+                                                .when(!out_copy.is_empty(), |hdr| {
+                                                    hdr.child(
+                                                        div()
+                                                            .id(ElementId::Name(format!("{id_prefix}-out-copy-{turn}-{index}").into()))
+                                                            .h(px(20.))
+                                                            .px(px(6.))
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(4.))
+                                                            .rounded(px(5.))
+                                                            .text_size(px(11.))
+                                                            .text_color(if out_fb.is_some() { p.fg } else { p.subtle })
+                                                            .hover(|b| b.bg(p.hover).text_color(p.fg))
+                                                            .cursor_pointer()
+                                                            .child(icon(if out_fb.is_some() { "check" } else { "copy" }, 11., p.subtle))
+                                                            .child(out_fb.unwrap_or_else(|| "Copy".into()))
+                                                            .on_click(self.on(move |shell, _: &ClickEvent, _, cx| {
+                                                                shell.copy_with_feedback(
+                                                                    out_fb_key.clone(),
+                                                                    "Copied",
+                                                                    out_copy.clone(),
+                                                                    cx,
+                                                                );
+                                                            })),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .p(px(8.))
+                                                .rounded(px(6.))
+                                                .bg(p.surface)
+                                                .font_family(theme::MONO)
+                                                .text_size(px(12.))
+                                                .line_height(px(17.))
+                                                .text_color(p.muted)
+                                                .children(out_text.lines().take(120).map(|l| div().child(l.to_owned()))),
+                                        ),
+                                ),
                         )
                     })
                     .into_any_element()
@@ -7212,7 +8922,7 @@ impl Shell {
             Some(TabKind::Context) => self.context_view(cx),
             // Coming-soon kinds never open (`PaneTabs::open` refuses them).
             Some(_) => div().into_any_element(),
-            None => self.empty_pane_view(cx).into_any_element(),
+            None => self.empty_pane_view(window, cx).into_any_element(),
         };
         // Its own column beside the conversation (reference layout): same surface, a hairline between,
         // the tab row level with the conversation's header, under the window's title strip.
@@ -7227,8 +8937,16 @@ impl Shell {
             .child(div().flex_1().min_h_0().child(body))
     }
 
-    fn empty_pane_view(&self, cx: &Context<Self>) -> Div {
+    fn empty_pane_view(&self, window: &Window, cx: &Context<Self>) -> Div {
         let p = self.palette;
+        let menu_state = if self.menu.is_open(Menu::EmptyTabs) {
+            Some((true, self.menu.opened_at()))
+        } else {
+            self.menu.closing().and_then(|(k, at)| {
+                (k == Menu::EmptyTabs && !motion::reduced() && at.elapsed() < motion::GOOEY_CLOSE)
+                    .then_some((false, at))
+            })
+        };
         let pills = TabKind::ALL
             .into_iter()
             .filter(|kind| kind.available())
@@ -7263,20 +8981,73 @@ impl Shell {
             .px(px(24.))
             .child(
                 div()
-                    .id("pane-empty-add")
-                    .size(px(40.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_full()
-                    .bg(p.raised)
-                    .border_1()
-                    .border_color(p.hairline)
-                    .hover(|b| b.bg(p.hover).border_color(p.border))
-                    .cursor_pointer()
-                    .tooltip(tooltip(p, "Choose a tab to open"))
-                    .child(icon("plus", 18., p.fg))
-                    .on_click(cx.listener(|shell, _, _, cx| shell.toggle_menu(Menu::Tabs, cx))),
+                    .relative()
+                    .child(
+                        div()
+                            .id("pane-empty-add")
+                            .relative()
+                            .size(px(40.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .bg(p.raised)
+                            .border_1()
+                            .border_color(p.hairline)
+                            .when(self.menu.is_open(Menu::EmptyTabs), |b| b.bg(p.hover).border_color(p.border))
+                            .hover(|b| b.bg(p.hover).border_color(p.border))
+                            .cursor_pointer()
+                            .tooltip(tooltip(p, "Choose a tab to open"))
+                            .child(icon("plus", 18., p.fg))
+                            .child(self.triggers.track(Menu::EmptyTabs))
+                            .on_click(cx.listener(|shell, _, _, cx| shell.toggle_menu(Menu::EmptyTabs, cx))),
+                    )
+                    .when_some(menu_state, |wrap, (opening, at)| {
+                        let want = self.tabs_menu_height();
+                        let room = (f32::from(window.viewport_size().height) - 160. - glass::MARGIN).max(120.);
+                        let full_h = want.min(room);
+                        let morph = if opening {
+                            motion::gooey(at.elapsed(), motion::reduced())
+                        } else {
+                            motion::gooey_close(at.elapsed(), motion::reduced())
+                        };
+                        wrap.child(
+                            div().absolute().top(px(44.)).left(px(-108.)).child(
+                                deferred(
+                                    anchored()
+                                        .anchor(gpui::Anchor::TopLeft)
+                                        .snap_to_window_with_margin(px(glass::MARGIN))
+                                        .child(
+                                            glass::surface(
+                                                p,
+                                                motion::lerp(GOOEY_START / 2., radius::MENU, morph.shape),
+                                            )
+                                            .id("empty-tabs-menu")
+                                            .occlude()
+                                            .w(px(motion::lerp(GOOEY_START, 256., morph.width)))
+                                            .h(px(motion::lerp(GOOEY_START, full_h, morph.height)))
+                                            .when(opening, |s| {
+                                                s.on_mouse_down_out(cx.listener(
+                                                    |shell, event: &MouseDownEvent, _, cx| {
+                                                        shell.press_outside_menu(event.position, cx)
+                                                    },
+                                                ))
+                                            })
+                                            .child(
+                                                div()
+                                                    .id("empty-tabs-menu-rows")
+                                                    .w(px(256.))
+                                                    .h(px(full_h))
+                                                    .overflow_y_scroll()
+                                                    .opacity(morph.content)
+                                                    .child(self.tabs_menu(cx)),
+                                            ),
+                                        ),
+                                )
+                                .with_priority(1),
+                            ),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -7389,6 +9160,14 @@ impl Shell {
                 }))
         });
         let menu_open = self.menu.is_open(Menu::Tabs);
+        let tabs_menu_state = if menu_open {
+            Some((true, self.menu.opened_at()))
+        } else {
+            self.menu.closing().and_then(|(k, at)| {
+                (k == Menu::Tabs && !motion::reduced() && at.elapsed() < motion::GOOEY_CLOSE)
+                    .then_some((false, at))
+            })
+        };
         let add = div()
             .relative()
             .flex_none()
@@ -7404,9 +9183,15 @@ impl Shell {
                 .child(self.triggers.track(Menu::Tabs))
                 .when(menu_open, |b| b.bg(p.hover)),
             )
-            .when(menu_open, |add| {
+            .when_some(tabs_menu_state, |add, (opening, at)| {
                 let want = self.tabs_menu_height();
                 let room = (f32::from(window.viewport_size().height) - 80. - glass::MARGIN).max(120.);
+                let full_h = want.min(room);
+                let morph = if opening {
+                    motion::gooey(at.elapsed(), motion::reduced())
+                } else {
+                    motion::gooey_close(at.elapsed(), motion::reduced())
+                };
                 add.child(
                     div().absolute().top(px(30. + glass::GAP)).left_0().child(
                         deferred(
@@ -7414,16 +9199,30 @@ impl Shell {
                                 .anchor(gpui::Anchor::TopLeft)
                                 .snap_to_window_with_margin(px(glass::MARGIN))
                                 .child(
-                                    glass::surface(p, radius::MENU)
-                                        .id("tabs-menu")
-                                        .occlude()
-                                        .w(px(256.))
-                                        .max_h(px(want.min(room)))
-                                        .overflow_y_scroll()
-                                        .on_mouse_down_out(cx.listener(|shell, event: &MouseDownEvent, _, cx| {
-                                            shell.press_outside_menu(event.position, cx)
-                                        }))
-                                        .child(self.tabs_menu(cx)),
+                                    glass::surface(
+                                        p,
+                                        motion::lerp(GOOEY_START / 2., radius::MENU, morph.shape),
+                                    )
+                                    .id("tabs-menu")
+                                    .occlude()
+                                    .w(px(motion::lerp(GOOEY_START, 256., morph.width)))
+                                    .h(px(motion::lerp(GOOEY_START, full_h, morph.height)))
+                                    .when(opening, |s| {
+                                        s.on_mouse_down_out(cx.listener(
+                                            |shell, event: &MouseDownEvent, _, cx| {
+                                                shell.press_outside_menu(event.position, cx)
+                                            },
+                                        ))
+                                    })
+                                    .child(
+                                        div()
+                                            .id("tabs-menu-rows")
+                                            .w(px(256.))
+                                            .h(px(full_h))
+                                            .overflow_y_scroll()
+                                            .opacity(morph.content)
+                                            .child(self.tabs_menu(cx)),
+                                    ),
                                 ),
                         )
                         .with_priority(1),
@@ -7493,7 +9292,7 @@ impl Shell {
         let open = &self.session().history.pane.tabs;
         let (pinned, rest) = self.pins.groups();
         let row = |kind: TabKind, is_pinned: bool| {
-            let enabled = editing || kind.available();
+            let enabled = if editing { kind.available() || is_pinned } else { kind.available() };
             let trailing: AnyElement = if editing {
                 icon(if is_pinned { "pin-off" } else { "pin" }, 14., p.muted).into_any_element()
             } else if !kind.available() {
@@ -7865,20 +9664,24 @@ impl Shell {
         let (headline, detail) = match (ratio, window_tokens, ledger.usage) {
             (Some(r), Some(w), Some(usage)) => (
                 format!("{}% full", (r * 100.).round() as u32),
-                format!("{} of {} tokens, as Prime Agent reported after the last turn.", context_info::tokens(usage.input), context_info::tokens(w)),
+                format!(
+                    "{} of {} tokens, as Prime Agent reported after the last turn.",
+                    context_info::tokens(usage.input),
+                    context_info::tokens(w),
+                ),
             ),
             (None, _, Some(usage)) => (
                 format!("{} tokens in use", context_info::tokens(usage.input)),
-                "The window size isn't stated, so there is no share to show.".to_owned(),
+                "The model's window size isn't stated, so there is no percentage to show.".to_owned(),
             ),
             _ => (
-                "Prime Agent doesn't report context usage yet".to_owned(),
-                "The ring fills when the engine reports per-turn usage (upstream ask U10 in docs/backend-spec.md). Nothing here is estimated.".to_owned(),
+                "No token usage reported yet".to_owned(),
+                "Context utilization fills once the active turn reports usage.".to_owned(),
             ),
         };
         let model = session.pickers.model().map(|m| split_provider(m.current_name()).0.to_owned());
         let meter = ledger.meter(session.window, prime_ui_core::ClockMs(clock::now_ms()));
-        let window_card = card()
+        let mut window_card = card()
             .gap(px(4.))
             .child(
                 div()
@@ -7899,8 +9702,8 @@ impl Shell {
                     ),
             )
             .when_some(meter, |c, usage| {
-                // The kit's cell grid of the window, from the one total the engine gives.
-                let cells = usage.grid(30, 4);
+                // 20x5 cell grid (100 cells = 1% per cell) in monochrome/semantic shades.
+                let cells = usage.grid(20, 5);
                 c.child(div().flex().flex_wrap().gap(px(2.)).py(px(4.)).children(cells.into_iter().map(|category| {
                     let fill = if category == prime_ui_core::composer::context::ContextCategory::Free {
                         p.strip
@@ -7919,6 +9722,20 @@ impl Shell {
                     _ => "Not stated by the provider".to_owned(),
                 },
             ));
+        if let Some(u) = ledger.usage {
+            if let Some(out_tok) = u.output {
+                window_card = window_card.child(row("Output tokens", context_info::tokens(out_tok)));
+            }
+            if let Some(cr) = u.cache_read {
+                window_card = window_card.child(row("Cache read", context_info::tokens(cr)));
+            }
+            if let Some(cw) = u.cache_write {
+                window_card = window_card.child(row("Cache write", context_info::tokens(cw)));
+            }
+            if let Some(usd) = u.cost_usd() {
+                window_card = window_card.child(row("Session cost", format!("${usd:.4}")));
+            }
+        }
 
         // The session so far.
         let mut session_card = card()
@@ -7978,6 +9795,7 @@ impl Shell {
             .id("context-view")
             .size_full()
             .overflow_y_scroll()
+            .track_scroll(&self.context_scroll)
             .child(
                 div()
                     .p(px(14.))
@@ -8437,6 +10255,10 @@ impl Shell {
             .as_ref()
             .filter(|(t, _)| *t == active_t)
             .map(|(_, path)| path.clone());
+        let selected_kind = selected_path
+            .as_deref()
+            .and_then(|sp| rec.files.iter().find(|f| f.path == sp))
+            .map(|f| f.status);
         let patch = session.cp_patch.as_ref();
         let read_only = session.origin == SessionOrigin::LocalOnly || session.replay.is_some();
         let conflicts = session
@@ -8445,6 +10267,8 @@ impl Shell {
             .filter(|(t, _)| *t == active_t)
             .map(|(_, files)| files.clone());
         let undone = rec.undone;
+        let confirm_open = session.confirm_undo_turn == Some(active_t) && !undone;
+        let hunk_feedback = self.feedback_label(&format!("cp-hunk-{active_t}")).map(str::to_owned);
 
         div()
             .size_full()
@@ -8475,6 +10299,22 @@ impl Shell {
                             .on_click(cx.listener(move |shell, _, _, cx| shell.open_turn_review(t, cx)))
                     }))
                     .child(div().flex_1())
+                    .when_some(hunk_feedback, |bar, label| {
+                        bar.child(
+                            div()
+                                .h(px(22.))
+                                .px(px(7.))
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .rounded(px(6.))
+                                .bg(p.strip)
+                                .text_size(px(text::FOOTNOTE))
+                                .text_color(p.add)
+                                .child(icon("check", 11., p.add))
+                                .child(label),
+                        )
+                    })
                     .when(!read_only && !rec.files.is_empty(), |bar| {
                         bar.child(
                             div()
@@ -8492,18 +10332,107 @@ impl Shell {
                                 .text_color(p.fg)
                                 .hover(|b| b.bg(p.hover))
                                 .cursor_pointer()
-                                .child(icon("undo", 11., p.muted))
+                                .child(icon(if undone { "history" } else { "undo" }, 11., p.muted))
                                 .child(if undone { "Redo turn" } else { "Undo turn" })
                                 .on_click(cx.listener(move |shell, _, _, cx| {
                                     if undone {
                                         shell.redo_turn(active_t, cx);
                                     } else {
-                                        shell.undo_turn(active_t, cx);
+                                        let s = &mut shell.sessions[shell.active];
+                                        s.confirm_undo_turn = if s.confirm_undo_turn == Some(active_t) {
+                                            None
+                                        } else {
+                                            Some(active_t)
+                                        };
+                                        s.undo_conflicts = None;
+                                        shell.remeasure(active_t);
+                                        cx.notify();
                                     }
                                 })),
                         )
                     }),
             )
+            .when(confirm_open, |col| {
+                let shown_files: Vec<String> = rec.files.iter().take(4).map(|f| f.path.clone()).collect();
+                let extra = rec.files.len().saturating_sub(shown_files.len());
+                col.child(
+                    div()
+                        .mx(px(10.))
+                        .mb(px(6.))
+                        .p(px(10.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .rounded(px(radius::ROW))
+                        .bg(p.raised)
+                        .border_1()
+                        .border_color(p.border)
+                        .child(
+                            div()
+                                .text_size(px(text::FOOTNOTE))
+                                .text_color(p.fg)
+                                .child(format!(
+                                    "Restore {} {} to pre-turn state?",
+                                    rec.files.len(),
+                                    if rec.files.len() == 1 { "file" } else { "files" }
+                                )),
+                        )
+                        .children(shown_files.into_iter().map(|path| {
+                            div()
+                                .font_family(theme::MONO)
+                                .text_size(px(11.5))
+                                .text_color(p.muted)
+                                .truncate()
+                                .child(path)
+                        }))
+                        .when(extra > 0, |box_div| {
+                            box_div.child(div().text_size(px(text::FOOTNOTE)).text_color(p.subtle).child(format!("… and {extra} more")))
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .id(("cp-undo-cancel", active_t))
+                                        .h(px(22.))
+                                        .px(px(8.))
+                                        .flex()
+                                        .items_center()
+                                        .rounded(px(5.))
+                                        .text_size(px(text::FOOTNOTE))
+                                        .text_color(p.muted)
+                                        .hover(|b| b.bg(p.hover).text_color(p.fg))
+                                        .cursor_pointer()
+                                        .child("Cancel")
+                                        .on_click(cx.listener(move |shell, _, _, cx| {
+                                            shell.sessions[shell.active].confirm_undo_turn = None;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .id(("cp-undo-confirm", active_t))
+                                        .h(px(22.))
+                                        .px(px(9.))
+                                        .flex()
+                                        .items_center()
+                                        .rounded(px(5.))
+                                        .bg(p.fg)
+                                        .text_size(px(text::FOOTNOTE))
+                                        .text_color(p.surface)
+                                        .hover(|b| b.opacity(0.88))
+                                        .cursor_pointer()
+                                        .child(format!("Undo {}", rec.files.len()))
+                                        .on_click(cx.listener(move |shell, _, _, cx| {
+                                            shell.undo_turn(active_t, cx);
+                                        })),
+                                ),
+                        ),
+                )
+            })
             .when(!rec.skipped.is_empty(), |col| {
                 col.child(
                     div()
@@ -8532,9 +10461,36 @@ impl Shell {
                         .bg(p.raised)
                         .border_1()
                         .border_color(p.warning)
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
                         .text_size(px(text::FOOTNOTE))
                         .text_color(p.warning)
-                        .child(format!("Conflict — modified after turn: {}", conflict_files.join(", "))),
+                        .child(icon("circle-alert", 13., p.warning))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(format!("Conflict — modified after turn: {}", conflict_files.join(", "))),
+                        )
+                        .child(
+                            div()
+                                .id(("cp-conflict-x", active_t))
+                                .size(px(18.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(4.))
+                                .hover(|b| b.bg(p.hover))
+                                .cursor_pointer()
+                                .child(icon("x", 11., p.subtle))
+                                .on_click(cx.listener(move |shell, _, _, cx| {
+                                    shell.sessions[shell.active].undo_conflicts = None;
+                                    shell.remeasure(active_t);
+                                    cx.notify();
+                                })),
+                        ),
                 )
             })
             .child(
@@ -8547,6 +10503,9 @@ impl Shell {
                         let selected = selected_path.as_deref() == Some(file.path.as_str());
                         let path_click = file.path.clone();
                         let path_revert = file.path.clone();
+                        let row_feedback = self
+                            .feedback_label(&format!("cp-file-{active_t}-{}", file.path))
+                            .map(str::to_owned);
                         let group: SharedString = format!("cp-file-row-{index}").into();
                         let code = file.status.code();
                         div()
@@ -8581,6 +10540,18 @@ impl Shell {
                                     })
                                     .child(code),
                             )
+                            .when_some(row_feedback, |row, label| {
+                                row.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(3.))
+                                        .text_size(px(11.))
+                                        .text_color(p.add)
+                                        .child(icon("check", 11., p.add))
+                                        .child(label),
+                                )
+                            })
                             .when(!read_only && !undone, |row| {
                                 row.child(
                                     div()
@@ -8655,7 +10626,17 @@ impl Shell {
                                                 .bg(p.raised)
                                                 .rounded(px(4.))
                                                 .child(div().flex_1().truncate().text_color(p.subtle).child(hunk_header))
-                                                .when(!read_only && !undone, |hdr| {
+                                                .when(
+                                                    !read_only
+                                                        && !undone
+                                                        && matches!(
+                                                            selected_kind,
+                                                            Some(
+                                                                checkpoints::ChangeKind::Modified
+                                                                    | checkpoints::ChangeKind::Renamed
+                                                            )
+                                                        ),
+                                                    |hdr| {
                                                     hdr.child(
                                                         div()
                                                             .id(("cp-revert-hunk", hunk_idx))
@@ -8740,9 +10721,7 @@ impl Shell {
                             let has_error = !running && turn_has_error(turn);
                             let preview = turn_tick_preview(turn, i, running);
                             let group_name: SharedString = format!("turn-tick-row-{i}").into();
-                            let bar = if running {
-                                div().w(px(18.)).h(px(3.)).rounded_full().bg(p.accent)
-                            } else if is_active {
+                            let bar = if running || is_active {
                                 div().w(px(18.)).h(px(3.)).rounded_full().bg(p.fg)
                             } else if has_error {
                                 div()
@@ -8800,6 +10779,10 @@ impl Focusable for Shell {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.last_system_dark = matches!(
+            window.appearance(),
+            WindowAppearance::Dark | WindowAppearance::VibrantDark
+        );
         if !self.pending_engine_sessions.is_empty() {
             let pending = std::mem::take(&mut self.pending_engine_sessions);
             for hist in pending {
@@ -8836,9 +10819,21 @@ impl Render for Shell {
         if self.commands.is_some() && self.commands_reveal.gone(now) {
             self.commands = None;
         }
+        if self.mention_popup.is_some() && self.mention_reveal.gone(now) {
+            self.mention_popup = None;
+        }
+        if self.ctx.is_some() && self.ctx_reveal.gone(now) {
+            self.ctx = None;
+        }
         if self.settings.is_some() && self.settings_reveal.gone(now) {
             self.settings = None;
+            if self.pending_settings_apply {
+                self.pending_settings_apply = false;
+                self.apply_closed_settings(cx);
+            }
         }
+        // Expire completed popover exit transitions once their close window finishes.
+        let _ = self.menu.rendered(now, motion::reduced());
         // A pick the agent has confirmed (or answered otherwise) stops overriding the current one.
         if let Some(pending) = self.sessions[self.active].effort_pending
             && let Some(option) = self.sessions[self.active].pickers.effort()
@@ -8848,6 +10843,7 @@ impl Render for Shell {
         }
         let overlay_moving = (self.commands.is_some() && self.commands_reveal.value(now).1)
             || (self.mention_popup.is_some() && self.mention_reveal.value(now).1)
+            || (self.ctx.is_some() && self.ctx_reveal.value(now).1)
             || (self.settings.is_some() && self.settings_reveal.value(now).1)
             || self.gear.value(now).1
             || self.menu_morphing();
@@ -8967,17 +10963,15 @@ impl Render for Shell {
         // It fades in, rises 10 px and grows from 0.98 to 1 (its edges move in 1% of the window
         // each side), and closes the same way, faster.
         let (shown, _) = self.settings_reveal.value(now);
-        let viewport = window.viewport_size();
         let rest = 1. - shown;
-        let (inset_x, inset_y, rise) = (f32::from(viewport.width) * 0.01 * rest, f32::from(viewport.height) * 0.01 * rest, 10. * rest);
+        let rise = 10. * rest;
         let settings_open = self.settings_reveal.shown();
         let settings_screen = self.settings.clone().map(|settings| {
             div()
                 .absolute()
-                .left(px(inset_x))
-                .right(px(inset_x))
-                .top(px(inset_y + rise))
-                .bottom(px(inset_y - rise))
+                .inset_0()
+                .top(px(rise))
+                .bottom(px(-rise))
                 .opacity(shown)
                 .when(settings_open, |screen| screen.occlude())
                 .flex()
@@ -9011,21 +11005,26 @@ impl Render for Shell {
                     shell.cancel_edit_turn(window, cx);
                 } else if shell.open_turn_menu.take().is_some() {
                     cx.notify();
-                } else if let Some(menu) = shell.ctx.as_mut() {
+                } else if shell.ctx_reveal.shown() && shell.ctx.is_some() {
                     // Escape steps out of a submenu first, then closes.
-                    if menu.in_sub && menu.sub.is_some() {
-                        menu.sub = None;
-                        menu.in_sub = false;
+                    let in_sub = shell.ctx.as_ref().is_some_and(|m| m.in_sub && m.sub.is_some());
+                    if in_sub {
+                        if let Some(menu) = shell.ctx.as_mut() {
+                            menu.sub = None;
+                            menu.in_sub = false;
+                        }
                         cx.notify();
                     } else {
                         shell.close_ctx(true, window, cx);
                     }
                 } else if shell.palette_live() {
                     shell.close_palette(window, cx);
-                } else if shell.mention_popup.is_some() {
+                } else if shell.mention_popup.is_some() && shell.mention_reveal.shown() {
                     shell.close_mentions(cx);
                 } else if shell.menu.escape() {
                     cx.notify();
+                } else if shell.sessions[shell.active].reply_to.is_some() {
+                    shell.clear_reply(cx);
                 } else {
                     shell.stop(cx)
                 }
@@ -9088,6 +11087,16 @@ fn active_turn_index(turn_count: usize, following_tail: bool, scroll_top_ix: usi
         Some(turn_count - 1)
     } else {
         Some(scroll_top_ix.min(turn_count - 1))
+    }
+}
+
+fn mode_icon(mode: ModeEnvelope) -> &'static str {
+    match mode {
+        ModeEnvelope::Code => "code",
+        ModeEnvelope::Plan => "list-checks",
+        ModeEnvelope::Architect => "layers",
+        ModeEnvelope::Debug => "wrench",
+        ModeEnvelope::Ask => "message-square",
     }
 }
 
@@ -9691,6 +11700,7 @@ mod tests {
             expanded: false,
             kind: "execute".into(),
             target: Some("cargo test".into()),
+            command: None,
             locations: Vec::new(),
             code: None,
             diff_count: None,
@@ -9715,6 +11725,7 @@ mod tests {
             expanded: false,
             kind: "execute".into(),
             target: Some("import heapq".into()),
+            command: None,
             locations: Vec::new(),
             code: None,
             diff_count: None,
@@ -9786,6 +11797,7 @@ mod tests {
                 expanded: false,
                 kind: "execute".into(),
                 target: None,
+                command: None,
                 locations: Vec::new(),
                 code: None,
                 diff_count: None,

@@ -74,6 +74,7 @@ fn test_options(script_spec: String, state_file: Option<PathBuf>, reconnect: Rec
         reconnect,
         executable_override: Some(fake_engine_exe()),
         child_env_overrides: env_overrides,
+        mcp_servers: Vec::new(),
     }
 }
 

@@ -51,6 +51,8 @@ pub struct ToolCallRowEl {
     call: ToolCall,
     now: ClockMs,
     theme: &'static Theme,
+    mono: &'static str,
+    hide_kind_dot: bool,
 }
 
 impl ToolCallRowEl {
@@ -60,12 +62,26 @@ impl ToolCallRowEl {
             call,
             now,
             theme: &Theme::DARK,
+            mono: if cfg!(windows) { "Consolas" } else { "monospace" },
+            hide_kind_dot: false,
         }
     }
 
     /// Use another theme.
     pub fn theme(mut self, t: &'static Theme) -> Self {
         self.theme = t;
+        self
+    }
+
+    /// Override the monospace font family.
+    pub fn mono(mut self, mono: &'static str) -> Self {
+        self.mono = mono;
+        self
+    }
+
+    /// Hides the fallback `·` bullet when a `RowGlyph::Kind(_)` is rendered inside an external card.
+    pub fn hide_kind_dot(mut self, hide: bool) -> Self {
+        self.hide_kind_dot = hide;
         self
     }
 }
@@ -76,10 +92,11 @@ impl RenderOnce for ToolCallRowEl {
         let v = row_view(&self.call, VerbPack::neutral(), self.now);
         let g = match v.glyph {
             RowGlyph::Loader => SPIN[(self.now.0 / 100) as usize % SPIN.len()],
+            RowGlyph::Kind(_) if self.hide_kind_dot => "",
             RowGlyph::Kind(_) => "·",
             x => x.text(),
         };
-        let mono = "JetBrains Mono";
+        let mono = self.mono;
         div()
             .flex()
             .flex_col()
@@ -92,21 +109,26 @@ impl RenderOnce for ToolCallRowEl {
                     .px(px(8.))
                     .rounded(px(8.))
                     .text_size(px(13.))
+                    .when(!g.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .w(px(16.))
+                                .ml(px(v.nudge_px))
+                                .text_color(tone(t, v.tone))
+                                .child(g),
+                        )
+                    })
                     .child(
                         div()
-                            .w(px(16.))
-                            .ml(px(v.nudge_px))
-                            .text_color(tone(t, v.tone))
-                            .child(g),
-                    )
-                    .child(
-                        div()
+                            .flex_none()
                             .text_color(c(t, ColorRole::FgDefault))
                             .child(v.verb.clone()),
                     )
                     .when_some(v.target.clone(), |d, tg| {
                         d.child(
                             div()
+                                .min_w_0()
+                                .truncate()
                                 .font_family(mono)
                                 .text_size(px(12.))
                                 .text_color(c(t, ColorRole::FgMuted))
@@ -116,6 +138,8 @@ impl RenderOnce for ToolCallRowEl {
                     .when_some(v.preview.clone(), |d, p| {
                         d.child(
                             div()
+                                .min_w_0()
+                                .truncate()
                                 .font_family(mono)
                                 .text_size(px(11.5))
                                 .text_color(c(t, ColorRole::FgSubtle))
@@ -149,6 +173,7 @@ impl RenderOnce for ToolCallRowEl {
                     div()
                         .ml(px(32.))
                         .mr(px(8.))
+                        .mb(px(4.))
                         .px(px(10.))
                         .py(px(6.))
                         .rounded(px(6.))

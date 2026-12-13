@@ -1,9 +1,10 @@
 use std::{
     env,
-    fs::File,
-    io::{self, Read},
+    fs::{self, File},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -86,6 +87,206 @@ impl Attachment {
             })
             .map_err(|error: io::Error| format!("{name} · {error}"))
     }
+
+    /// Creates an image [`Attachment`] directly from clipboard bytes (PNG/JPEG/WEBP/GIF, BMP, or Win32 `CF_DIB`).
+    pub fn from_image_bytes(name: String, bytes: Vec<u8>) -> Result<Self, String> {
+        static CLIPBOARD_SEQ: AtomicU64 = AtomicU64::new(1);
+
+        if bytes.is_empty() {
+            return Err("Clipboard image is empty.".into());
+        }
+        if bytes.len() as u64 > IMAGE_LIMIT {
+            return Err("Images must be 5 MB or smaller.".into());
+        }
+
+        let (mime, ext, final_bytes) = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            ("image/png", "png", bytes)
+        } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+            ("image/jpeg", "jpg", bytes)
+        } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+            ("image/webp", "webp", bytes)
+        } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+            ("image/gif", "gif", bytes)
+        } else if bytes.starts_with(b"BM") && bytes.len() >= 54 {
+            let off = u32::from_le_bytes([bytes[10], bytes[11], bytes[12], bytes[13]]) as usize;
+            let dib = &bytes[14..];
+            let png = dib_to_png(dib, off.saturating_sub(14))?;
+            if png.len() as u64 > IMAGE_LIMIT {
+                return Err("Converted PNG exceeds 5 MB limit.".into());
+            }
+            ("image/png", "png", png)
+        } else if bytes.len() >= 40
+            && matches!(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]), 40 | 52 | 56 | 108 | 124)
+        {
+            let hdr_size = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+            let png = dib_to_png(&bytes, hdr_size)?;
+            if png.len() as u64 > IMAGE_LIMIT {
+                return Err("Converted PNG exceeds 5 MB limit.".into());
+            }
+            ("image/png", "png", png)
+        } else {
+            return Err("Unsupported clipboard image format.".into());
+        };
+
+        let seq = CLIPBOARD_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = env::temp_dir().join("prime-agent-desktop").join("clipboard");
+        let _ = fs::create_dir_all(&dir);
+        let stem = Path::new(&name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("pasted-image");
+        let display_name = if name.contains('.') {
+            format!("{stem}.{ext}")
+        } else {
+            format!("{name}.{ext}")
+        };
+        let temp_path = dir.join(format!("{}-{}-{seq}.{ext}", std::process::id(), stem));
+        let mut f = File::create(&temp_path).map_err(|e| format!("Could not stage clipboard image: {e}"))?;
+        f.write_all(&final_bytes)
+            .map_err(|e| format!("Could not write clipboard image: {e}"))?;
+        let uri = Url::from_file_path(&temp_path)
+            .map(|u| u.to_string())
+            .unwrap_or_else(|_| format!("file:///{display_name}"));
+        let size = final_bytes.len();
+        let content = json!({
+            "type": "image",
+            "uri": uri,
+            "mimeType": mime,
+            "data": STANDARD.encode(final_bytes),
+        });
+        Ok(Self {
+            path: temp_path,
+            name: display_name,
+            size,
+            content,
+        })
+    }
+}
+
+/// Converts a Windows DIB (or stripped BMP body) with 24-bit BGR / 32-bit BGRA pixels into a valid PNG.
+fn dib_to_png(dib: &[u8], pixel_offset: usize) -> Result<Vec<u8>, String> {
+    if dib.len() < 40 {
+        return Err("Clipboard bitmap header too small.".into());
+    }
+    let header_size = u32::from_le_bytes([dib[0], dib[1], dib[2], dib[3]]) as usize;
+    if header_size < 40 || dib.len() < header_size {
+        return Err("Invalid clipboard bitmap header.".into());
+    }
+    let width_i = i32::from_le_bytes([dib[4], dib[5], dib[6], dib[7]]);
+    let height_i = i32::from_le_bytes([dib[8], dib[9], dib[10], dib[11]]);
+    let planes = u16::from_le_bytes([dib[12], dib[13]]);
+    let bpp = u16::from_le_bytes([dib[14], dib[15]]);
+    let compression = u32::from_le_bytes([dib[16], dib[17], dib[18], dib[19]]);
+
+    if width_i <= 0 || height_i == 0 || planes != 1 || !matches!(bpp, 24 | 32) {
+        return Err(format!("Unsupported bitmap layout ({width_i}x{height_i}, {bpp}bpp)."));
+    }
+    if !matches!(compression, 0 | 3) {
+        return Err("Unsupported compressed clipboard bitmap.".into());
+    }
+    let width = width_i as usize;
+    let top_down = height_i < 0;
+    let height = height_i.unsigned_abs() as usize;
+    if width > 16384 || height > 16384 {
+        return Err("Clipboard image dimensions too large.".into());
+    }
+
+    let extra_masks = if compression == 3 && header_size == 40 { 12 } else { 0 };
+    let data_start = pixel_offset.max(header_size + extra_masks);
+    let row_bytes = (width * (bpp as usize)) / 8;
+    let stride = (row_bytes + 3) & !3;
+    let needed = data_start
+        .checked_add(stride.checked_mul(height).ok_or("Bitmap overflow")?)
+        .ok_or("Bitmap size overflow")?;
+    if dib.len() < needed {
+        return Err("Truncated clipboard bitmap pixel data.".into());
+    }
+    let pixels = &dib[data_start..];
+    let mut raw = Vec::with_capacity(height * (1 + width * 4));
+    for y in 0..height {
+        let src_y = if top_down { y } else { height - 1 - y };
+        let row = &pixels[src_y * stride..src_y * stride + row_bytes];
+        raw.push(0); // PNG filter type 0 (None)
+        if bpp == 32 {
+            let mut has_alpha = false;
+            for px in row.chunks_exact(4) {
+                if px[3] != 0 {
+                    has_alpha = true;
+                    break;
+                }
+            }
+            for px in row.chunks_exact(4) {
+                raw.extend_from_slice(&[px[2], px[1], px[0], if has_alpha { px[3] } else { 255 }]);
+            }
+        } else {
+            for px in row.chunks_exact(3) {
+                raw.extend_from_slice(&[px[2], px[1], px[0], 255]);
+            }
+        }
+    }
+    Ok(encode_rgba_png(width as u32, height as u32, &raw))
+}
+
+fn encode_rgba_png(width: u32, height: u32, scanlines: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(scanlines.len() + 128);
+    out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+    ihdr[8] = 8; // bit depth
+    ihdr[9] = 6; // RGBA
+    push_png_chunk(&mut out, b"IHDR", &ihdr);
+
+    // zlib header (CM=8, CINFO=7 => 0x78, FCHECK=0x01) + stored DEFLATE blocks + Adler32
+    let mut zlib = Vec::with_capacity(scanlines.len() + (scanlines.len() / 65535 + 1) * 5 + 6);
+    zlib.push(0x78);
+    zlib.push(0x01);
+    let chunks: Vec<&[u8]> = scanlines.chunks(65535).collect();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let is_last = idx + 1 == chunks.len();
+        zlib.push(u8::from(is_last));
+        let len = chunk.len() as u16;
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(chunk);
+    }
+    zlib.extend_from_slice(&adler32(scanlines).to_be_bytes());
+    push_png_chunk(&mut out, b"IDAT", &zlib);
+    push_png_chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+fn push_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let mut crc_input = Vec::with_capacity(4 + data.len());
+    crc_input.extend_from_slice(kind);
+    crc_input.extend_from_slice(data);
+    out.extend_from_slice(&crc32(&crc_input).to_be_bytes());
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    let (mut s1, mut s2) = (1u32, 0u32);
+    for &b in data {
+        s1 = (s1 + u32::from(b)) % 65521;
+        s2 = (s2 + s1) % 65521;
+    }
+    (s2 << 16) | s1
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -287,5 +488,31 @@ mod tests {
         assert_eq!(changes[0].source.as_deref(), Some(Path::new("old name.rs")));
         assert_eq!(changes[1].path, Path::new("[notes].txt"));
         assert_eq!(changes[2].status, " M");
+    }
+
+    #[test]
+    fn converts_bmp_and_dib_bytes_to_valid_png_attachment() {
+        // Minimal 2x1 24-bit bottom-up BMP (stride padded to 4 bytes => 8 bytes/row)
+        let mut bmp = Vec::new();
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&(54u32 + 8).to_le_bytes()); // file size
+        bmp.extend_from_slice(&0u32.to_le_bytes()); // reserved
+        bmp.extend_from_slice(&54u32.to_le_bytes()); // pixel offset
+        bmp.extend_from_slice(&40u32.to_le_bytes()); // BITMAPINFOHEADER
+        bmp.extend_from_slice(&2i32.to_le_bytes()); // width
+        bmp.extend_from_slice(&1i32.to_le_bytes()); // height
+        bmp.extend_from_slice(&1u16.to_le_bytes()); // planes
+        bmp.extend_from_slice(&24u16.to_le_bytes()); // bpp
+        bmp.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+        bmp.extend_from_slice(&8u32.to_le_bytes()); // image size
+        bmp.extend_from_slice(&[0u8; 16]);
+        bmp.extend_from_slice(&[0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x00, 0x00]); // 2 BGR pixels + padding
+
+        let att = Attachment::from_image_bytes("screenshot".into(), bmp).expect("BMP converts to PNG");
+        assert_eq!(att.content["mimeType"], "image/png");
+        assert!(att.name.ends_with(".png"));
+        let raw_png = fs::read(&att.path).unwrap();
+        assert!(raw_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let _ = fs::remove_file(&att.path);
     }
 }

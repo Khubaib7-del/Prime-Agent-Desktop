@@ -660,6 +660,24 @@ impl ShadowStore {
             before_undo: before_undo.id,
         })
     }
+
+    /// Takes a fresh `TurnEnd` snapshot after a partial per-file or per-hunk revert and returns
+    /// `(after_id, remaining_changes)` relative to `before`, keeping `TurnChanges` synced with disk
+    /// so subsequent full-turn Undo sees no false conflict.
+    pub fn refresh_turn_after(
+        &self,
+        before: &CheckpointId,
+        session_id: &str,
+        turn: u32,
+    ) -> io::Result<(CheckpointId, Vec<FileChange>)> {
+        let snap = self.snapshot(CheckpointLabel {
+            session_id: session_id.to_owned(),
+            turn,
+            phase: Phase::TurnEnd,
+        })?;
+        let files = self.diff(before, &snap.id)?;
+        Ok((snap.id, files))
+    }
 }
 
 fn dir_bytes(root: &Path) -> u64 {
@@ -1157,6 +1175,103 @@ mod tests {
             b"1\n2-edited\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n"
         );
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn revert_hunk_then_undo_turn_has_no_false_conflict() {
+        let (base, ws, store_root) = scratch("hunk_then_undo");
+        let original = b"1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n".to_vec();
+        fs::write(ws.join("demo.txt"), &original).unwrap();
+        let store = ShadowStore::open_at(ws.clone(), store_root);
+        let before = store
+            .snapshot(CheckpointLabel {
+                session_id: "s1".into(),
+                turn: 0,
+                phase: Phase::TurnStart,
+            })
+            .unwrap();
+        fs::write(
+            ws.join("demo.txt"),
+            b"1\n2 UPDATED\n3\n4\n5\n6\n7\n8\n9\n10\n11 UPDATED\n12\n",
+        )
+        .unwrap();
+        let after = store
+            .snapshot(CheckpointLabel {
+                session_id: "s1".into(),
+                turn: 0,
+                phase: Phase::TurnEnd,
+            })
+            .unwrap();
+
+        let diff = store.file_diff(&before.id, &after.id, "demo.txt", None).unwrap();
+        let hunks = parse_hunks(&diff);
+        assert_eq!(hunks.len(), 2);
+
+        // Revert only the second hunk, then reconcile the turn's post-revert snapshot.
+        let reverted = store.revert_hunk("demo.txt", &hunks[1], "s1", 0).unwrap();
+        assert!(matches!(reverted, UndoResult::Applied { .. }));
+        let (new_after, remaining) = store.refresh_turn_after(&before.id, "s1", 0).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!((remaining[0].additions, remaining[0].deletions), (1, 1));
+
+        // Full-turn Undo against the reconciled snapshot must succeed with zero conflict.
+        let undo = store
+            .restore(&new_after, &before.id, None, "s1", 0)
+            .unwrap();
+        assert!(
+            matches!(undo, UndoResult::Applied { .. }),
+            "expected no false conflict after partial hunk revert, got {undo:?}"
+        );
+        assert_eq!(fs::read(ws.join("demo.txt")).unwrap(), original);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn revert_all_hunks_reconciles_empty_remaining_changes() {
+        let (base, ws, store_root) = scratch("hunk_all");
+        let original = b"1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n".to_vec();
+        fs::write(ws.join("demo.txt"), &original).unwrap();
+        let store = ShadowStore::open_at(ws.clone(), store_root);
+        let before = store
+            .snapshot(CheckpointLabel {
+                session_id: "s1".into(),
+                turn: 0,
+                phase: Phase::TurnStart,
+            })
+            .unwrap();
+        fs::write(
+            ws.join("demo.txt"),
+            b"1\n2 UPDATED\n3\n4\n5\n6\n7\n8\n9\n10\n11 UPDATED\n12\n",
+        )
+        .unwrap();
+        let after = store
+            .snapshot(CheckpointLabel {
+                session_id: "s1".into(),
+                turn: 0,
+                phase: Phase::TurnEnd,
+            })
+            .unwrap();
+
+        let diff1 = store.file_diff(&before.id, &after.id, "demo.txt", None).unwrap();
+        let hunks1 = parse_hunks(&diff1);
+        assert!(matches!(
+            store.revert_hunk("demo.txt", &hunks1[0], "s1", 0).unwrap(),
+            UndoResult::Applied { .. }
+        ));
+        let (mid_after, remaining1) = store.refresh_turn_after(&before.id, "s1", 0).unwrap();
+        assert_eq!(remaining1.len(), 1);
+
+        let diff2 = store.file_diff(&before.id, &mid_after, "demo.txt", None).unwrap();
+        let hunks2 = parse_hunks(&diff2);
+        assert_eq!(hunks2.len(), 1);
+        assert!(matches!(
+            store.revert_hunk("demo.txt", &hunks2[0], "s1", 0).unwrap(),
+            UndoResult::Applied { .. }
+        ));
+        let (_, remaining2) = store.refresh_turn_after(&before.id, "s1", 0).unwrap();
+        assert!(remaining2.is_empty());
+        assert_eq!(fs::read(ws.join("demo.txt")).unwrap(), original);
         let _ = fs::remove_dir_all(&base);
     }
 }

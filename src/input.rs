@@ -22,9 +22,9 @@ use gpui::{
     App, AvailableSpace, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
     GlobalElementId, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, PaintQuad, Pixels, Point, Render, SharedString, Size, Style, TextRun,
-    UTF16Selection, UnderlineStyle, Window, WrappedLine, actions, div, fill, point, prelude::*, px,
-    relative, size,
+    MouseUpEvent, PaintQuad, Pixels, Point, Render, ScrollEvent, SharedString, Size, Style,
+    TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine, actions, div, fill, point,
+    prelude::*, px, relative, size,
 };
 use prime_ui_core::kit::edit::TextBuffer;
 
@@ -40,6 +40,8 @@ actions!(
     [
         Backspace,
         Delete,
+        DeleteWordBackward,
+        DeleteWordForward,
         Left,
         Right,
         Up,
@@ -48,11 +50,19 @@ actions!(
         WordRight,
         SelectLeft,
         SelectRight,
+        SelectWordLeft,
+        SelectWordRight,
         SelectUp,
         SelectDown,
+        SelectHome,
+        SelectEnd,
+        DocStart,
+        DocEnd,
         SelectAll,
         Home,
         End,
+        Undo,
+        Redo,
         Paste,
         Cut,
         Copy,
@@ -71,6 +81,10 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("backspace", Backspace, ctx),
         KeyBinding::new("delete", Delete, ctx),
+        KeyBinding::new("ctrl-backspace", DeleteWordBackward, ctx),
+        KeyBinding::new("alt-backspace", DeleteWordBackward, ctx),
+        KeyBinding::new("ctrl-delete", DeleteWordForward, ctx),
+        KeyBinding::new("alt-delete", DeleteWordForward, ctx),
         KeyBinding::new("left", Left, ctx),
         KeyBinding::new("right", Right, ctx),
         KeyBinding::new("up", Up, ctx),
@@ -81,12 +95,29 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-right", WordRight, ctx),
         KeyBinding::new("shift-left", SelectLeft, ctx),
         KeyBinding::new("shift-right", SelectRight, ctx),
+        KeyBinding::new("ctrl-shift-left", SelectWordLeft, ctx),
+        KeyBinding::new("alt-shift-left", SelectWordLeft, ctx),
+        KeyBinding::new("cmd-shift-left", SelectWordLeft, ctx),
+        KeyBinding::new("ctrl-shift-right", SelectWordRight, ctx),
+        KeyBinding::new("alt-shift-right", SelectWordRight, ctx),
+        KeyBinding::new("cmd-shift-right", SelectWordRight, ctx),
         KeyBinding::new("shift-up", SelectUp, ctx),
         KeyBinding::new("shift-down", SelectDown, ctx),
+        KeyBinding::new("shift-home", SelectHome, ctx),
+        KeyBinding::new("shift-end", SelectEnd, ctx),
+        KeyBinding::new("ctrl-home", DocStart, ctx),
+        KeyBinding::new("cmd-up", DocStart, ctx),
+        KeyBinding::new("ctrl-end", DocEnd, ctx),
+        KeyBinding::new("cmd-down", DocEnd, ctx),
         KeyBinding::new("ctrl-a", SelectAll, ctx),
         KeyBinding::new("cmd-a", SelectAll, ctx),
         KeyBinding::new("home", Home, ctx),
         KeyBinding::new("end", End, ctx),
+        KeyBinding::new("ctrl-z", Undo, ctx),
+        KeyBinding::new("cmd-z", Undo, ctx),
+        KeyBinding::new("ctrl-y", Redo, ctx),
+        KeyBinding::new("ctrl-shift-z", Redo, ctx),
+        KeyBinding::new("cmd-shift-z", Redo, ctx),
         KeyBinding::new("ctrl-v", Paste, ctx),
         KeyBinding::new("cmd-v", Paste, ctx),
         KeyBinding::new("shift-insert", Paste, ctx),
@@ -109,6 +140,8 @@ pub enum PromptEvent {
     Changed,
     /// Enter outside an IME composition.
     Submit,
+    /// Paste key pressed (`Shell` handles images, files, tables, large text, or inserts plain text).
+    Paste,
     /// Up on the first visual line.
     RecallPrevious,
     /// Down on the last visual line.
@@ -147,6 +180,8 @@ pub struct PromptInput {
     bounds: Option<Bounds<Pixels>>,
     /// First visible visual line when the text is taller than [`MAX_LINES`].
     scroll_line: usize,
+    /// Keep the caret scrolled into view on the next paint (paused by manual wheel scrolling).
+    scroll_follow: bool,
     /// Goal x for Up / Down runs.
     goal_x: Option<Pixels>,
     selecting: bool,
@@ -170,6 +205,7 @@ impl PromptInput {
             lines: Vec::new(),
             bounds: None,
             scroll_line: 0,
+            scroll_follow: true,
             goal_x: None,
             selecting: false,
             disabled: false,
@@ -229,6 +265,7 @@ impl PromptInput {
         self.buf = TextBuffer::new(text);
         self.goal_x = None;
         self.scroll_line = 0;
+        self.scroll_follow = true;
         cx.emit(PromptEvent::Changed);
         cx.notify();
     }
@@ -263,12 +300,14 @@ impl PromptInput {
 
     fn changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.goal_x = None;
+        self.scroll_follow = true;
         window.notify_text_input_changed(&self.focus);
         cx.emit(PromptEvent::Changed);
         cx.notify();
     }
 
     fn moved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.scroll_follow = true;
         window.notify_text_selection_changed(&self.focus);
         cx.emit(PromptEvent::Moved);
         cx.notify();
@@ -308,6 +347,50 @@ impl PromptInput {
         } else if self.buf.delete() {
             self.changed(window, cx);
         }
+    }
+    fn delete_word_backward(&mut self, _: &DeleteWordBackward, window: &mut Window, cx: &mut Context<Self>) {
+        if self.disabled {
+            return;
+        }
+        if !self.buf.selected.is_empty() {
+            self.edit(None, "", window, cx);
+            return;
+        }
+        let cursor = self.buf.cursor();
+        let start = self.buf.prev_word(cursor);
+        if start == cursor {
+            return;
+        }
+        let mut range = start..cursor;
+        for chip in self.chip_ranges() {
+            if chip.start < range.end && range.start < chip.end {
+                range.start = range.start.min(chip.start);
+                range.end = range.end.max(chip.end);
+            }
+        }
+        self.edit(Some(range), "", window, cx);
+    }
+    fn delete_word_forward(&mut self, _: &DeleteWordForward, window: &mut Window, cx: &mut Context<Self>) {
+        if self.disabled {
+            return;
+        }
+        if !self.buf.selected.is_empty() {
+            self.edit(None, "", window, cx);
+            return;
+        }
+        let cursor = self.buf.cursor();
+        let end = self.buf.next_word(cursor);
+        if end == cursor {
+            return;
+        }
+        let mut range = cursor..end;
+        for chip in self.chip_ranges() {
+            if chip.start < range.end && range.start < chip.end {
+                range.start = range.start.min(chip.start);
+                range.end = range.end.max(chip.end);
+            }
+        }
+        self.edit(Some(range), "", window, cx);
     }
     fn popup_key(&mut self, key: PopupKey, cx: &mut Context<Self>) -> bool {
         if self.popup && !self.composing() {
@@ -359,9 +442,57 @@ impl PromptInput {
         self.buf.select_to(offset);
         self.moved(window, cx);
     }
+    fn select_word_left(&mut self, _: &SelectWordLeft, window: &mut Window, cx: &mut Context<Self>) {
+        let offset = self.buf.prev_word(self.buf.cursor());
+        self.buf.select_to(offset);
+        self.goal_x = None;
+        self.moved(window, cx);
+    }
+    fn select_word_right(&mut self, _: &SelectWordRight, window: &mut Window, cx: &mut Context<Self>) {
+        let offset = self.buf.next_word(self.buf.cursor());
+        self.buf.select_to(offset);
+        self.goal_x = None;
+        self.moved(window, cx);
+    }
+    fn select_home(&mut self, _: &SelectHome, window: &mut Window, cx: &mut Context<Self>) {
+        let cursor = self.buf.cursor();
+        let start = self.buf.text[..cursor].rfind('\n').map_or(0, |i| i + 1);
+        self.buf.select_to(start);
+        self.goal_x = None;
+        self.moved(window, cx);
+    }
+    fn select_end(&mut self, _: &SelectEnd, window: &mut Window, cx: &mut Context<Self>) {
+        let cursor = self.buf.cursor();
+        let end = self.buf.text[cursor..]
+            .find('\n')
+            .map_or(self.buf.text.len(), |i| cursor + i);
+        self.buf.select_to(end);
+        self.goal_x = None;
+        self.moved(window, cx);
+    }
+    fn doc_start(&mut self, _: &DocStart, window: &mut Window, cx: &mut Context<Self>) {
+        self.buf.move_to(0);
+        self.goal_x = None;
+        self.moved(window, cx);
+    }
+    fn doc_end(&mut self, _: &DocEnd, window: &mut Window, cx: &mut Context<Self>) {
+        self.buf.move_to(self.buf.text.len());
+        self.goal_x = None;
+        self.moved(window, cx);
+    }
     fn select_all(&mut self, _: &SelectAll, window: &mut Window, cx: &mut Context<Self>) {
         self.buf.select_all();
         self.moved(window, cx);
+    }
+    fn undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.disabled && self.buf.undo() {
+            self.changed(window, cx);
+        }
+    }
+    fn redo(&mut self, _: &Redo, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.disabled && self.buf.redo() {
+            self.changed(window, cx);
+        }
     }
     fn home(&mut self, _: &Home, window: &mut Window, cx: &mut Context<Self>) {
         let cursor = self.buf.cursor();
@@ -382,7 +513,16 @@ impl PromptInput {
 
     fn vertical(&mut self, down: bool, select: bool, window: &mut Window, cx: &mut Context<Self>) {
         let line = px(self.line_px);
-        let Some(caret) = self.position_for(self.buf.cursor()) else {
+        let anchor = if !select && !self.buf.selected.is_empty() {
+            if down {
+                self.buf.selected.end
+            } else {
+                self.buf.selected.start
+            }
+        } else {
+            self.buf.cursor()
+        };
+        let Some(caret) = self.position_for(anchor) else {
             if !select {
                 cx.emit(if down {
                     PromptEvent::RecallNext
@@ -435,10 +575,9 @@ impl PromptInput {
         self.vertical(true, true, window, cx);
     }
 
-    fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            let text = text.replace("\r\n", "\n");
-            self.edit(None, &text, window, cx);
+    fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.disabled {
+            cx.emit(PromptEvent::Paste);
         }
     }
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
@@ -524,13 +663,41 @@ impl PromptInput {
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.selecting = true;
         let index = self.index_at(event.position);
-        if event.modifiers.shift {
+        if event.click_count >= 3 {
+            let r = self.buf.line_range(index);
+            self.buf.move_to(r.start);
+            self.buf.select_to(r.end);
+        } else if event.click_count == 2 {
+            let r = self.buf.word_range(index);
+            self.buf.move_to(r.start);
+            self.buf.select_to(r.end);
+        } else if event.modifiers.shift {
             self.buf.select_to(index);
         } else {
             self.buf.move_to(index);
         }
         self.goal_x = None;
         self.moved(window, cx);
+    }
+    fn scroll_wheel(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(bounds) = self.bounds else { return };
+        let line = px(self.line_px);
+        let visible = (bounds.size.height / line).floor().max(1.) as usize;
+        let max_scroll = self.visual_line_count().saturating_sub(visible);
+        if max_scroll == 0 {
+            return;
+        }
+        let delta_y = event.delta.pixel_delta(line).y;
+        let lines = (-f32::from(delta_y) / self.line_px).round() as isize;
+        if lines == 0 {
+            return;
+        }
+        let next = (self.scroll_line as isize + lines).clamp(0, max_scroll as isize) as usize;
+        if next != self.scroll_line {
+            self.scroll_line = next;
+            self.scroll_follow = false;
+            cx.notify();
+        }
     }
     fn mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
         self.selecting = false;
@@ -694,7 +861,9 @@ impl Element for PromptElement {
             // Keep the caret's visual line inside the visible window.
             let line = px(line_px);
             let visible = (bounds.size.height / line).floor().max(1.) as usize;
-            if let Some(caret) = input.position_for(input.buf.cursor()) {
+            if input.scroll_follow
+                && let Some(caret) = input.position_for(input.buf.cursor())
+            {
                 let row = (caret.y / line).floor() as usize;
                 if row < input.scroll_line {
                     input.scroll_line = row;
@@ -926,6 +1095,8 @@ impl Render for PromptInput {
             .cursor(CursorStyle::IBeam)
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::delete))
+            .on_action(cx.listener(Self::delete_word_backward))
+            .on_action(cx.listener(Self::delete_word_forward))
             .on_action(cx.listener(Self::left))
             .on_action(cx.listener(Self::right))
             .on_action(cx.listener(Self::up))
@@ -934,11 +1105,19 @@ impl Render for PromptInput {
             .on_action(cx.listener(Self::word_right))
             .on_action(cx.listener(Self::select_left))
             .on_action(cx.listener(Self::select_right))
+            .on_action(cx.listener(Self::select_word_left))
+            .on_action(cx.listener(Self::select_word_right))
             .on_action(cx.listener(Self::select_up))
             .on_action(cx.listener(Self::select_down))
+            .on_action(cx.listener(Self::select_home))
+            .on_action(cx.listener(Self::select_end))
+            .on_action(cx.listener(Self::doc_start))
+            .on_action(cx.listener(Self::doc_end))
             .on_action(cx.listener(Self::select_all))
             .on_action(cx.listener(Self::home))
             .on_action(cx.listener(Self::end))
+            .on_action(cx.listener(Self::undo))
+            .on_action(cx.listener(Self::redo))
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy))
@@ -950,6 +1129,7 @@ impl Render for PromptInput {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
             .on_mouse_move(cx.listener(Self::mouse_move))
+            .on_scroll(cx.listener(Self::scroll_wheel))
             .w_full()
             .text_size(px(self.font_px))
             .line_height(px(self.line_px))

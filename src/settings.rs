@@ -18,11 +18,13 @@
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 use gpui::{
-    AnyElement, App, Context, Div, ElementId, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, Render,
-    Stateful, Window, div, prelude::*, px,
+    AnimationExt, AnyElement, App, Context, Div, ElementId, Entity, EventEmitter, FocusHandle,
+    Focusable, FontWeight, Render, SpringAnimation, SpringConfig, SpringPlayback, Stateful, Window,
+    div, prelude::*, px,
 };
 use prime_ui_core::primitives::button::{ButtonSize, ButtonVariant};
 use prime_ui::{ButtonEl, ImeEvent, ImeInput};
@@ -33,7 +35,7 @@ use crate::{
     brands, clock, crash, doctor,
     glide::Glide,
     model_catalog::{self, Catalog, Category, Model, Source},
-    motion,
+    motion::{self, Reveal},
     prefs::{Accent, ThemeChoice},
     provider_test::{self, Outcome},
     providers::{
@@ -301,8 +303,12 @@ pub struct SettingsView {
     flipped: HashSet<(&'static str, Category)>,
     /// The app's updater (General > About).
     updater: Entity<Updater>,
-    /// The page list's gliding highlight (src/glide.rs).
+    /// The page list's gliding hover highlight and active pill glide (src/glide.rs).
     nav_glide: Glide,
+    nav_active: Glide,
+    /// Cross-fade + slight slide when switching pages or toggling default-model list.
+    page_reveal: Reveal,
+    model_list_reveal: Reveal,
     /// Real local engine and Python kernel health check (Settings > Connection).
     doctor_report: Option<doctor::DoctorReport>,
     doctor_busy: bool,
@@ -360,22 +366,33 @@ impl SettingsView {
         let models = settings.models.join(", ");
         custom_url.update(cx, |input, cx| input.set_text(&url, cx));
         custom_models.update(cx, |input, cx| input.set_text(&models, cx));
-        let catalogs = PROVIDERS
-            .iter()
-            .filter_map(|spec| Catalog::load(spec.id).map(|catalog| (spec.id, catalog)))
-            .collect();
+        let store = secret::store();
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+        let mut page_reveal = Reveal::with_durations(
+            motion::reduced(),
+            Duration::from_millis(160),
+            Duration::from_millis(100),
+        );
+        page_reveal.set(true, Instant::now());
+        let model_list_reveal = Reveal::with_durations(
+            motion::reduced(),
+            Duration::from_millis(160),
+            Duration::from_millis(120),
+        );
         let mut view = Self {
             updater,
             nav_glide: Glide::new(),
+            nav_active: Glide::new(),
+            page_reveal,
+            model_list_reveal,
             focus,
             palette,
             theme,
             accent,
             page,
             selected: None,
-            store: secret::store(),
+            store,
             file,
             file_error,
             states: HashMap::new(),
@@ -390,7 +407,7 @@ impl SettingsView {
             model_list: None,
             notices: HashMap::new(),
             sync_note: None,
-            catalogs,
+            catalogs: HashMap::new(),
             fetching: HashSet::new(),
             fetch_errors: HashMap::new(),
             flipped: HashSet::new(),
@@ -398,11 +415,38 @@ impl SettingsView {
             doctor_busy: false,
             doctor_note: None,
         };
-        view.refresh_states();
         if let Some(id) = provider.and_then(providers::spec).map(|spec| spec.id) {
             view.page = Page::Providers;
-            view.open_provider(id, cx);
+            view.selected = Some(id);
         }
+        let target_provider = view.selected;
+        // Load cached catalogs & Windows Credential Manager states off the UI thread so Settings
+        // opens immediately without frame-drop stalls.
+        let bg = cx.background_executor().spawn(async move {
+            let catalogs: HashMap<&'static str, Catalog> = PROVIDERS
+                .iter()
+                .filter_map(|spec| Catalog::load(spec.id).map(|catalog| (spec.id, catalog)))
+                .collect();
+            let states: HashMap<&'static str, Result<KeyState, String>> = PROVIDERS
+                .iter()
+                .map(|spec| (spec.id, providers::key_state(store, spec)))
+                .collect();
+            (catalogs, states)
+        });
+        cx.spawn(async move |view, cx| {
+            let (catalogs, states) = bg.await;
+            let _ = view.update(cx, |view, cx| {
+                for (id, cat) in catalogs {
+                    view.catalogs.entry(id).or_insert(cat);
+                }
+                view.states = states;
+                if let Some(id) = target_provider {
+                    view.open_provider(id, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         view
     }
 
@@ -426,9 +470,18 @@ impl SettingsView {
     }
 
     fn go(&mut self, page: Page, cx: &mut Context<Self>) {
+        if self.page != page || self.selected.is_some() {
+            self.page_reveal = Reveal::with_durations(
+                motion::reduced(),
+                Duration::from_millis(160),
+                Duration::from_millis(100),
+            );
+            self.page_reveal.set(true, Instant::now());
+        }
         self.page = page;
         self.selected = None;
         self.model_list = None;
+        self.model_list_reveal.set(false, Instant::now());
         cx.notify();
     }
 
@@ -624,7 +677,7 @@ impl SettingsView {
 
     fn choose_default(&mut self, choice: Option<DefaultModel>, cx: &mut Context<Self>) {
         self.file.default_model = choice;
-        self.model_list = None;
+        self.model_list_reveal.set(false, Instant::now());
         self.save_file();
         cx.notify();
     }
@@ -637,8 +690,17 @@ impl SettingsView {
     }
 
     fn open_provider(&mut self, id: &'static str, cx: &mut Context<Self>) {
+        if self.selected != Some(id) {
+            self.page_reveal = Reveal::with_durations(
+                motion::reduced(),
+                Duration::from_millis(160),
+                Duration::from_millis(100),
+            );
+            self.page_reveal.set(true, Instant::now());
+        }
         self.selected = Some(id);
         self.model_list = None;
+        self.model_list_reveal.set(false, Instant::now());
         self.model_search.update(cx, |input, cx| input.set_text("", cx));
         let Some(spec) = providers::spec(id) else { return };
         let has_key = matches!(self.key_for(spec), Ok(Some(_)));
@@ -755,14 +817,18 @@ impl SettingsView {
         let p = self.palette;
         let query = self.nav_search.read(cx).text().trim().to_lowercase();
         let glide = &self.nav_glide;
+        let active_glide = &self.nav_active;
         glide.select(None);
+        active_glide.select(Some(format!("page-{}", self.page.key()).into()));
         let mut groups = div()
             .relative()
             .flex()
             .flex_col()
             .gap(px(1.))
             .child(glide.origin())
-            .child(glide.layer(p.hover, p.hover, radius::ROW));
+            .child(glide.layer(p.hover, p.hover, radius::ROW))
+            .child(active_glide.origin())
+            .child(active_glide.layer(p.raised, p.raised, radius::ROW));
         for (group, pages) in Page::GROUPS {
             let shown: Vec<Page> = pages
                 .iter()
@@ -795,6 +861,7 @@ impl SettingsView {
                         .id(ElementId::Name(key.clone()))
                         .relative()
                         .child(glide.row(key.clone()))
+                        .child(active_glide.row(key.clone()))
                         .on_hover(glide.hover_listener(key))
                         // MiniMax's dense page list: all fifteen pages fit a 720 px window.
                         .h(px(30.))
@@ -804,7 +871,6 @@ impl SettingsView {
                         .items_center()
                         .gap(px(10.))
                         .rounded(px(radius::ROW))
-                        .when(active, |row| row.bg(p.raised))
                         .text_color(if lit { p.fg } else { p.muted })
                         .cursor_pointer()
                         .child(icon(page.icon(), 16., if lit { p.fg } else { p.muted }))
@@ -1003,7 +1069,7 @@ impl SettingsView {
                             false,
                             "Check for updates automatically",
                             "At start-up and every six hours, from the project's GitHub Releases.".into(),
-                            switch(p, "auto-update".into(), on)
+                            sliding_switch(p, "auto-update".into(), on)
                                 .on_click(cx.listener(move |_, _, _, cx| cx.emit(SettingsEvent::CheckUpdates(!on))))
                                 .into_any_element(),
                         )
@@ -1265,7 +1331,7 @@ impl SettingsView {
                     value_text(p, "On · Windows animations are off").into_any_element()
                 } else {
                     let on = motion::user_reduced();
-                    switch(p, "reduce-motion".into(), on)
+                    sliding_switch(p, "reduce-motion".into(), on)
                         .on_click(cx.listener(move |_, _, _, cx| {
                             cx.emit(SettingsEvent::ReduceMotion(!on));
                             cx.notify();
@@ -1659,23 +1725,58 @@ fn keycaps(p: Palette, keys: &'static str) -> Div {
     }))
 }
 
-/// An on / off switch, 30 x 18.
-fn switch(p: Palette, id: ElementId, on: bool) -> Stateful<Div> {
+/// Monochrome rectangular sliding white-bar toggle driven by GPUI's `with_spring`.
+fn sliding_switch(p: Palette, id: ElementId, on: bool) -> Stateful<Div> {
+    let spring_id = ElementId::Name(format!("sw-bar-{id:?}").into());
+    let track_bg = if on {
+        if p.dark {
+            gpui::rgb(0x3a3a3a).into()
+        } else {
+            gpui::rgb(0x1f1f1f).into()
+        }
+    } else {
+        p.strip
+    };
+    let bar_bg: gpui::Hsla = if on || !p.dark {
+        gpui::rgb(0xffffff).into()
+    } else {
+        p.muted
+    };
+    let thumb = div()
+        .w(px(14.))
+        .h(px(12.))
+        .rounded(px(3.))
+        .bg(bar_bg)
+        .border_1()
+        .border_color(if on {
+            gpui::rgba(0x00000000).into()
+        } else {
+            p.border
+        })
+        .with_spring(
+            spring_id,
+            SpringAnimation::new(SpringConfig::new(520.0, 36.0, 1.0))
+                .to(if on { 1.0_f32 } else { 0.0_f32 })
+                .playback(if motion::reduced() {
+                    SpringPlayback::Completed
+                } else {
+                    SpringPlayback::Running
+                }),
+            move |bar, t| bar.ml(px(3.0 + 18.0 * t)),
+        );
     div()
         .id(id)
-        .w(px(30.))
-        .h(px(18.))
+        .w(px(38.))
+        .h(px(20.))
         .flex_none()
         .flex()
         .items_center()
-        .px(px(2.))
-        .rounded_full()
+        .rounded(px(5.))
         .border_1()
         .border_color(if on { p.fg } else { p.border })
-        .bg(if on { p.fg } else { p.hover })
-        .when(on, |s| s.justify_end())
+        .bg(track_bg)
         .cursor_pointer()
-        .child(div().size(px(12.)).rounded_full().bg(if on { p.surface } else { p.muted }))
+        .child(thumb)
 }
 
 /// `131072` → `131K`, `4000000` → `4M`.
@@ -1790,11 +1891,18 @@ impl SettingsView {
                     .text_color(p.muted)
                     .hover(|row| row.text_color(p.fg))
                     .cursor_pointer()
-                    .child(icon("arrow-left", 14., p.muted))
+                    .child(icon("chevron-left", 14., p.muted))
                     .child("Providers")
                     .on_click(cx.listener(|view, _, _, cx| {
+                        view.page_reveal = Reveal::with_durations(
+                            motion::reduced(),
+                            Duration::from_millis(160),
+                            Duration::from_millis(100),
+                        );
+                        view.page_reveal.set(true, Instant::now());
                         view.selected = None;
                         view.model_list = None;
+                        view.model_list_reveal.set(false, Instant::now());
                         cx.notify();
                     })),
             )
@@ -2021,7 +2129,7 @@ impl SettingsView {
                 )
             })
             .child(
-                switch(p, ElementId::Name(format!("toggle-{id}-{}", model.id).into()), on)
+                sliding_switch(p, ElementId::Name(format!("toggle-{id}-{}", model.id).into()), on)
                     .on_click(cx.listener(move |view, _, _, cx| view.toggle_model(id, &owned, cx))),
             )
     }
@@ -2279,6 +2387,7 @@ impl SettingsView {
         let models = self.file.models(spec);
         let current = self.file.default_model.as_ref().filter(|d| d.provider == id).map(|d| d.model.clone());
         let open = self.model_list == Some(id);
+        let list_reveal = self.model_list_reveal.value(Instant::now()).0;
         let label = current.clone().unwrap_or_else(|| {
             if models.is_empty() { "Test the connection to list models".into() } else { "Not the default".into() }
         });
@@ -2309,7 +2418,14 @@ impl SettingsView {
                             .text_color(if current.is_some() { p.fg } else { p.subtle })
                             .when(!models.is_empty(), |b| {
                                 b.cursor_pointer().hover(|b| b.bg(p.hover)).on_click(cx.listener(move |view, _, _, cx| {
-                                    view.model_list = if view.model_list == Some(id) { None } else { Some(id) };
+                                    let now = Instant::now();
+                                    view.model_list_reveal.set_reduced(motion::reduced());
+                                    if view.model_list == Some(id) && view.model_list_reveal.shown() {
+                                        view.model_list_reveal.set(false, now);
+                                    } else {
+                                        view.model_list = Some(id);
+                                        view.model_list_reveal.set(true, now);
+                                    }
                                     cx.notify();
                                 }))
                             })
@@ -2320,10 +2436,11 @@ impl SettingsView {
                         r.child(div().text_size(px(text::FOOTNOTE)).text_color(p.subtle).child("New sessions switch to it"))
                     }),
             );
-        if open {
+        if open && list_reveal > 0. {
             let mut list = div()
                 .id(ElementId::Name(format!("models-{id}").into()))
-                .max_h(px(240.))
+                .max_h(px(240. * list_reveal))
+                .opacity(list_reveal)
                 .overflow_y_scroll()
                 .w(px(360.))
                 .p(px(4.))
@@ -2418,10 +2535,22 @@ impl Focusable for SettingsView {
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
-        if self.tests.values().any(|t| matches!(t, TestState::Running)) || !self.fetching.is_empty() {
+        let now = Instant::now();
+        self.page_reveal.set_reduced(motion::reduced());
+        self.model_list_reveal.set_reduced(motion::reduced());
+        if self.model_list.is_some() && self.model_list_reveal.gone(now) {
+            self.model_list = None;
+        }
+        let (page_k, page_moving) = self.page_reveal.value(now);
+        let (_, list_moving) = self.model_list_reveal.value(now);
+        if self.tests.values().any(|t| matches!(t, TestState::Running))
+            || !self.fetching.is_empty()
+            || page_moving
+            || list_moving
+        {
             window.request_animation_frame();
         }
-        let body = self.page_body(window, cx);
+        let body = self.page_body(window, cx).opacity(page_k).mt(px(6. * (1. - page_k)));
         div()
             .id("settings")
             .key_context(CONTEXT)

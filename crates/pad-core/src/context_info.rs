@@ -1,16 +1,15 @@
 //! What the app knows about a session's context window, from real sources only.
 //!
-//! Prime Agent does not report context usage over ACP today (docs/backend-spec.md, U10 is the
-//! upstream ask). What it does send, and what the app reads:
+//! Prime Agent v0.10.8+ emits standard ACP `usage_update` notifications (`used`, `size`, `cost`)
+//! and attaches top-level `usage` (`inputTokens`, `outputTokens`, `cachedReadTokens`,
+//! `cachedWriteTokens`, `totalTokens`) on `session/prompt` responses (U10). It also emits:
 //! - `session_info_update` with `_meta["ai.primeintellect.prime-agent"].compaction`
 //!   (`tokensBefore`, `summary`) each time it compacts the conversation
 //!   (pa-daemon `wire_events.rs`, `compaction_end`).
 //! - The context window of the current model, from the provider's own model list (the
 //!   Settings › Providers catalog, `crate::model_catalog`), when the provider states it.
 //!
-//! When Prime Agent adopts U10 (per-turn usage on the `session/prompt` result's `_meta`), the
-//! ring and the Context tab fill from it with no other change; until then they say plainly that
-//! usage is not reported. Nothing here estimates tokens.
+//! Nothing here estimates or fabricates tokens or cost.
 
 use prime_ui_core::{
     ClockMs,
@@ -29,16 +28,47 @@ pub struct Compaction {
     pub summary: Option<String>,
 }
 
-/// Token usage reported with a turn (U10's proposed shape:
-/// `result._meta["ai.primeintellect.prime-agent"].usage`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Token usage & cost reported with a turn (`usage_update` notification and/or
+/// `session/prompt` `usage` / legacy `_meta["ai.primeintellect.prime-agent"].usage`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Usage {
-    /// Tokens sent with the last request: what the window held.
+    /// Tokens sent with the last request: what the window held (`used` or `inputTokens`).
     pub input: u64,
     pub output: Option<u64>,
     pub cache_read: Option<u64>,
-    /// The window, when the engine states it with the usage.
+    pub cache_write: Option<u64>,
+    pub total: Option<u64>,
+    /// The window (`size` or `contextWindow`), when the engine states it with the usage.
     pub window: Option<u64>,
+    /// Cumulative session cost in micro-dollars (1e-6 USD) to preserve `Eq`.
+    pub cost_micros: Option<u64>,
+}
+
+impl Usage {
+    /// Cumulative session cost in USD when reported by the engine.
+    pub fn cost_usd(&self) -> Option<f64> {
+        self.cost_micros.map(|m| m as f64 / 1_000_000.0)
+    }
+
+    /// Merges a newer usage update into an existing snapshot so split frames (`usage_update`
+    /// carrying `size`/`cost` followed by `session/prompt` carrying `output`/`cache_read`/`cache_write`)
+    /// preserve every real field without fabricating anything.
+    pub fn merged_with(self, newer: Self) -> Self {
+        Self {
+            input: newer.input,
+            output: newer.output.or(self.output),
+            cache_read: newer.cache_read.or(self.cache_read),
+            cache_write: newer.cache_write.or(self.cache_write),
+            total: newer.total.or(self.total),
+            window: newer.window.or(self.window),
+            cost_micros: newer.cost_micros.or(self.cost_micros),
+        }
+    }
+}
+
+fn usd_to_micros(v: f64) -> Option<u64> {
+    (v.is_finite() && v >= 0.0).then(|| (v * 1_000_000.0).round() as u64)
 }
 
 /// The compaction in a `session/update` payload, if it carries one.
@@ -53,14 +83,40 @@ pub fn compaction(update: &Value) -> Option<Compaction> {
     })
 }
 
-/// The usage on a `session/prompt` result, if the engine sends it.
+/// The usage in a standard ACP `usage_update` notification (Prime Agent v0.10.8+ U10).
+pub fn usage_update(update: &Value) -> Option<Usage> {
+    if update["sessionUpdate"].as_str() != Some("usage_update") {
+        return None;
+    }
+    let input = update["used"].as_u64()?;
+    let window = update["size"].as_u64().filter(|&n| n > 0);
+    let cost_micros = update["cost"]["amount"].as_f64().and_then(usd_to_micros);
+    Some(Usage {
+        input,
+        window,
+        cost_micros,
+        ..Usage::default()
+    })
+}
+
+/// The usage on a `session/prompt` result, reading standard ACP top-level `result.usage`
+/// (Prime Agent v0.10.8+) or legacy `result._meta["ai.primeintellect.prime-agent"].usage`.
 pub fn usage(result: &Value) -> Option<Usage> {
-    let u = result["_meta"][NAMESPACE].get("usage").filter(|u| u.is_object())?;
+    let u = result
+        .get("usage")
+        .filter(|u| u.is_object())
+        .or_else(|| result["_meta"][NAMESPACE].get("usage").filter(|u| u.is_object()))?;
     Some(Usage {
         input: u["inputTokens"].as_u64()?,
         output: u["outputTokens"].as_u64(),
-        cache_read: u["cacheReadTokens"].as_u64(),
-        window: u["contextWindow"].as_u64(),
+        cache_read: u["cachedReadTokens"].as_u64().or_else(|| u["cacheReadTokens"].as_u64()),
+        cache_write: u["cachedWriteTokens"].as_u64().or_else(|| u["cacheWriteTokens"].as_u64()),
+        total: u["totalTokens"].as_u64(),
+        window: u["contextWindow"].as_u64().filter(|&n| n > 0),
+        cost_micros: u["cost"]["amount"]
+            .as_f64()
+            .or_else(|| u["costUsd"].as_f64())
+            .and_then(usd_to_micros),
     })
 }
 
@@ -73,6 +129,13 @@ pub struct Ledger {
 }
 
 impl Ledger {
+    /// Records a real usage event, merging fields across `usage_update` and `session/prompt.usage`.
+    pub fn record_usage(&mut self, incoming: Usage) {
+        self.usage = Some(match self.usage {
+            Some(prev) => prev.merged_with(incoming),
+            None => incoming,
+        });
+    }
     /// The window to measure against: the engine's own figure, else the model list's.
     pub fn window(&self, catalog_window: Option<u64>) -> Option<u64> {
         self.usage.and_then(|u| u.window).or(catalog_window)
@@ -158,8 +221,56 @@ mod tests {
     }
 
     #[test]
+    fn reads_v0108_usage_update_and_top_level_prompt_usage() {
+        let upd = json!({
+            "sessionUpdate": "usage_update",
+            "used": 180,
+            "size": 128_000,
+            "cost": { "amount": 0.0025, "currency": "USD" }
+        });
+        let u1 = usage_update(&upd).unwrap();
+        assert_eq!(u1.input, 180);
+        assert_eq!(u1.window, Some(128_000));
+        assert_eq!(u1.cost_micros, Some(2_500));
+        assert!((u1.cost_usd().unwrap() - 0.0025).abs() < 1e-9);
+
+        let prompt_res = json!({
+            "stopReason": "end_turn",
+            "usage": {
+                "inputTokens": 210,
+                "outputTokens": 45,
+                "cachedReadTokens": 120,
+                "cachedWriteTokens": 30,
+                "totalTokens": 255
+            }
+        });
+        let u2 = usage(&prompt_res).unwrap();
+        assert_eq!(u2.input, 210);
+        assert_eq!(u2.output, Some(45));
+        assert_eq!(u2.cache_read, Some(120));
+        assert_eq!(u2.cache_write, Some(30));
+        assert_eq!(u2.total, Some(255));
+
+        let mut ledger = Ledger::default();
+        ledger.record_usage(u1);
+        ledger.record_usage(u2);
+        let merged = ledger.usage.unwrap();
+        assert_eq!(merged.input, 210);
+        assert_eq!(merged.window, Some(128_000));
+        assert_eq!(merged.cost_micros, Some(2_500));
+        assert_eq!(merged.output, Some(45));
+        assert_eq!(merged.cache_read, Some(120));
+    }
+
+    #[test]
     fn ledger_measures_against_the_best_window() {
-        let mut ledger = Ledger { usage: Some(Usage { input: 50_000, output: None, cache_read: None, window: None }), ..Ledger::default() };
+        let mut ledger = Ledger {
+            usage: Some(Usage {
+                input: 50_000,
+                ..Usage::default()
+            }),
+            ..Ledger::default()
+        };
         assert_eq!(ledger.ratio(Some(200_000)), Some(0.25));
         assert_eq!(ledger.ratio(None), None);
         let meter = ledger.meter(Some(200_000), ClockMs(5)).unwrap();

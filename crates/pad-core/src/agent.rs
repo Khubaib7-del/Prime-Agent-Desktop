@@ -1150,6 +1150,10 @@ pub fn updates(value: &Value) -> Vec<Event> {
             }
             events
         }
+        "usage_update" => context_info::usage_update(value)
+            .map(Event::Usage)
+            .into_iter()
+            .collect(),
         _ => Vec::new(),
     }
 }

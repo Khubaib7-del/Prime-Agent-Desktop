@@ -6,6 +6,7 @@
 
 pub mod acp;
 pub mod agent;
+pub mod app_mcp;
 pub mod approval;
 pub mod checkpoints;
 pub mod config;
@@ -17,6 +18,7 @@ pub mod mention;
 pub mod model_catalog;
 pub mod secret;
 pub mod session_merge;
+pub mod settings_store;
 pub mod stuck;
 pub mod subagents;
 pub mod workspace;

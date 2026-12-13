@@ -66,15 +66,47 @@ pub struct Sections {
     pub archived: Vec<usize>,
 }
 
+pub fn normalize_folder_key(folder: &Path) -> String {
+    let raw = folder.to_string_lossy();
+    let trimmed = if cfg!(windows) {
+        let unified = raw.replace('/', "\\");
+        let s = unified.trim_end_matches('\\');
+        if s.len() == 2 && s.ends_with(':') {
+            format!("{s}\\")
+        } else if s.is_empty() && unified.starts_with('\\') {
+            "\\".to_owned()
+        } else {
+            s.to_owned()
+        }
+    } else {
+        let s = raw.trim_end_matches('/');
+        if s.is_empty() && raw.starts_with('/') {
+            "/".to_owned()
+        } else {
+            s.to_owned()
+        }
+    };
+    if cfg!(windows) {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed
+    }
+}
+
 /// Groups threads given oldest first as (index, meta, folder, shown). Hidden ones (deleted) are
 /// left out; a folder stays listed while it has any thread, so an empty new session still shows
 /// its folder.
 pub fn sections<'a>(threads: impl IntoIterator<Item = (usize, &'a Meta, &'a Path, bool)>) -> Sections {
     let mut out = Sections::default();
     let threads: Vec<_> = threads.into_iter().filter(|t| t.3).collect();
+    let mut keys: Vec<String> = Vec::new();
     for (_, meta, folder, _) in &threads {
-        if !meta.archived && !meta.pinned && !out.projects.iter().any(|(p, _)| p == folder) {
-            out.projects.push((folder.to_path_buf(), Vec::new()));
+        if !meta.archived && !meta.pinned {
+            let key = normalize_folder_key(folder);
+            if !keys.contains(&key) {
+                keys.push(key);
+                out.projects.push((folder.to_path_buf(), Vec::new()));
+            }
         }
     }
     for (index, meta, folder, _) in threads.iter().rev() {
@@ -82,8 +114,11 @@ pub fn sections<'a>(threads: impl IntoIterator<Item = (usize, &'a Meta, &'a Path
             out.archived.push(*index);
         } else if meta.pinned {
             out.pinned.push(*index);
-        } else if let Some((_, list)) = out.projects.iter_mut().find(|(p, _)| p == folder) {
-            list.push(*index);
+        } else {
+            let key = normalize_folder_key(folder);
+            if let Some(pos) = keys.iter().position(|k| *k == key) {
+                out.projects[pos].1.push(*index);
+            }
         }
     }
     out
@@ -188,6 +223,16 @@ mod tests {
         assert_eq!(s.pinned, vec![1]);
         assert_eq!(s.projects, vec![(a.to_path_buf(), vec![4, 0]), (b.to_path_buf(), vec![3])]);
         assert_eq!(s.archived, vec![2]);
+        // Equivalent casing / slashes on Windows collapse into one project group.
+        #[cfg(windows)]
+        {
+            let s2 = sections(vec![
+                (0, &plain, Path::new(r"D:\Work\App"), true),
+                (1, &plain, Path::new("d:/work/app/"), true),
+            ]);
+            assert_eq!(s2.projects.len(), 1);
+            assert_eq!(s2.projects[0].1, vec![1, 0]);
+        }
         // A folder whose only thread is pinned is not listed as a project.
         let s = sections(vec![(0, &pinned, a, true)]);
         assert!(s.projects.is_empty() && s.pinned == vec![0]);
