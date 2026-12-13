@@ -24,8 +24,8 @@ param(
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 
-$PrimeAgentVersion = "0.10.7"
-$PrimeAgentSha256 = "25582e88c54e19e19d0db4163ba6859d99e91a43e127082efd95146a9e2322dc"
+$PrimeAgentVersion = "0.10.8"
+$PrimeAgentSha256 = "5a68ffc79752d1a4dc746487dc50812174b5d0beab314aaa673f5bff3b836c41"
 $UvVersion = "0.13.12"
 $UvSha256 = "12c4aa5774d2924cbc8b9b7a6b351951f9dfc5d7f11995742ed558434114bd1d"
 

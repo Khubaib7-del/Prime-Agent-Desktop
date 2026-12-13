@@ -328,6 +328,10 @@ pub fn parse_updates(value: &Value) -> Vec<AcpEvent> {
             }
             events
         }
+        "usage_update" => context_info::usage_update(value)
+            .map(AcpEvent::Usage)
+            .into_iter()
+            .collect(),
         _ => Vec::new(),
     }
 }
@@ -407,6 +411,26 @@ mod tests {
             );
         } else {
             panic!("expected Tool event");
+        }
+    }
+
+    #[test]
+    fn usage_update_frame_maps_to_acp_usage_event() {
+        let upd = json!({
+            "sessionUpdate": "usage_update",
+            "used": 180,
+            "size": 128_000,
+            "cost": {"amount": 0.0025, "currency": "USD"}
+        });
+        let events = parse_updates(&upd);
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            AcpEvent::Usage(u) => {
+                assert_eq!(u.input, 180);
+                assert_eq!(u.window, Some(128_000));
+                assert_eq!(u.cost_micros, Some(2_500));
+            }
+            other => panic!("expected Usage event, got {other:?}"),
         }
     }
 }

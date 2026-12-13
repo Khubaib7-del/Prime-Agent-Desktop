@@ -1223,7 +1223,7 @@ impl Shell {
                 return;
             }
             AcpEvent::Usage(usage) => {
-                session.ledger.usage = Some(usage);
+                session.ledger.record_usage(usage);
                 let persist = session.history.should_persist(&session.conversation.turns, &draft_now);
                 if persist {
                     self.save_session(index, cx);
