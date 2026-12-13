@@ -1,6 +1,6 @@
 //! ACP JSON-RPC frame builders and typed frame parsers.
 
-use std::path::{Path, PathBuf};
+use std::{fmt, path::{Path, PathBuf}};
 
 use serde_json::{Value, json};
 
@@ -9,9 +9,46 @@ use crate::{
     approval,
     config::ConfigOption,
     context_info,
+    secret::Secret,
     session_merge::EngineSessionEntry,
     subagents,
 };
+
+#[derive(Clone)]
+pub struct McpServerSpec {
+    pub name: String,
+    pub url: String,
+    pub bearer_token: Secret,
+}
+
+impl fmt::Debug for McpServerSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("McpServerSpec")
+            .field("name", &self.name)
+            .field("url", &self.url)
+            .field("bearer_token", &"Secret(redacted)")
+            .finish()
+    }
+}
+
+fn serialize_mcp_servers(servers: &[McpServerSpec]) -> Vec<Value> {
+    servers
+        .iter()
+        .map(|s| {
+            json!({
+                "type": "http",
+                "name": s.name,
+                "url": s.url,
+                "headers": [
+                    {
+                        "name": "Authorization",
+                        "value": format!("Bearer {}", s.bearer_token.expose()),
+                    }
+                ]
+            })
+        })
+        .collect()
+}
 
 use super::events::{
     AcpEvent, AgentCaps, AgentInfo, StopReason, ToolContent, ToolLocation, ToolPatch,
@@ -34,18 +71,31 @@ pub fn initialize_request(id: u64) -> Value {
 }
 
 pub fn session_new_request(id: u64, cwd: &Path) -> Value {
+    session_new_request_with_mcp(id, cwd, &[])
+}
+
+pub fn session_new_request_with_mcp(id: u64, cwd: &Path, mcp_servers: &[McpServerSpec]) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": id,
         "method": "session/new",
         "params": {
             "cwd": cwd,
-            "mcpServers": []
+            "mcpServers": serialize_mcp_servers(mcp_servers)
         }
     })
 }
 
 pub fn session_load_request(id: u64, cwd: &Path, session_id: &str) -> Value {
+    session_load_request_with_mcp(id, cwd, session_id, &[])
+}
+
+pub fn session_load_request_with_mcp(
+    id: u64,
+    cwd: &Path,
+    session_id: &str,
+    mcp_servers: &[McpServerSpec],
+) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -53,7 +103,7 @@ pub fn session_load_request(id: u64, cwd: &Path, session_id: &str) -> Value {
         "params": {
             "cwd": cwd,
             "sessionId": session_id,
-            "mcpServers": []
+            "mcpServers": serialize_mcp_servers(mcp_servers)
         }
     })
 }
@@ -432,5 +482,24 @@ mod tests {
             }
             other => panic!("expected Usage event, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn mcp_servers_wire_encoding_redacts_debug_and_serializes_http_headers() {
+        let spec = McpServerSpec {
+            name: "prime-desktop".into(),
+            url: "http://127.0.0.1:43210/mcp".into(),
+            bearer_token: Secret::parse("tok-secret-value-123456").unwrap(),
+        };
+        assert!(!format!("{spec:?}").contains("tok-secret-value-123456"));
+        let req = session_new_request_with_mcp(7, Path::new("."), &[spec]);
+        assert_eq!(req["params"]["mcpServers"][0]["type"], "http");
+        assert_eq!(req["params"]["mcpServers"][0]["name"], "prime-desktop");
+        assert_eq!(
+            req["params"]["mcpServers"][0]["headers"][0]["value"],
+            "Bearer tok-secret-value-123456"
+        );
+        let empty = session_new_request(8, Path::new("."));
+        assert_eq!(empty["params"]["mcpServers"], json!([]));
     }
 }

@@ -83,6 +83,11 @@ impl Pickers {
         self.find("thought_level")
     }
 
+    /// The `permission_mode` select, when the agent advertises one.
+    pub fn permission_mode(&self) -> Option<&ConfigOption> {
+        self.find("permission_mode")
+    }
+
     /// Optimistically marks `value` current on `config_id` until the agent confirms.
     pub fn select(&mut self, config_id: &str, value: &str) {
         if let Some(option) = self.options.iter_mut().find(|o| o.id == config_id) {

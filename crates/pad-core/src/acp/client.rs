@@ -91,6 +91,9 @@ pub struct ClientOptions {
     pub executable_override: Option<PathBuf>,
     /// Extra child-only environment variables (used by deterministic tests).
     pub child_env_overrides: Vec<(String, String)>,
+    /// First-party HTTP MCP servers to register on `session/new` & `session/load` when
+    /// `caps.mcp_http` is true.
+    pub mcp_servers: Vec<wire::McpServerSpec>,
 }
 
 impl Default for ClientOptions {
@@ -103,6 +106,7 @@ impl Default for ClientOptions {
             reconnect: ReconnectPolicy::default(),
             executable_override: None,
             child_env_overrides: Vec::new(),
+            mcp_servers: Vec::new(),
         }
     }
 }
@@ -863,6 +867,11 @@ fn run_connection(
                             return exit;
                         }
 
+                        let mcp_slice: &[wire::McpServerSpec] = if caps.mcp_http {
+                            &options.mcp_servers
+                        } else {
+                            &[]
+                        };
                         let want_session = state
                             .session_id
                             .clone()
@@ -874,7 +883,11 @@ fn run_connection(
                                     state.session_id = None;
                                     if let Err(e) = send(
                                         &mut child.input,
-                                        &wire::session_new_request(next_req_id, &state.cwd),
+                                        &wire::session_new_request_with_mcp(
+                                            next_req_id,
+                                            &state.cwd,
+                                            mcp_slice,
+                                        ),
                                     ) {
                                         return ConnectionExit::Recoverable {
                                             reason: e.to_string(),
@@ -899,7 +912,12 @@ fn run_connection(
                             }
                             if let Err(e) = send(
                                 &mut child.input,
-                                &wire::session_load_request(next_req_id, &state.cwd, &target_sid),
+                                &wire::session_load_request_with_mcp(
+                                    next_req_id,
+                                    &state.cwd,
+                                    &target_sid,
+                                    mcp_slice,
+                                ),
                             ) {
                                 return ConnectionExit::Recoverable {
                                     reason: e.to_string(),
@@ -922,7 +940,11 @@ fn run_connection(
                         } else {
                             if let Err(e) = send(
                                 &mut child.input,
-                                &wire::session_new_request(next_req_id, &state.cwd),
+                                &wire::session_new_request_with_mcp(
+                                    next_req_id,
+                                    &state.cwd,
+                                    mcp_slice,
+                                ),
                             ) {
                                 return ConnectionExit::Recoverable {
                                     reason: e.to_string(),
@@ -988,9 +1010,18 @@ fn run_connection(
                                 // fresh session cleanly so the user isn't kicked out mid-turn.
                                 state.session_id = None;
                                 let fallback_id = alloc_id();
+                                let fallback_mcp: &[wire::McpServerSpec] = if state.caps.mcp_http {
+                                    &options.mcp_servers
+                                } else {
+                                    &[]
+                                };
                                 if let Err(e) = send(
                                     &mut child.input,
-                                    &wire::session_new_request(fallback_id, &state.cwd),
+                                    &wire::session_new_request_with_mcp(
+                                        fallback_id,
+                                        &state.cwd,
+                                        fallback_mcp,
+                                    ),
                                 ) {
                                     return ConnectionExit::Recoverable {
                                         reason: e.to_string(),
