@@ -380,6 +380,17 @@ fn write_http(stream: &mut TcpStream, status: &str, body: &str) {
     let _ = stream.write_all(header.as_bytes());
     let _ = stream.write_all(body.as_bytes());
     let _ = stream.flush();
+    // Half-close write side and drain any unread request bytes so Windows Winsock sends FIN instead of RST (10054).
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+    let mut drain = [0u8; 4096];
+    let mut drained = 0usize;
+    while drained < MAX_BODY_BYTES {
+        match stream.read(&mut drain) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => drained += n,
+        }
+    }
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
