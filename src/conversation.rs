@@ -117,6 +117,9 @@ pub struct Tool {
     /// The command, path or query the call's `rawInput` names.
     #[serde(default)]
     pub target: Option<String>,
+    /// Full command / script captured from `rawInput` (`command`, `cmd`, `argv`, `script`, `code`).
+    #[serde(default)]
+    pub command: Option<String>,
     #[serde(default)]
     pub locations: Vec<String>,
     /// Python-cell diff count reported via `_meta["ai.primeintellect.prime-agent"].diffCount`.
@@ -504,6 +507,38 @@ pub fn input_target(raw: &Value) -> Option<String> {
         .find_map(|key| raw[*key].as_str())
         .map(|value| value.lines().next().unwrap_or_default().trim().to_owned())
         .filter(|value| !value.is_empty())
+        .or_else(|| {
+            raw["argv"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .filter(|s| !s.is_empty())
+        })
+}
+
+/// Full multi-line command, argv string, or script captured from `rawInput` for expandable inspection.
+pub fn input_command(raw: &Value) -> Option<String> {
+    if let Some(s) = ["command", "cmd", "script", "code"]
+        .iter()
+        .find_map(|k| raw[*k].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(s.to_owned());
+    }
+    raw["argv"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .filter(|s| !s.trim().is_empty())
 }
 
 fn apply_tool(steps: &mut Vec<Step>, patch: ToolPatch, now: Option<u64>) {
@@ -520,6 +555,7 @@ fn apply_tool(steps: &mut Vec<Step>, patch: ToolPatch, now: Option<u64>) {
             expanded: false,
             kind: String::new(),
             target: None,
+            command: None,
             locations: Vec::new(),
             diff_count: None,
             diffs: Vec::new(),
@@ -541,6 +577,9 @@ fn apply_tool(steps: &mut Vec<Step>, patch: ToolPatch, now: Option<u64>) {
     if let Some(raw) = &patch.raw_input {
         if let Some(target) = input_target(raw) {
             tool.target = Some(target);
+        }
+        if let Some(cmd) = input_command(raw) {
+            tool.command = Some(cmd);
         }
         if let Some(code) = raw["code"].as_str() {
             tool.code = Some(code.to_owned());

@@ -236,21 +236,31 @@ impl Pins {
         self.pinned.contains(&kind)
     }
 
-    /// Pins `kind` at the end, or unpins it.
+    /// Pins `kind` at the end, or unpins it. Unbuilt placeholder tabs cannot be pinned.
     pub fn toggle(&mut self, kind: TabKind) {
         match self.pinned.iter().position(|k| *k == kind) {
             Some(index) => {
                 self.pinned.remove(index);
             }
-            None => self.pinned.push(kind),
+            None if kind.available() => self.pinned.push(kind),
+            None => {}
         }
     }
 
-    /// The menu's two groups: pinned kinds in pin order, then the rest in [`TabKind::ALL`]
+    /// The menu's two groups: pinned available kinds in pin order, then the rest in [`TabKind::ALL`]
     /// order.
     pub fn groups(&self) -> (Vec<TabKind>, Vec<TabKind>) {
-        let rest = TabKind::ALL.into_iter().filter(|kind| !self.is_pinned(*kind)).collect();
-        (self.pinned.clone(), rest)
+        let pinned: Vec<TabKind> = self
+            .pinned
+            .iter()
+            .copied()
+            .filter(|kind| kind.available())
+            .collect();
+        let rest = TabKind::ALL
+            .into_iter()
+            .filter(|kind| !pinned.contains(kind))
+            .collect();
+        (pinned, rest)
     }
 
     pub fn load() -> Self {
@@ -380,8 +390,11 @@ mod tests {
         pins.toggle(TabKind::Files);
         pins.toggle(TabKind::Browser);
         let (pinned, rest) = pins.groups();
-        assert_eq!(pinned, [TabKind::Review, TabKind::Subagents, TabKind::Context, TabKind::Browser]);
-        assert_eq!(rest, [TabKind::Files, TabKind::Terminal]);
+        assert_eq!(pinned, [TabKind::Review, TabKind::Subagents, TabKind::Context]);
+        assert_eq!(rest, [TabKind::Files, TabKind::Terminal, TabKind::Browser]);
+        pins.toggle(TabKind::Files);
+        let (pinned, _) = pins.groups();
+        assert_eq!(pinned, [TabKind::Review, TabKind::Subagents, TabKind::Context, TabKind::Files]);
     }
 
     #[test]

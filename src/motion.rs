@@ -134,6 +134,8 @@ fn parse_flag(value: &str) -> Option<bool> {
 
 /// How long a composer menu's gooey opening takes.
 pub const GOOEY: Duration = Duration::from_millis(280);
+/// How long a composer menu's reverse close takes.
+pub const GOOEY_CLOSE: Duration = Duration::from_millis(160);
 
 /// One frame of the gooey opening, each part from 0 (a small round drop) to 1 (the open sheet);
 /// width and height overshoot a little before they settle, the height trailing the width.
@@ -149,6 +151,7 @@ pub struct Morph {
 
 impl Morph {
     pub const OPEN: Morph = Morph { width: 1., height: 1., shape: 1., content: 1. };
+    pub const CLOSED: Morph = Morph { width: 0., height: 0., shape: 0., content: 0. };
 }
 
 /// The gooey opening `elapsed` after the menu opened (open at once under reduced motion).
@@ -168,6 +171,21 @@ pub fn gooey(elapsed: Duration, reduced: bool) -> Morph {
         height: back(((t - 0.15) / 0.85).clamp(0., 1.)),
         shape: out((t / 0.6).min(1.)),
         content: ((t - 0.55) / 0.45).clamp(0., 1.),
+    }
+}
+
+/// Smooth reverse gooey exit `elapsed` after the menu closed.
+pub fn gooey_close(elapsed: Duration, reduced: bool) -> Morph {
+    if reduced || elapsed >= GOOEY_CLOSE {
+        return Morph::CLOSED;
+    }
+    let t = (elapsed.as_secs_f32() / GOOEY_CLOSE.as_secs_f32()).clamp(0., 1.);
+    let inv = 1. - t * t;
+    Morph {
+        width: (1. - (t * 0.92).powi(2)).max(0.08),
+        height: (inv * 0.92 + 0.08).clamp(0., 1.),
+        shape: inv,
+        content: (1. - (t / 0.45).min(1.)).max(0.),
     }
 }
 
@@ -225,6 +243,13 @@ impl Reveal {
 
     pub fn shown(&self) -> bool {
         self.shown
+    }
+
+    pub fn set_reduced(&mut self, reduced: bool) {
+        self.reduced = reduced;
+        if reduced {
+            self.started = None;
+        }
     }
 
     pub fn set(&mut self, shown: bool, now: Instant) {

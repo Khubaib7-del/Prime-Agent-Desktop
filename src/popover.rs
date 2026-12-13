@@ -16,11 +16,12 @@ use std::{cell::RefCell, rc::Rc, time::Instant};
 
 use gpui::{Bounds, IntoElement, Pixels, Point, Styled, canvas};
 
-/// Which popover is open, if any, and when it opened (opening animations run from then).
+/// Which popover is open, if any, when it opened, and any popover currently animating closed.
 #[derive(Clone, Copy, Debug)]
 pub struct Popovers<K> {
     open: Option<K>,
     opened_at: Instant,
+    closing: Option<(K, Instant)>,
 }
 
 impl<K: Copy + PartialEq> Default for Popovers<K> {
@@ -31,7 +32,7 @@ impl<K: Copy + PartialEq> Default for Popovers<K> {
 
 impl<K: Copy + PartialEq> Popovers<K> {
     pub fn new() -> Self {
-        Self { open: None, opened_at: Instant::now() }
+        Self { open: None, opened_at: Instant::now(), closing: None }
     }
 
     pub fn open(&self) -> Option<K> {
@@ -46,11 +47,31 @@ impl<K: Copy + PartialEq> Popovers<K> {
         self.opened_at
     }
 
+    /// If no popover is open, returns any popover still animating closed and when its close began.
+    pub fn closing(&self) -> Option<(K, Instant)> {
+        self.closing
+    }
+
+    /// Returns `(key, is_opening, started_at)` for rendering either the open popover or its
+    /// reverse closing motion, dropping expired closing state cleanly when elapsed exceeds `GOOEY_CLOSE`.
+    pub fn rendered(&mut self, now: Instant, reduced: bool) -> Option<(K, bool, Instant)> {
+        if let Some(key) = self.open {
+            return Some((key, true, self.opened_at));
+        }
+        if let Some((key, at)) = self.closing {
+            if !reduced && now.saturating_duration_since(at) < crate::motion::GOOEY_CLOSE {
+                return Some((key, false, at));
+            }
+            self.closing = None;
+        }
+        None
+    }
+
     /// A click on `key`'s trigger: closes it when it is open, else opens it (closing any other).
     /// Returns whether `key` is open afterwards.
     pub fn toggle(&mut self, key: K) -> bool {
         if self.is_open(key) {
-            self.open = None;
+            self.close();
             false
         } else {
             self.show(key);
@@ -63,12 +84,18 @@ impl<K: Copy + PartialEq> Popovers<K> {
         if !self.is_open(key) {
             self.open = Some(key);
             self.opened_at = Instant::now();
+            self.closing = None;
         }
     }
 
-    /// Closes whatever is open; returns whether something was.
+    /// Closes whatever is open and starts its reverse closing animation; returns whether something was open.
     pub fn close(&mut self) -> bool {
-        self.open.take().is_some()
+        if let Some(prev) = self.open.take() {
+            self.closing = Some((prev, Instant::now()));
+            true
+        } else {
+            false
+        }
     }
 
     /// Escape: closes whatever is open; returns whether something was (so Escape can fall
@@ -84,7 +111,7 @@ impl<K: Copy + PartialEq> Popovers<K> {
         match (self.open, on_trigger) {
             (Some(open), Some(trigger)) if open == trigger => false,
             (Some(_), _) => {
-                self.open = None;
+                self.close();
                 true
             }
             (None, _) => false,
@@ -208,5 +235,21 @@ mod tests {
         assert_eq!(trigger_at(&all, point(px(20.), px(20.))), Some(M::Plus));
         assert_eq!(trigger_at(&all, point(px(250.), px(30.))), Some(M::Model));
         assert_eq!(trigger_at(&all, point(px(100.), px(20.))), None);
+    }
+
+    #[test]
+    fn closing_records_reverse_animation_and_expires() {
+        let mut p = Popovers::new();
+        p.show(M::Plus);
+        assert!(p.close());
+        assert_eq!(p.open(), None);
+        let (k, at) = p.closing().expect("closing state kept for exit animation");
+        assert_eq!(k, M::Plus);
+        assert_eq!(p.rendered(at, false), Some((M::Plus, false, at)));
+        assert_eq!(
+            p.rendered(at + crate::motion::GOOEY_CLOSE, false),
+            None,
+            "expired closing clears after duration"
+        );
     }
 }

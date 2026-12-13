@@ -187,6 +187,8 @@ enum Menu {
     Plus,
     /// The right pane's `+` (open a tab, pin "Commonly used" ones).
     Tabs,
+    /// The centered `+` when the right pane has no open tabs.
+    EmptyTabs,
 }
 
 /// A right-pane tab being dragged to a new place in the strip.
@@ -317,7 +319,10 @@ pub struct Shell {
     updater: Entity<Updater>,
     /// Settings' opening and closing, and the sidebar gear's quarter turn.
     settings_reveal: Reveal,
+    pending_settings_apply: bool,
     gear: Reveal,
+    sidebar_scroll: ScrollHandle,
+    context_scroll: ScrollHandle,
     /// The gliding highlights (src/glide.rs): composer `+` menu, model picker, sidebar,
     /// context menu and its submenu.
     glide_plus: Glide,
@@ -330,9 +335,10 @@ pub struct Shell {
     effort_slide: RefCell<Tween>,
     effort_drag: Option<effort::Drag>,
     effort_track_x: Rc<Cell<f32>>,
-    /// The sidebar's context menu, where its submenu was painted, and the menu a press last
-    /// closed (so the ⋯ press that closed it does not reopen it).
+    /// The sidebar's context menu, its reveal animation, where its submenu was painted, and the menu
+    /// a press last closed (so the ⋯ press that closed it does not reopen it).
     ctx: Option<CtxMenu>,
+    ctx_reveal: Reveal,
     ctx_sub_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     ctx_closed: Option<(CtxTarget, Instant)>,
     /// The thread being renamed inline, and its field.
@@ -340,8 +346,9 @@ pub struct Shell {
     rename_input: Entity<ImeInput>,
     /// Short-lived action confirmation labels (`"Copied"`, `"Saved"`), automatically cleared after 2 s.
     action_feedback: HashMap<String, (String, Instant)>,
-    /// Turn whose assistant overflow `⋯` action menu is currently open.
+    /// Turn whose assistant overflow `⋯` action menu is currently open, and debounce for trigger click.
     open_turn_menu: Option<usize>,
+    turn_menu_closed: Option<(usize, Instant)>,
     /// The sidebar's Archived section is open.
     archived_open: bool,
 }
@@ -687,7 +694,10 @@ impl Shell {
             composer_bounds: Rc::default(),
             updater,
             settings_reveal: Reveal::with_durations(motion::reduced(), SETTINGS_OPEN, SETTINGS_CLOSE),
+            pending_settings_apply: false,
             gear: Reveal::with_durations(motion::reduced(), GEAR_IN, GEAR_OUT),
+            sidebar_scroll: ScrollHandle::new(),
+            context_scroll: ScrollHandle::new(),
             glide_plus: Glide::new(),
             glide_model: Glide::new(),
             glide_sidebar: Glide::new(),
@@ -697,12 +707,18 @@ impl Shell {
             effort_drag: None,
             effort_track_x: Rc::default(),
             ctx: None,
+            ctx_reveal: Reveal::with_durations(
+                motion::reduced(),
+                Duration::from_millis(140),
+                Duration::from_millis(100),
+            ),
             ctx_sub_bounds: Rc::default(),
             ctx_closed: None,
             renaming: None,
             rename_input,
             action_feedback: HashMap::new(),
             open_turn_menu: None,
+            turn_menu_closed: None,
             archived_open,
         };
         if let Some(problem) = providers::sync_at_launch(secret::store()) {
@@ -1554,15 +1570,13 @@ impl Shell {
         false
     }
 
-    fn toggle_tool_expanded(&mut self, turn: usize, index: usize, cx: &mut Context<Self>) {
+    fn toggle_tool_expanded(&mut self, is_prior: bool, turn: usize, index: usize, cx: &mut Context<Self>) {
         let session = &mut self.sessions[self.active];
-        if let Some(Step::Tool(tool)) = session
-            .conversation
-            .turns
-            .get_mut(turn)
-            .and_then(|t| t.steps.get_mut(index))
-        {
-            tool.expanded = !tool.expanded;
+        if let Some(t) = session.conversation.turns.get_mut(turn) {
+            let steps = if is_prior { &mut t.prior_steps } else { &mut t.steps };
+            if let Some(Step::Tool(tool)) = steps.get_mut(index) {
+                tool.expanded = !tool.expanded;
+            }
         }
         self.remeasure(turn);
         cx.notify();
@@ -3110,7 +3124,14 @@ impl Shell {
             return;
         }
         self.menu.close();
-        self.ctx = None;
+        if self.ctx.is_some() {
+            self.ctx = None;
+            self.ctx_reveal = Reveal::with_durations(
+                motion::reduced(),
+                Duration::from_millis(140),
+                Duration::from_millis(100),
+            );
+        }
         let palette = self.palette;
         let (theme, accent) = (self.prefs.theme, self.prefs.accent);
         let updater = self.updater.clone();
@@ -3132,10 +3153,18 @@ impl Shell {
     }
 
     fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_reveal.set_reduced(motion::reduced());
         self.settings_reveal.set(false, Instant::now());
+        self.pending_settings_apply = true;
+        let handle = self.draft().read(cx).focus_handle().clone();
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    fn apply_closed_settings(&mut self, cx: &mut Context<Self>) {
         self.providers_file = ProvidersFile::load().unwrap_or_default();
         // Refresh idle connections so newly saved API keys, toggled models or default model changes
-        // take effect without restarting the app (busy or approval-waiting threads stay untouched).
+        // take effect without stalling the close animation (busy or approval-waiting threads stay untouched).
         for s in &mut self.sessions {
             if !s.deleted
                 && s.replay.is_none()
@@ -3155,9 +3184,6 @@ impl Shell {
         {
             let _ = self.connect(self.active, cx);
         }
-        let handle = self.draft().read(cx).focus_handle().clone();
-        window.focus(&handle, cx);
-        cx.notify();
     }
 
     // ── thread menu, context menus and inline rename ──
@@ -3188,13 +3214,27 @@ impl Shell {
         self.glide_ctx.select(None);
         self.glide_sub.reset();
         self.ctx = Some(CtxMenu { target, at, entries, sub: None, pending: None, pointer: None, confirm_delete: false, in_sub: false });
+        self.ctx_reveal = Reveal::with_durations(
+            motion::reduced(),
+            Duration::from_millis(140),
+            Duration::from_millis(100),
+        );
+        self.ctx_reveal.set(true, Instant::now());
         window.focus(&self.focus, cx);
         cx.notify();
     }
 
     fn close_ctx(&mut self, refocus: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(menu) = self.ctx.take() {
-            self.ctx_closed = Some((menu.target, Instant::now()));
+        if let Some(menu) = self.ctx.as_ref() {
+            if !self.ctx_reveal.shown() {
+                return;
+            }
+            self.ctx_closed = Some((menu.target.clone(), Instant::now()));
+            self.ctx_reveal.set_reduced(motion::reduced());
+            self.ctx_reveal.set(false, Instant::now());
+            if motion::reduced() {
+                self.ctx = None;
+            }
             if refocus && self.renaming.is_none() {
                 let handle = self.draft().read(cx).focus_handle().clone();
                 window.focus(&handle, cx);
@@ -3526,9 +3566,11 @@ impl Shell {
         if let Err(error) = self.prefs.save() {
             self.storage_error = Some(format!("Preferences · {error}"));
         }
-        self.gear = Reveal::with_durations(motion::reduced(), GEAR_IN, GEAR_OUT);
-        self.commands_reveal = Reveal::new(motion::reduced());
-        self.mention_reveal = Reveal::new(motion::reduced());
+        self.gear.set_reduced(motion::reduced());
+        self.settings_reveal.set_reduced(motion::reduced());
+        self.commands_reveal.set_reduced(motion::reduced());
+        self.mention_reveal.set_reduced(motion::reduced());
+        self.ctx_reveal.set_reduced(motion::reduced());
         cx.notify();
     }
 
@@ -3993,7 +4035,14 @@ impl Shell {
     }
 
     fn close_mentions(&mut self, cx: &mut Context<Self>) {
-        if self.mention_popup.take().is_some() {
+        if self.mention_popup.is_some() {
+            self.mention_reveal.set_reduced(motion::reduced());
+            if self.mention_reveal.shown() {
+                self.mention_reveal.set(false, Instant::now());
+            }
+            if motion::reduced() {
+                self.mention_popup = None;
+            }
             let draft = self.draft().clone();
             draft.update(cx, |input, _| input.set_popup(false));
             cx.notify();
@@ -4001,6 +4050,9 @@ impl Shell {
     }
 
     fn mention_key(&mut self, key: PopupKey, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.mention_reveal.shown() {
+            return;
+        }
         let Some(popup) = &mut self.mention_popup else { return };
         let rows = popup.matches.len();
         match key {
@@ -4378,6 +4430,7 @@ impl Shell {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .track_scroll(&self.sidebar_scroll)
                     .child(list),
             )
             .when_some(self.storage_error.clone(), |pane, error| {
@@ -4526,12 +4579,17 @@ impl Shell {
     fn context_menu(&self, cx: &Context<Self>) -> Vec<AnyElement> {
         let Some(menu) = self.ctx.as_ref() else { return Vec::new() };
         let p = self.palette;
+        let now = Instant::now();
+        let (shown, _) = self.ctx_reveal.value(now);
+        let slide = 4. * (1. - shown);
         let mut out = Vec::new();
         self.glide_ctx.select(menu.sub.map(|i| SharedString::from(i.to_string())));
         let body = if menu.confirm_delete { self.delete_confirm(cx) } else { self.menu_rows(&menu.entries, false, cx) };
         let main = glass::surface(p, radius::MENU)
             .id("context-menu")
             .occlude()
+            .opacity(shown)
+            .mt(px(slide))
             .w(px(if menu.confirm_delete { CTX_CONFIRM_W } else { CTX_MENU_W }))
             .on_mouse_down_out(cx.listener(|shell, event: &MouseDownEvent, window, cx| {
                 let in_sub = shell.ctx.as_ref().is_some_and(|m| m.sub.is_some())
@@ -4553,6 +4611,7 @@ impl Shell {
             .into_any_element(),
         );
         if !menu.confirm_delete
+            && self.ctx_reveal.shown()
             && let Some(i) = menu.sub
             && let Some(row) = self.glide_ctx.bounds(&i.to_string())
         {
@@ -5371,12 +5430,12 @@ impl Shell {
             .items_center()
             .justify_center()
             .rounded_full()
-            .bg(if enabled { p.accent } else { p.card })
+            .bg(if enabled { p.fg } else { p.card })
             .when(enabled, |b| b.cursor_pointer().hover(|b| b.opacity(0.88)))
             .child(icon(
                 if busy { "square" } else { "arrow-up" },
                 if busy { 13. } else { 17. },
-                if enabled { p.on_accent } else { p.subtle },
+                if enabled { p.surface } else { p.subtle },
             ))
             .tooltip(tooltip(p, if busy { "Stop" } else { "Send" }))
             .on_click(cx.listener(|shell, _, window, cx| {
@@ -5464,7 +5523,7 @@ impl Shell {
                         .bg(p.surface)
                         .border_1()
                         .border_color(p.hairline)
-                        .child(div().w(px(3.)).h(px(26.)).rounded_full().bg(p.accent))
+                        .child(div().w(px(3.)).h(px(26.)).rounded_full().bg(p.border))
                         .child(
                             div()
                                 .min_w_0()
@@ -5476,7 +5535,7 @@ impl Shell {
                                     div()
                                         .text_size(px(11.5))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(p.accent)
+                                        .text_color(p.fg)
                                         .child(sender),
                                 )
                                 .child(
@@ -5586,12 +5645,19 @@ impl Shell {
             )
             .child(drop_overlay);
 
-        if let Some(menu) = menu_open.filter(|menu| *menu != Menu::Tabs)
+        let composer_menu = self.menu.open().map(|m| (m, true, self.menu.opened_at())).or_else(|| {
+            self.menu.closing().and_then(|(m, at)| {
+                (!motion::reduced() && at.elapsed() < motion::GOOEY_CLOSE).then_some((m, false, at))
+            })
+        });
+        if let Some((menu, opening, at)) = composer_menu.filter(|(m, _, _)| !matches!(m, Menu::Tabs | Menu::EmptyTabs))
             && let Some(bounds) = self.composer_bounds.get()
         {
             let (body, want, width) = match menu {
                 Menu::Model => (self.model_menu(cx), self.model_menu_height(), MODEL_MENU_W),
-                Menu::Plus | Menu::Tabs => (self.plus_menu(cx), MENU_PAD + 3. * ROW_H + 2., PLUS_MENU_W),
+                Menu::Plus | Menu::Tabs | Menu::EmptyTabs => {
+                    (self.plus_menu(cx), MENU_PAD + 3. * ROW_H + 2., PLUS_MENU_W)
+                }
             };
             // Above the composer when it fits, else below it, else capped and scrolling on the
             // roomier side: the menu never covers the composer (src/glass.rs).
@@ -5605,19 +5671,22 @@ impl Shell {
                 (_, true) => (bounds.left(), gpui::Anchor::BottomLeft),
                 (_, false) => (bounds.left(), gpui::Anchor::TopLeft),
             };
-            // The gooey opening: a small round drop at the menu's corner swells into the sheet,
-            // its height trailing its width, then the rows fade in. It only opens that way; the
-            // open sheet keeps its gap from the composer (src/glass.rs) and has no shadow.
-            let morph = motion::gooey(self.menu.opened_at().elapsed(), motion::reduced());
+            let morph = if opening {
+                motion::gooey(at.elapsed(), motion::reduced())
+            } else {
+                motion::gooey_close(at.elapsed(), motion::reduced())
+            };
             let full_h = want.min(room.max_h);
             let sheet = glass::surface(p, motion::lerp(GOOEY_START / 2., radius::MENU, morph.shape))
                 .id("composer-menu")
                 .occlude()
                 .w(px(motion::lerp(GOOEY_START, width, morph.width)))
                 .h(px(motion::lerp(GOOEY_START, full_h, morph.height)))
-                .on_mouse_down_out(cx.listener(|shell, event: &MouseDownEvent, _, cx| {
-                    shell.press_outside_menu(event.position, cx)
-                }))
+                .when(opening, |s| {
+                    s.on_mouse_down_out(cx.listener(|shell, event: &MouseDownEvent, _, cx| {
+                        shell.press_outside_menu(event.position, cx)
+                    }))
+                })
                 .child(
                     div()
                         .id("composer-menu-rows")
@@ -5666,7 +5735,7 @@ impl Shell {
     /// A click on a popover's trigger: opens it, or closes it when it is open (src/popover.rs).
     fn toggle_menu(&mut self, menu: Menu, cx: &mut Context<Self>) {
         let opened = self.menu.toggle(menu);
-        if opened && menu == Menu::Tabs {
+        if opened && matches!(menu, Menu::Tabs | Menu::EmptyTabs) {
             self.pins_editing = false;
         }
         if opened {
@@ -5701,11 +5770,17 @@ impl Shell {
         window.focus(&handle, cx);
     }
 
-    /// Whether a composer menu is still opening (frames are needed).
+    /// Whether a popover menu is still opening or reversing closed (frames are needed).
     fn menu_morphing(&self) -> bool {
-        self.menu.open().is_some_and(|menu| menu != Menu::Tabs)
-            && !motion::reduced()
-            && self.menu.opened_at().elapsed() < motion::GOOEY
+        if motion::reduced() {
+            return false;
+        }
+        let open_moving = self.menu.open().is_some() && self.menu.opened_at().elapsed() < motion::GOOEY;
+        let close_moving = self
+            .menu
+            .closing()
+            .is_some_and(|(_, at)| at.elapsed() < motion::GOOEY_CLOSE);
+        open_moving || close_moving
     }
 
     /// The rows' column inside a composer menu; the sheet around it is drawn where the menu
@@ -6534,7 +6609,13 @@ impl Shell {
                         }
                         for (offset, step) in slice.iter().enumerate().skip(hidden) {
                             let index = group.range.start + offset;
-                            trail = trail.child(self.trail_row(turn_index, index, step, live));
+                            trail = trail.child(self.trail_row(
+                                if id_prefix == "prior" { "prior" } else { "md" },
+                                turn_index,
+                                index,
+                                step,
+                                live,
+                            ));
                         }
                     }
                     out.push(trail.into_any_element());
@@ -6616,7 +6697,7 @@ impl Shell {
                 .rounded(px(radius::CARD))
                 .bg(p.raised)
                 .border_1()
-                .border_color(p.accent)
+                .border_color(p.border)
                 .child(session.edit_input.clone())
                 .child(
                     div()
@@ -6649,9 +6730,9 @@ impl Shell {
                                 .flex()
                                 .items_center()
                                 .rounded(px(radius::CHIP))
-                                .bg(p.accent)
+                                .bg(p.fg)
                                 .text_size(px(text::SMALL))
-                                .text_color(p.on_accent)
+                                .text_color(p.surface)
                                 .hover(|b| b.opacity(0.88))
                                 .cursor_pointer()
                                 .child(if live { "Stop & resend" } else { "Save & resend" })
@@ -6670,7 +6751,7 @@ impl Shell {
                 .flex_col()
                 .gap(px(6.))
                 .rounded(px(radius::CARD))
-                .bg(p.raised)
+                .bg(p.bubble_user)
                 .text_size(px(text::BODY))
                 .line_height(px(23.))
                 .when_some(turn.reply_to.clone(), |bubble, quoted| {
@@ -6690,7 +6771,7 @@ impl Shell {
                             .rounded(px(6.))
                             .bg(p.surface)
                             .border_l_2()
-                            .border_color(p.accent)
+                            .border_color(p.border)
                             .hover(|b| b.bg(p.hover))
                             .cursor_pointer()
                             .on_click(self.on(move |shell, _: &ClickEvent, _, cx| {
@@ -6714,7 +6795,7 @@ impl Shell {
                                         div()
                                             .text_size(px(11.))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(p.accent)
+                                            .text_color(p.fg)
                                             .child(sender),
                                     )
                                     .child(
@@ -7199,9 +7280,9 @@ impl Shell {
                                         .flex()
                                         .items_center()
                                         .rounded(px(radius::CHIP))
-                                        .bg(p.accent)
+                                        .bg(p.fg)
                                         .text_size(px(text::FOOTNOTE))
-                                        .text_color(p.on_accent)
+                                        .text_color(p.surface)
                                         .hover(|b| b.opacity(0.88))
                                         .cursor_pointer()
                                         .child(format!("Undo {}", cp.files.len()))
@@ -7321,11 +7402,17 @@ impl Shell {
                         .tooltip(tooltip(p, "More actions"))
                         .child(icon("ellipsis", 14., if more_open { p.fg } else { p.subtle }))
                         .on_click(self.on(move |shell, _, _, cx| {
-                            shell.open_turn_menu = if shell.open_turn_menu == Some(turn_index) {
-                                None
+                            if shell.open_turn_menu == Some(turn_index) {
+                                shell.open_turn_menu = None;
+                            } else if shell
+                                .turn_menu_closed
+                                .as_ref()
+                                .is_some_and(|(t, at)| *t == turn_index && at.elapsed() < Duration::from_millis(250))
+                            {
+                                shell.turn_menu_closed = None;
                             } else {
-                                Some(turn_index)
-                            };
+                                shell.open_turn_menu = Some(turn_index);
+                            }
                             cx.notify();
                         })),
                 )
@@ -7344,9 +7431,12 @@ impl Shell {
                                             .p(px(4.))
                                             .flex()
                                             .flex_col()
-                                            .on_mouse_down_out(self.on(|shell, _, _, cx| {
-                                                shell.open_turn_menu = None;
-                                                cx.notify();
+                                            .on_mouse_down_out(self.on(move |shell, _, _, cx| {
+                                                if shell.open_turn_menu == Some(turn_index) {
+                                                    shell.turn_menu_closed = Some((turn_index, Instant::now()));
+                                                    shell.open_turn_menu = None;
+                                                    cx.notify();
+                                                }
                                             }))
                                             .child(
                                                 menu_item(
@@ -7522,8 +7612,9 @@ impl Shell {
         div().w_full().flex().justify_center().child(body).into_any_element()
     }
 
-    fn trail_row(&self, turn: usize, index: usize, step: &Step, live: bool) -> AnyElement {
+    fn trail_row(&self, id_prefix: &'static str, turn: usize, index: usize, step: &Step, live: bool) -> AnyElement {
         let p = self.palette;
+        let is_prior = id_prefix == "prior";
         match step {
             Step::Thought(thought) => {
                 let thinking = live && thought.seconds.is_none();
@@ -7537,7 +7628,7 @@ impl Shell {
                     .flex_col()
                     .child(
                         div()
-                            .id(ElementId::Name(format!("thought-{turn}-{index}").into()))
+                            .id(ElementId::Name(format!("{id_prefix}-thought-{turn}-{index}").into()))
                             .h(px(28.))
                             .flex()
                             .items_center()
@@ -7551,13 +7642,11 @@ impl Shell {
                             .child(icon(if thought.expanded { "chevron-down" } else { "chevron-right" }, 13., p.subtle))
                             .on_click(self.on(move |shell, _: &ClickEvent, _, cx| {
                                 let session = &mut shell.sessions[shell.active];
-                                if let Some(Step::Thought(t)) = session
-                                    .conversation
-                                    .turns
-                                    .get_mut(turn)
-                                    .and_then(|t| t.steps.get_mut(index))
-                                {
-                                    t.expanded = !t.expanded;
+                                if let Some(t_obj) = session.conversation.turns.get_mut(turn) {
+                                    let list = if is_prior { &mut t_obj.prior_steps } else { &mut t_obj.steps };
+                                    if let Some(Step::Thought(t)) = list.get_mut(index) {
+                                        t.expanded = !t.expanded;
+                                    }
                                 }
                                 shell.remeasure(turn);
                                 cx.notify();
@@ -7585,28 +7674,31 @@ impl Shell {
                 let has_more_output = !tool.output.is_empty()
                     && (tool.output.lines().count() > 1 || tool.output.chars().count() > 180);
                 // The call a subagent's "Show in transcript" jumped to.
-                let focused = self.focused_tool.as_ref().is_some_and(|(key, t, id)| {
-                    *t == turn && *id == tool.id && *key == self.session().history.key
-                });
+                let focused = !is_prior
+                    && self.focused_tool.as_ref().is_some_and(|(key, t, id)| {
+                        *t == turn && *id == tool.id && *key == self.session().history.key
+                    });
+                let key_id = format!("{}-{turn}-{index}", self.session().history.key);
                 div()
                     .flex()
                     .flex_col()
                     .child(
                         div()
-                            .id(ElementId::Name(format!("tool-{turn}-{index}").into()))
+                            .id(ElementId::Name(format!("{id_prefix}-tool-{turn}-{index}").into()))
                             .flex()
-                            .items_start()
+                            .items_center()
                             .gap(px(2.))
+                            .pr(px(8.))
                             .rounded(px(8.))
                             .border_1()
                             .border_color(if focused { p.border } else { gpui::transparent_black() })
-                            .when(focused, |row| row.bg(p.raised))
+                            .when(focused || expanded, |row| row.bg(p.raised))
                             .hover(|row| row.bg(p.hover))
                             .cursor_pointer()
                             .child(
                                 div()
                                     .h(px(32.))
-                                    .pl(px(6.))
+                                    .pl(px(8.))
                                     .flex()
                                     .items_center()
                                     .child(icon(tool_icon(&tool.kind), 15., p.subtle)),
@@ -7616,10 +7708,19 @@ impl Shell {
                                     .flex_1()
                                     .min_w_0()
                                     .overflow_hidden()
-                                    .child(ToolCallRowEl::new(kit_call(tool), clock::now()).theme(p.theme)),
+                                    .child(
+                                        ToolCallRowEl::new(kit_call(tool), clock::now())
+                                            .theme(p.theme)
+                                            .hide_kind_dot(true),
+                                    ),
                             )
+                            .child(icon(
+                                if expanded { "chevron-down" } else { "chevron-right" },
+                                13.,
+                                p.subtle,
+                            ))
                             .on_click(self.on(move |shell, _: &ClickEvent, _, cx| {
-                                shell.toggle_tool_expanded(turn, index, cx);
+                                shell.toggle_tool_expanded(is_prior, turn, index, cx);
                             })),
                     )
                     .when(failed && !live, |c| {
@@ -7632,14 +7733,14 @@ impl Shell {
                                 .items_center()
                                 .gap(px(8.))
                                 .child(retry_button(
-                                    ElementId::Name(format!("retry-tool-{turn}-{index}").into()),
+                                    ElementId::Name(format!("{id_prefix}-retry-tool-{turn}-{index}").into()),
                                     p,
                                     self.on(move |shell, _, window, cx| shell.retry_turn(turn, window, cx)),
                                 ))
                                 .when(has_more_output, |row| {
                                     row.child(
                                         div()
-                                            .id(ElementId::Name(format!("tool-details-{turn}-{index}").into()))
+                                            .id(ElementId::Name(format!("{id_prefix}-tool-details-{turn}-{index}").into()))
                                             .h(px(24.))
                                             .px(px(8.))
                                             .flex()
@@ -7651,32 +7752,178 @@ impl Shell {
                                             .cursor_pointer()
                                             .child(if expanded { "Hide details" } else { "Show details" })
                                             .on_click(self.on(move |shell, _: &ClickEvent, _, cx| {
-                                                shell.toggle_tool_expanded(turn, index, cx);
+                                                shell.toggle_tool_expanded(is_prior, turn, index, cx);
                                             })),
                                     )
                                 }),
                         )
                     })
                     .when(expanded, |c| {
-                        let body = if tool.output.is_empty() {
-                            tool.target.clone().unwrap_or_else(|| tool.title.clone())
+                        let cmd_text = tool
+                            .command
+                            .clone()
+                            .or_else(|| tool.code.clone())
+                            .or_else(|| tool.target.clone())
+                            .unwrap_or_else(|| tool.title.clone());
+                        let out_text = if tool.output.trim().is_empty() {
+                            if live && tool.live() {
+                                "Running…".to_owned()
+                            } else {
+                                "No output captured.".to_owned()
+                            }
                         } else {
                             tool.output.clone()
                         };
+                        let cmd_copy = cmd_text.clone();
+                        let out_copy = tool.output.clone();
+                        let cmd_fb_key = format!("tool-cmd-{id_prefix}-{key_id}");
+                        let out_fb_key = format!("tool-out-{id_prefix}-{key_id}");
+                        let cmd_fb = self.feedback_label(&cmd_fb_key).map(str::to_owned);
+                        let out_fb = self.feedback_label(&out_fb_key).map(str::to_owned);
                         c.child(
                             div()
-                                .ml(px(30.))
+                                .id(ElementId::Name(format!("{id_prefix}-tool-drawer-{turn}-{index}").into()))
+                                .ml(px(28.))
                                 .my(px(4.))
                                 .p(px(10.))
-                                .max_h(px(260.))
-                                .overflow_hidden()
+                                .max_h(px(280.))
+                                .overflow_y_scroll()
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.))
                                 .rounded(px(radius::ROW))
                                 .bg(p.strip)
-                                .font_family(theme::MONO)
-                                .text_size(px(12.))
-                                .line_height(px(18.))
-                                .text_color(p.muted)
-                                .children(body.lines().take(80).map(|l| div().child(l.to_owned()))),
+                                .border_1()
+                                .border_color(p.hairline)
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(p.subtle)
+                                                        .child("Command"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id(ElementId::Name(format!("{id_prefix}-cmd-copy-{turn}-{index}").into()))
+                                                        .h(px(20.))
+                                                        .px(px(6.))
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(4.))
+                                                        .rounded(px(5.))
+                                                        .text_size(px(11.))
+                                                        .text_color(if cmd_fb.is_some() { p.fg } else { p.subtle })
+                                                        .hover(|b| b.bg(p.hover).text_color(p.fg))
+                                                        .cursor_pointer()
+                                                        .child(icon(if cmd_fb.is_some() { "check" } else { "copy" }, 11., p.subtle))
+                                                        .child(cmd_fb.unwrap_or_else(|| "Copy".into()))
+                                                        .on_click(self.on(move |shell, _: &ClickEvent, _, cx| {
+                                                            shell.copy_with_feedback(
+                                                                cmd_fb_key.clone(),
+                                                                "Copied",
+                                                                cmd_copy.clone(),
+                                                                cx,
+                                                            );
+                                                        })),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .p(px(8.))
+                                                .rounded(px(6.))
+                                                .bg(p.surface)
+                                                .font_family(theme::MONO)
+                                                .text_size(px(12.))
+                                                .line_height(px(17.))
+                                                .text_color(p.fg)
+                                                .children(cmd_text.lines().take(40).map(|l| div().child(l.to_owned()))),
+                                        ),
+                                )
+                                .when(!tool.locations.is_empty(), |d| {
+                                    d.child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .gap(px(4.))
+                                            .children(tool.locations.iter().map(|loc| {
+                                                div()
+                                                    .px(px(6.))
+                                                    .py(px(2.))
+                                                    .rounded(px(5.))
+                                                    .bg(p.surface)
+                                                    .font_family(theme::MONO)
+                                                    .text_size(px(11.))
+                                                    .text_color(p.muted)
+                                                    .child(loc.clone())
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(p.subtle)
+                                                        .child("Output"),
+                                                )
+                                                .when(!out_copy.is_empty(), |hdr| {
+                                                    hdr.child(
+                                                        div()
+                                                            .id(ElementId::Name(format!("{id_prefix}-out-copy-{turn}-{index}").into()))
+                                                            .h(px(20.))
+                                                            .px(px(6.))
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(4.))
+                                                            .rounded(px(5.))
+                                                            .text_size(px(11.))
+                                                            .text_color(if out_fb.is_some() { p.fg } else { p.subtle })
+                                                            .hover(|b| b.bg(p.hover).text_color(p.fg))
+                                                            .cursor_pointer()
+                                                            .child(icon(if out_fb.is_some() { "check" } else { "copy" }, 11., p.subtle))
+                                                            .child(out_fb.unwrap_or_else(|| "Copy".into()))
+                                                            .on_click(self.on(move |shell, _: &ClickEvent, _, cx| {
+                                                                shell.copy_with_feedback(
+                                                                    out_fb_key.clone(),
+                                                                    "Copied",
+                                                                    out_copy.clone(),
+                                                                    cx,
+                                                                );
+                                                            })),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .p(px(8.))
+                                                .rounded(px(6.))
+                                                .bg(p.surface)
+                                                .font_family(theme::MONO)
+                                                .text_size(px(12.))
+                                                .line_height(px(17.))
+                                                .text_color(p.muted)
+                                                .children(out_text.lines().take(120).map(|l| div().child(l.to_owned()))),
+                                        ),
+                                ),
                         )
                     })
                     .into_any_element()
@@ -7695,7 +7942,7 @@ impl Shell {
             Some(TabKind::Context) => self.context_view(cx),
             // Coming-soon kinds never open (`PaneTabs::open` refuses them).
             Some(_) => div().into_any_element(),
-            None => self.empty_pane_view(cx).into_any_element(),
+            None => self.empty_pane_view(window, cx).into_any_element(),
         };
         // Its own column beside the conversation (reference layout): same surface, a hairline between,
         // the tab row level with the conversation's header, under the window's title strip.
@@ -7710,8 +7957,16 @@ impl Shell {
             .child(div().flex_1().min_h_0().child(body))
     }
 
-    fn empty_pane_view(&self, cx: &Context<Self>) -> Div {
+    fn empty_pane_view(&self, window: &Window, cx: &Context<Self>) -> Div {
         let p = self.palette;
+        let menu_state = if self.menu.is_open(Menu::EmptyTabs) {
+            Some((true, self.menu.opened_at()))
+        } else {
+            self.menu.closing().and_then(|(k, at)| {
+                (k == Menu::EmptyTabs && !motion::reduced() && at.elapsed() < motion::GOOEY_CLOSE)
+                    .then_some((false, at))
+            })
+        };
         let pills = TabKind::ALL
             .into_iter()
             .filter(|kind| kind.available())
@@ -7746,20 +8001,73 @@ impl Shell {
             .px(px(24.))
             .child(
                 div()
-                    .id("pane-empty-add")
-                    .size(px(40.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_full()
-                    .bg(p.raised)
-                    .border_1()
-                    .border_color(p.hairline)
-                    .hover(|b| b.bg(p.hover).border_color(p.border))
-                    .cursor_pointer()
-                    .tooltip(tooltip(p, "Choose a tab to open"))
-                    .child(icon("plus", 18., p.fg))
-                    .on_click(cx.listener(|shell, _, _, cx| shell.toggle_menu(Menu::Tabs, cx))),
+                    .relative()
+                    .child(
+                        div()
+                            .id("pane-empty-add")
+                            .relative()
+                            .size(px(40.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .bg(p.raised)
+                            .border_1()
+                            .border_color(p.hairline)
+                            .when(self.menu.is_open(Menu::EmptyTabs), |b| b.bg(p.hover).border_color(p.border))
+                            .hover(|b| b.bg(p.hover).border_color(p.border))
+                            .cursor_pointer()
+                            .tooltip(tooltip(p, "Choose a tab to open"))
+                            .child(icon("plus", 18., p.fg))
+                            .child(self.triggers.track(Menu::EmptyTabs))
+                            .on_click(cx.listener(|shell, _, _, cx| shell.toggle_menu(Menu::EmptyTabs, cx))),
+                    )
+                    .when_some(menu_state, |wrap, (opening, at)| {
+                        let want = self.tabs_menu_height();
+                        let room = (f32::from(window.viewport_size().height) - 160. - glass::MARGIN).max(120.);
+                        let full_h = want.min(room);
+                        let morph = if opening {
+                            motion::gooey(at.elapsed(), motion::reduced())
+                        } else {
+                            motion::gooey_close(at.elapsed(), motion::reduced())
+                        };
+                        wrap.child(
+                            div().absolute().top(px(44.)).left(px(-108.)).child(
+                                deferred(
+                                    anchored()
+                                        .anchor(gpui::Anchor::TopLeft)
+                                        .snap_to_window_with_margin(px(glass::MARGIN))
+                                        .child(
+                                            glass::surface(
+                                                p,
+                                                motion::lerp(GOOEY_START / 2., radius::MENU, morph.shape),
+                                            )
+                                            .id("empty-tabs-menu")
+                                            .occlude()
+                                            .w(px(motion::lerp(GOOEY_START, 256., morph.width)))
+                                            .h(px(motion::lerp(GOOEY_START, full_h, morph.height)))
+                                            .when(opening, |s| {
+                                                s.on_mouse_down_out(cx.listener(
+                                                    |shell, event: &MouseDownEvent, _, cx| {
+                                                        shell.press_outside_menu(event.position, cx)
+                                                    },
+                                                ))
+                                            })
+                                            .child(
+                                                div()
+                                                    .id("empty-tabs-menu-rows")
+                                                    .w(px(256.))
+                                                    .h(px(full_h))
+                                                    .overflow_y_scroll()
+                                                    .opacity(morph.content)
+                                                    .child(self.tabs_menu(cx)),
+                                            ),
+                                        ),
+                                )
+                                .with_priority(1),
+                            ),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -7872,6 +8180,14 @@ impl Shell {
                 }))
         });
         let menu_open = self.menu.is_open(Menu::Tabs);
+        let tabs_menu_state = if menu_open {
+            Some((true, self.menu.opened_at()))
+        } else {
+            self.menu.closing().and_then(|(k, at)| {
+                (k == Menu::Tabs && !motion::reduced() && at.elapsed() < motion::GOOEY_CLOSE)
+                    .then_some((false, at))
+            })
+        };
         let add = div()
             .relative()
             .flex_none()
@@ -7887,9 +8203,15 @@ impl Shell {
                 .child(self.triggers.track(Menu::Tabs))
                 .when(menu_open, |b| b.bg(p.hover)),
             )
-            .when(menu_open, |add| {
+            .when_some(tabs_menu_state, |add, (opening, at)| {
                 let want = self.tabs_menu_height();
                 let room = (f32::from(window.viewport_size().height) - 80. - glass::MARGIN).max(120.);
+                let full_h = want.min(room);
+                let morph = if opening {
+                    motion::gooey(at.elapsed(), motion::reduced())
+                } else {
+                    motion::gooey_close(at.elapsed(), motion::reduced())
+                };
                 add.child(
                     div().absolute().top(px(30. + glass::GAP)).left_0().child(
                         deferred(
@@ -7897,16 +8219,30 @@ impl Shell {
                                 .anchor(gpui::Anchor::TopLeft)
                                 .snap_to_window_with_margin(px(glass::MARGIN))
                                 .child(
-                                    glass::surface(p, radius::MENU)
-                                        .id("tabs-menu")
-                                        .occlude()
-                                        .w(px(256.))
-                                        .max_h(px(want.min(room)))
-                                        .overflow_y_scroll()
-                                        .on_mouse_down_out(cx.listener(|shell, event: &MouseDownEvent, _, cx| {
-                                            shell.press_outside_menu(event.position, cx)
-                                        }))
-                                        .child(self.tabs_menu(cx)),
+                                    glass::surface(
+                                        p,
+                                        motion::lerp(GOOEY_START / 2., radius::MENU, morph.shape),
+                                    )
+                                    .id("tabs-menu")
+                                    .occlude()
+                                    .w(px(motion::lerp(GOOEY_START, 256., morph.width)))
+                                    .h(px(motion::lerp(GOOEY_START, full_h, morph.height)))
+                                    .when(opening, |s| {
+                                        s.on_mouse_down_out(cx.listener(
+                                            |shell, event: &MouseDownEvent, _, cx| {
+                                                shell.press_outside_menu(event.position, cx)
+                                            },
+                                        ))
+                                    })
+                                    .child(
+                                        div()
+                                            .id("tabs-menu-rows")
+                                            .w(px(256.))
+                                            .h(px(full_h))
+                                            .overflow_y_scroll()
+                                            .opacity(morph.content)
+                                            .child(self.tabs_menu(cx)),
+                                    ),
                                 ),
                         )
                         .with_priority(1),
@@ -7976,7 +8312,7 @@ impl Shell {
         let open = &self.session().history.pane.tabs;
         let (pinned, rest) = self.pins.groups();
         let row = |kind: TabKind, is_pinned: bool| {
-            let enabled = editing || kind.available();
+            let enabled = if editing { kind.available() || is_pinned } else { kind.available() };
             let trailing: AnyElement = if editing {
                 icon(if is_pinned { "pin-off" } else { "pin" }, 14., p.muted).into_any_element()
             } else if !kind.available() {
@@ -8348,20 +8684,24 @@ impl Shell {
         let (headline, detail) = match (ratio, window_tokens, ledger.usage) {
             (Some(r), Some(w), Some(usage)) => (
                 format!("{}% full", (r * 100.).round() as u32),
-                format!("{} of {} tokens, as Prime Agent reported after the last turn.", context_info::tokens(usage.input), context_info::tokens(w)),
+                format!(
+                    "{} of {} tokens, as Prime Agent reported after the last turn.",
+                    context_info::tokens(usage.input),
+                    context_info::tokens(w),
+                ),
             ),
             (None, _, Some(usage)) => (
                 format!("{} tokens in use", context_info::tokens(usage.input)),
-                "The window size isn't stated, so there is no share to show.".to_owned(),
+                "The model's window size isn't stated, so there is no percentage to show.".to_owned(),
             ),
             _ => (
-                "Prime Agent doesn't report context usage yet".to_owned(),
-                "The ring fills when the engine reports per-turn usage (upstream ask U10 in docs/backend-spec.md). Nothing here is estimated.".to_owned(),
+                "No token usage reported yet".to_owned(),
+                "Context utilization fills once the active turn reports usage.".to_owned(),
             ),
         };
         let model = session.pickers.model().map(|m| split_provider(m.current_name()).0.to_owned());
         let meter = ledger.meter(session.window, prime_ui_core::ClockMs(clock::now_ms()));
-        let window_card = card()
+        let mut window_card = card()
             .gap(px(4.))
             .child(
                 div()
@@ -8382,8 +8722,8 @@ impl Shell {
                     ),
             )
             .when_some(meter, |c, usage| {
-                // The kit's cell grid of the window, from the one total the engine gives.
-                let cells = usage.grid(30, 4);
+                // 20x5 cell grid (100 cells = 1% per cell) in monochrome/semantic shades.
+                let cells = usage.grid(20, 5);
                 c.child(div().flex().flex_wrap().gap(px(2.)).py(px(4.)).children(cells.into_iter().map(|category| {
                     let fill = if category == prime_ui_core::composer::context::ContextCategory::Free {
                         p.strip
@@ -8402,6 +8742,20 @@ impl Shell {
                     _ => "Not stated by the provider".to_owned(),
                 },
             ));
+        if let Some(u) = ledger.usage {
+            if let Some(out_tok) = u.output {
+                window_card = window_card.child(row("Output tokens", context_info::tokens(out_tok)));
+            }
+            if let Some(cr) = u.cache_read {
+                window_card = window_card.child(row("Cache read", context_info::tokens(cr)));
+            }
+            if let Some(cw) = u.cache_write {
+                window_card = window_card.child(row("Cache write", context_info::tokens(cw)));
+            }
+            if let Some(usd) = u.cost_usd() {
+                window_card = window_card.child(row("Session cost", format!("${usd:.4}")));
+            }
+        }
 
         // The session so far.
         let mut session_card = card()
@@ -8461,6 +8815,7 @@ impl Shell {
             .id("context-view")
             .size_full()
             .overflow_y_scroll()
+            .track_scroll(&self.context_scroll)
             .child(
                 div()
                     .p(px(14.))
@@ -9386,9 +9741,7 @@ impl Shell {
                             let has_error = !running && turn_has_error(turn);
                             let preview = turn_tick_preview(turn, i, running);
                             let group_name: SharedString = format!("turn-tick-row-{i}").into();
-                            let bar = if running {
-                                div().w(px(18.)).h(px(3.)).rounded_full().bg(p.accent)
-                            } else if is_active {
+                            let bar = if running || is_active {
                                 div().w(px(18.)).h(px(3.)).rounded_full().bg(p.fg)
                             } else if has_error {
                                 div()
@@ -9482,9 +9835,21 @@ impl Render for Shell {
         if self.commands.is_some() && self.commands_reveal.gone(now) {
             self.commands = None;
         }
+        if self.mention_popup.is_some() && self.mention_reveal.gone(now) {
+            self.mention_popup = None;
+        }
+        if self.ctx.is_some() && self.ctx_reveal.gone(now) {
+            self.ctx = None;
+        }
         if self.settings.is_some() && self.settings_reveal.gone(now) {
             self.settings = None;
+            if self.pending_settings_apply {
+                self.pending_settings_apply = false;
+                self.apply_closed_settings(cx);
+            }
         }
+        // Expire completed popover exit transitions once their close window finishes.
+        let _ = self.menu.rendered(now, motion::reduced());
         // A pick the agent has confirmed (or answered otherwise) stops overriding the current one.
         if let Some(pending) = self.sessions[self.active].effort_pending
             && let Some(option) = self.sessions[self.active].pickers.effort()
@@ -9494,6 +9859,7 @@ impl Render for Shell {
         }
         let overlay_moving = (self.commands.is_some() && self.commands_reveal.value(now).1)
             || (self.mention_popup.is_some() && self.mention_reveal.value(now).1)
+            || (self.ctx.is_some() && self.ctx_reveal.value(now).1)
             || (self.settings.is_some() && self.settings_reveal.value(now).1)
             || self.gear.value(now).1
             || self.menu_morphing();
@@ -9613,17 +9979,15 @@ impl Render for Shell {
         // It fades in, rises 10 px and grows from 0.98 to 1 (its edges move in 1% of the window
         // each side), and closes the same way, faster.
         let (shown, _) = self.settings_reveal.value(now);
-        let viewport = window.viewport_size();
         let rest = 1. - shown;
-        let (inset_x, inset_y, rise) = (f32::from(viewport.width) * 0.01 * rest, f32::from(viewport.height) * 0.01 * rest, 10. * rest);
+        let rise = 10. * rest;
         let settings_open = self.settings_reveal.shown();
         let settings_screen = self.settings.clone().map(|settings| {
             div()
                 .absolute()
-                .left(px(inset_x))
-                .right(px(inset_x))
-                .top(px(inset_y + rise))
-                .bottom(px(inset_y - rise))
+                .inset_0()
+                .top(px(rise))
+                .bottom(px(-rise))
                 .opacity(shown)
                 .when(settings_open, |screen| screen.occlude())
                 .flex()
@@ -9657,18 +10021,21 @@ impl Render for Shell {
                     shell.cancel_edit_turn(window, cx);
                 } else if shell.open_turn_menu.take().is_some() {
                     cx.notify();
-                } else if let Some(menu) = shell.ctx.as_mut() {
+                } else if shell.ctx_reveal.shown() && shell.ctx.is_some() {
                     // Escape steps out of a submenu first, then closes.
-                    if menu.in_sub && menu.sub.is_some() {
-                        menu.sub = None;
-                        menu.in_sub = false;
+                    let in_sub = shell.ctx.as_ref().is_some_and(|m| m.in_sub && m.sub.is_some());
+                    if in_sub {
+                        if let Some(menu) = shell.ctx.as_mut() {
+                            menu.sub = None;
+                            menu.in_sub = false;
+                        }
                         cx.notify();
                     } else {
                         shell.close_ctx(true, window, cx);
                     }
                 } else if shell.palette_live() {
                     shell.close_palette(window, cx);
-                } else if shell.mention_popup.is_some() {
+                } else if shell.mention_popup.is_some() && shell.mention_reveal.shown() {
                     shell.close_mentions(cx);
                 } else if shell.menu.escape() {
                     cx.notify();
@@ -10339,6 +10706,7 @@ mod tests {
             expanded: false,
             kind: "execute".into(),
             target: Some("cargo test".into()),
+            command: None,
             locations: Vec::new(),
             code: None,
             diff_count: None,
@@ -10363,6 +10731,7 @@ mod tests {
             expanded: false,
             kind: "execute".into(),
             target: Some("import heapq".into()),
+            command: None,
             locations: Vec::new(),
             code: None,
             diff_count: None,
@@ -10434,6 +10803,7 @@ mod tests {
                 expanded: false,
                 kind: "execute".into(),
                 target: None,
+                command: None,
                 locations: Vec::new(),
                 code: None,
                 diff_count: None,
