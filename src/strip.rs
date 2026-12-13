@@ -182,6 +182,148 @@ pub fn links(text: &str, max: usize) -> Vec<Link> {
     found
 }
 
+/// Visual pasted attachment cards created when pasting structured tables or large blocks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PastedTable {
+    pub headers: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+    pub raw: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PastedItem {
+    Table(PastedTable),
+    LargeText {
+        line_count: usize,
+        char_count: usize,
+        preview: String,
+        raw: String,
+    },
+}
+
+/// Parses either a GFM pipe table or a uniform multi-column TSV snippet (`>= 2` rows x `>= 2` cols).
+pub fn parse_table(text: &str) -> Option<PastedTable> {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    if lines.len() < 2 {
+        return None;
+    }
+
+    // 1. Try GFM pipe table (`| a | b |` + `|---|---|`).
+    if lines[0].contains('|') && lines[1].contains('|') {
+        let split_pipe = |line: &str| -> Vec<String> {
+            let trimmed = line.trim();
+            let inner = trimmed.strip_prefix('|').unwrap_or(trimmed);
+            let inner = inner.strip_suffix('|').unwrap_or(inner);
+            inner.split('|').map(|c| c.trim().to_owned()).collect()
+        };
+        let headers = split_pipe(lines[0]);
+        let sep = split_pipe(lines[1]);
+        let is_sep = sep.len() == headers.len()
+            && headers.len() >= 2
+            && sep.iter().all(|c| {
+                !c.is_empty()
+                    && c.contains('-')
+                    && c.chars().all(|ch| matches!(ch, '-' | ':' | ' '))
+            });
+        if is_sep {
+            let mut rows = Vec::new();
+            for line in &lines[2..] {
+                if !line.contains('|') {
+                    return None;
+                }
+                let mut cells = split_pipe(line);
+                cells.resize(headers.len(), String::new());
+                rows.push(cells);
+            }
+            return Some(PastedTable {
+                headers,
+                rows,
+                raw: text.to_owned(),
+            });
+        }
+    }
+
+    // 2. Try TSV (Excel / Sheets / SQL result grid).
+    if lines.iter().all(|l| l.contains('\t')) {
+        let parsed: Vec<Vec<String>> = lines
+            .iter()
+            .map(|l| l.split('\t').map(|c| c.trim().to_owned()).collect())
+            .collect();
+        let cols = parsed[0].len();
+        if cols >= 2
+            && parsed.iter().all(|r| r.len() == cols)
+            && !parsed[0].iter().all(|h| h.is_empty())
+        {
+            let headers = parsed[0].clone();
+            let rows = parsed[1..].to_vec();
+            return Some(PastedTable {
+                headers,
+                rows,
+                raw: text.to_owned(),
+            });
+        }
+    }
+
+    None
+}
+
+/// Formats a [`PastedTable`] as clean Markdown for wire prompts or inline editing.
+pub fn format_markdown_table(table: &PastedTable) -> String {
+    let esc = |s: &str| -> String { s.replace('\r', "").replace('\n', " ").replace('|', "\\|") };
+    let mut out = String::new();
+    out.push_str("| ");
+    out.push_str(
+        &table
+            .headers
+            .iter()
+            .map(|h| esc(h))
+            .collect::<Vec<_>>()
+            .join(" | "),
+    );
+    out.push_str(" |\n| ");
+    out.push_str(&vec!["---"; table.headers.len()].join(" | "));
+    out.push_str(" |");
+    for row in &table.rows {
+        out.push_str("\n| ");
+        let mut cells: Vec<String> = row.iter().take(table.headers.len()).map(|c| esc(c)).collect();
+        cells.resize(table.headers.len(), String::new());
+        out.push_str(&cells.join(" | "));
+        out.push_str(" |");
+    }
+    out
+}
+
+/// Classifies large multiline (`>= 12` lines) or long (`>= 1500` chars) clipboard text as a chip.
+pub fn classify_large_paste(text: &str) -> Option<PastedItem> {
+    let line_count = text.lines().count().max(1);
+    let char_count = text.chars().count();
+    if line_count < 12 && char_count < 1500 {
+        return None;
+    }
+    let first = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("Pasted text");
+    let preview: String = if first.chars().count() > 56 {
+        let mut s: String = first.chars().take(55).collect();
+        s.push('…');
+        s
+    } else {
+        first.to_owned()
+    };
+    Some(PastedItem::LargeText {
+        line_count,
+        char_count,
+        preview,
+        raw: text.to_owned(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,5 +393,30 @@ mod tests {
     #[test]
     fn keeps_the_query() {
         assert_eq!(links("see https://x.dev/search?q=gpui", 3)[0].path, "/search?q=gpui");
+    }
+
+    #[test]
+    fn parses_tsv_and_gfm_tables_and_large_pastes() {
+        let tsv = "Name\tRole\tScore\nAlice\tEng\t98\nBob\tDesign\t95";
+        let tbl = parse_table(tsv).expect("TSV must parse");
+        assert_eq!(tbl.headers, vec!["Name", "Role", "Score"]);
+        assert_eq!(tbl.rows.len(), 2);
+        let md = format_markdown_table(&tbl);
+        assert!(md.contains("| Name | Role | Score |\n| --- | --- | --- |\n| Alice | Eng | 98 |"));
+
+        let gfm = parse_table(&md).expect("GFM must parse");
+        assert_eq!(gfm.headers, tbl.headers);
+        assert_eq!(gfm.rows, tbl.rows);
+
+        assert!(parse_table("just one line\twith tab").is_none());
+        assert!(parse_table("plain paragraph text").is_none());
+
+        let short = "1\n2\n3";
+        assert!(classify_large_paste(short).is_none());
+        let long_lines = (0..12).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        let Some(PastedItem::LargeText { line_count, .. }) = classify_large_paste(&long_lines) else {
+            panic!("expected large text item");
+        };
+        assert_eq!(line_count, 12);
     }
 }

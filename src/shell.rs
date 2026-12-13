@@ -366,6 +366,8 @@ struct Session {
     draft_input: Entity<PromptInput>,
     sent: Vec<String>,
     recall: Option<usize>,
+    recall_draft: Option<String>,
+    pasted: Vec<strip::PastedItem>,
     attachments: Vec<Attachment>,
     attaching: bool,
     /// Files and folders picked from the `@` popover (sent while their chip is in the draft).
@@ -518,6 +520,8 @@ impl Session {
             draft_input,
             sent,
             recall: None,
+            recall_draft: None,
+            pasted: Vec::new(),
             attachments: Vec::new(),
             attaching: false,
             mentions: Vec::new(),
@@ -1418,9 +1422,14 @@ impl Shell {
                         (read.caret(), read.text().to_owned())
                     };
                     let session = &mut self.sessions[index];
-                    // Prune mentions whose chip text was removed so deleted chips aren't resent.
+                    // Prune mentions whose word-boundary chip token was removed or altered.
                     let before_len = session.mentions.len();
-                    session.mentions.retain(|m| text.contains(&m.token()));
+                    let tokens: Vec<String> = session.mentions.iter().map(Mention::token).collect();
+                    let valid_ranges = mention::ranges(&text, &tokens);
+                    session.mentions.retain(|m| {
+                        let tok = m.token();
+                        valid_ranges.iter().any(|r| text.get(r.clone()) == Some(tok.as_str()))
+                    });
                     if session.mentions.len() != before_len {
                         let chips: Vec<String> = session.mentions.iter().map(Mention::token).collect();
                         let input_clone = input.clone();
@@ -1439,6 +1448,64 @@ impl Shell {
                 }
                 cx.notify()
             }
+            PromptEvent::Paste if index == self.active => {
+                if self.sessions[index].conversation.busy || self.sessions[index].replay.is_some() {
+                    return;
+                }
+                let Some(item) = cx.read_from_clipboard() else {
+                    return;
+                };
+                let mut paths = Vec::new();
+                let mut pasted_image = None;
+                for entry in item.entries() {
+                    match entry {
+                        gpui::ClipboardEntry::ExternalPaths(ext) => {
+                            paths.extend(ext.paths().iter().cloned());
+                        }
+                        gpui::ClipboardEntry::Image(img) if pasted_image.is_none() => {
+                            pasted_image = Some(img.clone());
+                        }
+                        _ => {}
+                    }
+                }
+                if !paths.is_empty() {
+                    self.attach_paths(paths, cx);
+                    return;
+                }
+                if let Some(img) = pasted_image {
+                    let session = &mut self.sessions[index];
+                    if session.attachments.len() >= MAX_ATTACHMENTS {
+                        session.status = Some(format!(
+                            "Each prompt can include up to {MAX_ATTACHMENTS} files."
+                        ));
+                    } else {
+                        let name = format!("clipboard-{}.{}", img.id, img.format.extension());
+                        match Attachment::from_image_bytes(name, img.bytes) {
+                            Ok(att) => {
+                                session.status = None;
+                                session.attachments.push(att);
+                            }
+                            Err(err) => session.status = Some(err),
+                        }
+                    }
+                    cx.notify();
+                    return;
+                }
+                if let Some(raw_text) = item.text() {
+                    let normalized = raw_text.replace("\r\n", "\n").replace('\r', "\n");
+                    if let Some(table) = strip::parse_table(&normalized) {
+                        self.sessions[index].pasted.push(strip::PastedItem::Table(table));
+                        cx.notify();
+                    } else if let Some(large) = strip::classify_large_paste(&normalized) {
+                        self.sessions[index].pasted.push(large);
+                        cx.notify();
+                    } else {
+                        let input_clone = input.clone();
+                        input_clone.update(cx, |editor, cx| editor.insert(&normalized, window, cx));
+                    }
+                }
+            }
+            PromptEvent::Paste => {}
             PromptEvent::Popup(key) if index == self.active => self.mention_key(*key, window, cx),
             PromptEvent::Popup(_) => {}
             PromptEvent::RecallPrevious | PromptEvent::RecallNext if index == self.active => {
@@ -1452,6 +1519,9 @@ impl Shell {
                 if !current.trim().is_empty() && session.recall.is_none() {
                     return;
                 }
+                if session.recall.is_none() && previous {
+                    session.recall_draft = Some(current);
+                }
                 let last = session.sent.len() - 1;
                 let next = match (session.recall, previous) {
                     (None, true) => Some(last),
@@ -1461,7 +1531,10 @@ impl Shell {
                     (Some(_), false) => None,
                 };
                 session.recall = next;
-                let text = next.map(|i| session.sent[i].clone()).unwrap_or_default();
+                let text = match next {
+                    Some(i) => session.sent[i].clone(),
+                    None => session.recall_draft.take().unwrap_or_default(),
+                };
                 let input_clone = input.clone();
                 input_clone.update(cx, |editor, cx| editor.set_text(&text, cx));
             }
@@ -1638,11 +1711,28 @@ impl Shell {
         {
             return;
         }
-        let prompt = self.sessions[index].draft_input.read(cx).text().to_owned();
+        let raw_prompt = self.sessions[index].draft_input.read(cx).text().to_owned();
         let session = &self.sessions[index];
-        if prompt.trim().is_empty() && session.attachments.is_empty() {
+        if raw_prompt.trim().is_empty() && session.attachments.is_empty() && session.pasted.is_empty() {
             return;
         }
+        let prompt = if session.pasted.is_empty() {
+            raw_prompt
+        } else {
+            let mut blocks = Vec::new();
+            for item in &session.pasted {
+                match item {
+                    strip::PastedItem::Table(t) => blocks.push(strip::format_markdown_table(t)),
+                    strip::PastedItem::LargeText { raw, .. } => blocks.push(raw.clone()),
+                }
+            }
+            let pasted_joined = blocks.join("\n\n");
+            if raw_prompt.trim().is_empty() {
+                pasted_joined
+            } else {
+                format!("{raw_prompt}\n\n{pasted_joined}")
+            }
+        };
         if !self.ensure_connected(index, cx) {
             return;
         }
@@ -1675,6 +1765,8 @@ impl Shell {
                     last_turn.reply_to = reply;
                 }
                 session.attachments.clear();
+                session.pasted.clear();
+                session.recall_draft = None;
                 session.mentions.clear();
                 session.mention_dismissed = None;
                 session.draft_input.clone()
@@ -1742,7 +1834,23 @@ impl Shell {
     }
 
     fn clear_reply(&mut self, cx: &mut Context<Self>) {
-        self.sessions[self.active].reply_to = None;
+        if self.sessions[self.active].reply_to.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn inline_pasted_item(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let session = &mut self.sessions[self.active];
+        if index >= session.pasted.len() || session.conversation.busy {
+            return;
+        }
+        let item = session.pasted.remove(index);
+        let text = match item {
+            strip::PastedItem::Table(t) => strip::format_markdown_table(&t),
+            strip::PastedItem::LargeText { raw, .. } => raw,
+        };
+        let draft = session.draft_input.clone();
+        draft.update(cx, |editor, cx| editor.insert(&text, window, cx));
         cx.notify();
     }
 
@@ -3349,7 +3457,10 @@ impl Shell {
         let session = &self.sessions[index];
         let title = session.history.meta.title_or(session.title());
         self.renaming = Some(index);
-        self.rename_input.update(cx, |input, cx| input.set_text(&title, cx));
+        self.rename_input.update(cx, |input, cx| {
+            input.set_text(&title, cx);
+            input.select_all_text(cx);
+        });
         let handle = self.rename_input.read(cx).focus().clone();
         window.focus(&handle, cx);
         cx.notify();
@@ -4778,7 +4889,9 @@ impl Shell {
         let can_send = !read_only
             && !session.attaching
             && !self.os_dialog_open
-            && (!draft_text.trim().is_empty() || !session.attachments.is_empty());
+            && (!draft_text.trim().is_empty()
+                || !session.attachments.is_empty()
+                || !session.pasted.is_empty());
         let enabled = if busy {
             !session.conversation.stopping
         } else {
@@ -4812,7 +4925,8 @@ impl Shell {
 
         // ── the strip above the text field: attached files, then links typed in the draft ──
         let links = strip::links(&draft_text, 3);
-        let has_strip = !session.attachments.is_empty() || !links.is_empty();
+        let has_strip =
+            !session.attachments.is_empty() || !session.pasted.is_empty() || !links.is_empty();
         let attachments = div()
             .flex()
             .flex_wrap()
@@ -4955,6 +5069,201 @@ impl Shell {
                             ),
                     )
                     .tooltip(tooltip(p, "Sent as text in your message; not fetched"))
+            }))
+            .children(session.pasted.iter().enumerate().map(|(index, item)| match item {
+                strip::PastedItem::Table(table) => {
+                    let cols = table.headers.len();
+                    let rows = table.rows.len();
+                    let vis_cols = cols.min(4);
+                    let preview_rows: Vec<&Vec<String>> = table.rows.iter().take(2).collect();
+                    let extra_rows = rows.saturating_sub(preview_rows.len());
+                    div()
+                        .id(("pasted-table", index))
+                        .min_w(px(210.))
+                        .max_w(px(340.))
+                        .p(px(7.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.))
+                        .rounded(px(10.))
+                        .bg(p.card)
+                        .border_1()
+                        .border_color(p.hairline)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(icon("file-sheet", 13., p.muted))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.fg)
+                                        .child(format!("Table · {rows}×{cols}")),
+                                )
+                                .child(
+                                    div()
+                                        .id(("pasted-table-edit", index))
+                                        .px(px(6.))
+                                        .py(px(2.))
+                                        .rounded(px(5.))
+                                        .text_size(px(11.))
+                                        .text_color(p.muted)
+                                        .hover(|b| b.bg(p.hover).text_color(p.fg))
+                                        .cursor_pointer()
+                                        .child("Inline")
+                                        .on_click(cx.listener(move |shell, _, window, cx| {
+                                            shell.inline_pasted_item(index, window, cx);
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .id(("pasted-table-remove", index))
+                                        .size(px(18.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(px(5.))
+                                        .hover(|b| b.bg(p.hover))
+                                        .cursor_pointer()
+                                        .child(icon("x", 11., p.muted))
+                                        .on_click(cx.listener(move |shell, _, _, cx| {
+                                            let s = &mut shell.sessions[shell.active];
+                                            if index < s.pasted.len() && !s.conversation.busy {
+                                                s.pasted.remove(index);
+                                                cx.notify();
+                                            }
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .rounded(px(6.))
+                                .overflow_hidden()
+                                .border_1()
+                                .border_color(p.hairline)
+                                .bg(p.surface)
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .bg(p.raised)
+                                        .children(table.headers.iter().take(vis_cols).map(|h| {
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(48.))
+                                                .px(px(6.))
+                                                .py(px(2.))
+                                                .truncate()
+                                                .text_size(px(11.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(p.fg)
+                                                .child(h.clone())
+                                        })),
+                                )
+                                .children(preview_rows.into_iter().map(|r| {
+                                    div()
+                                        .flex()
+                                        .border_t_1()
+                                        .border_color(p.hairline)
+                                        .children(r.iter().take(vis_cols).map(|cell| {
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(48.))
+                                                .px(px(6.))
+                                                .py(px(2.))
+                                                .truncate()
+                                                .text_size(px(11.))
+                                                .text_color(p.muted)
+                                                .child(cell.clone())
+                                        }))
+                                }))
+                                .when(extra_rows > 0 || cols > vis_cols, |g| {
+                                    g.child(
+                                        div()
+                                            .px(px(6.))
+                                            .py(px(2.))
+                                            .border_t_1()
+                                            .border_color(p.hairline)
+                                            .text_size(px(10.5))
+                                            .text_color(p.subtle)
+                                            .child(format!("+{extra_rows} more rows")),
+                                    )
+                                }),
+                        )
+                }
+                strip::PastedItem::LargeText { line_count, char_count, preview, .. } => {
+                    div()
+                        .id(("pasted-text", index))
+                        .h(px(44.))
+                        .pl(px(8.))
+                        .pr(px(4.))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .rounded(px(10.))
+                        .bg(p.card)
+                        .border_1()
+                        .border_color(p.hairline)
+                        .child(icon("file-text", 15., p.muted))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .max_w(px(190.))
+                                        .truncate()
+                                        .text_size(px(text::SMALL))
+                                        .text_color(p.fg)
+                                        .child(preview.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(p.subtle)
+                                        .child(format!("Pasted · {line_count} lines · {char_count} chars")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(("pasted-text-edit", index))
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(5.))
+                                .text_size(px(11.))
+                                .text_color(p.muted)
+                                .hover(|b| b.bg(p.hover).text_color(p.fg))
+                                .cursor_pointer()
+                                .child("Inline")
+                                .on_click(cx.listener(move |shell, _, window, cx| {
+                                    shell.inline_pasted_item(index, window, cx);
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id(("pasted-text-remove", index))
+                                .size(px(20.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(6.))
+                                .hover(|b| b.bg(p.hover))
+                                .cursor_pointer()
+                                .child(icon("x", 12., p.muted))
+                                .on_click(cx.listener(move |shell, _, _, cx| {
+                                    let s = &mut shell.sessions[shell.active];
+                                    if index < s.pasted.len() && !s.conversation.busy {
+                                        s.pasted.remove(index);
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                }
             }));
 
         // ── one model pill: the maker's logo and the model; effort lives in its popover ──
@@ -9363,6 +9672,8 @@ impl Render for Shell {
                     shell.close_mentions(cx);
                 } else if shell.menu.escape() {
                     cx.notify();
+                } else if shell.sessions[shell.active].reply_to.is_some() {
+                    shell.clear_reply(cx);
                 } else {
                     shell.stop(cx)
                 }

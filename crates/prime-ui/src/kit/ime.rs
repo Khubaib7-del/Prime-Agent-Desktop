@@ -9,11 +9,11 @@
 use std::ops::Range;
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler,
-    Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId, KeyBinding, LayoutId,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, Render,
-    ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div,
-    fill, point, prelude::*, px, relative, size,
+    App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, Element, ElementId,
+    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId,
+    KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad,
+    Pixels, Point, Render, ShapedLine, SharedString, Style, TextRun, UTF16Selection,
+    UnderlineStyle, Window, actions, div, fill, point, prelude::*, px, relative, size,
 };
 use prime_ui_core::kit::edit::TextBuffer;
 use prime_ui_tokens::{ColorRole, Theme};
@@ -25,15 +25,23 @@ actions!(
     [
         Backspace,
         Delete,
+        DeleteWordBackward,
+        DeleteWordForward,
         Left,
         Right,
         WordLeft,
         WordRight,
         SelectLeft,
         SelectRight,
+        SelectWordLeft,
+        SelectWordRight,
+        SelectHome,
+        SelectEnd,
         SelectAll,
         Home,
         End,
+        Undo,
+        Redo,
         Paste,
         Cut,
         Copy,
@@ -50,16 +58,37 @@ pub fn bind_ime_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("backspace", Backspace, ctx),
         KeyBinding::new("delete", Delete, ctx),
+        KeyBinding::new("ctrl-backspace", DeleteWordBackward, ctx),
+        KeyBinding::new("alt-backspace", DeleteWordBackward, ctx),
+        KeyBinding::new("ctrl-delete", DeleteWordForward, ctx),
+        KeyBinding::new("alt-delete", DeleteWordForward, ctx),
         KeyBinding::new("left", Left, ctx),
         KeyBinding::new("right", Right, ctx),
+        KeyBinding::new("ctrl-left", WordLeft, ctx),
+        KeyBinding::new("cmd-left", WordLeft, ctx),
         KeyBinding::new("alt-left", WordLeft, ctx),
         KeyBinding::new("alt-right", WordRight, ctx),
+        KeyBinding::new("cmd-right", WordRight, ctx),
+        KeyBinding::new("ctrl-right", WordRight, ctx),
         KeyBinding::new("shift-left", SelectLeft, ctx),
         KeyBinding::new("shift-right", SelectRight, ctx),
+        KeyBinding::new("ctrl-shift-left", SelectWordLeft, ctx),
+        KeyBinding::new("alt-shift-left", SelectWordLeft, ctx),
+        KeyBinding::new("cmd-shift-left", SelectWordLeft, ctx),
+        KeyBinding::new("ctrl-shift-right", SelectWordRight, ctx),
+        KeyBinding::new("alt-shift-right", SelectWordRight, ctx),
+        KeyBinding::new("cmd-shift-right", SelectWordRight, ctx),
+        KeyBinding::new("shift-home", SelectHome, ctx),
+        KeyBinding::new("shift-end", SelectEnd, ctx),
         KeyBinding::new("cmd-a", SelectAll, ctx),
         KeyBinding::new("ctrl-a", SelectAll, ctx),
         KeyBinding::new("home", Home, ctx),
         KeyBinding::new("end", End, ctx),
+        KeyBinding::new("ctrl-z", Undo, ctx),
+        KeyBinding::new("cmd-z", Undo, ctx),
+        KeyBinding::new("ctrl-y", Redo, ctx),
+        KeyBinding::new("ctrl-shift-z", Redo, ctx),
+        KeyBinding::new("cmd-shift-z", Redo, ctx),
         KeyBinding::new("cmd-v", Paste, ctx),
         KeyBinding::new("ctrl-v", Paste, ctx),
         KeyBinding::new("cmd-c", Copy, ctx),
@@ -70,8 +99,6 @@ pub fn bind_ime_keys(cx: &mut App) {
         KeyBinding::new("shift-enter", Newline, ctx),
         KeyBinding::new("tab", AcceptGhost, ctx),
         KeyBinding::new("escape", DismissGhost, ctx),
-        KeyBinding::new("cmd-right", WordRight, ctx),
-        KeyBinding::new("ctrl-right", WordRight, ctx),
     ]);
 }
 
@@ -108,6 +135,7 @@ pub struct ImeInput {
     placeholder: SharedString,
     layout: Option<ShapedLine>,
     bounds: Option<Bounds<Pixels>>,
+    scroll_x: Pixels,
     selecting: bool,
     submit: Option<SubmitFn>,
     multiline: bool,
@@ -125,6 +153,7 @@ impl ImeInput {
             placeholder: placeholder.into(),
             layout: None,
             bounds: None,
+            scroll_x: px(0.),
             selecting: false,
             submit: None,
             multiline: false,
@@ -140,6 +169,12 @@ impl ImeInput {
     /// Replaces the text (caret at the end).
     pub fn set_text(&mut self, t: &str, cx: &mut Context<Self>) {
         self.buf = TextBuffer::new(t);
+        self.scroll_x = px(0.);
+        cx.notify();
+    }
+    /// Selects all text in the field (for hosts starting an inline rename).
+    pub fn select_all_text(&mut self, cx: &mut Context<Self>) {
+        self.buf.select_all();
         cx.notify();
     }
     /// Called with the text on Enter.
@@ -242,6 +277,16 @@ impl ImeInput {
             self.changed(w, cx);
         }
     }
+    fn delete_word_backward(&mut self, _: &DeleteWordBackward, w: &mut Window, cx: &mut Context<Self>) {
+        if self.buf.delete_word_backward() {
+            self.changed(w, cx);
+        }
+    }
+    fn delete_word_forward(&mut self, _: &DeleteWordForward, w: &mut Window, cx: &mut Context<Self>) {
+        if self.buf.delete_word_forward() {
+            self.changed(w, cx);
+        }
+    }
     fn left(&mut self, _: &Left, w: &mut Window, cx: &mut Context<Self>) {
         self.buf.left();
         self.moved(w, cx);
@@ -274,9 +319,37 @@ impl ImeInput {
         self.buf.select_to(o);
         self.moved(w, cx);
     }
+    fn select_word_left(&mut self, _: &SelectWordLeft, w: &mut Window, cx: &mut Context<Self>) {
+        let o = self.buf.prev_word(self.buf.cursor());
+        self.buf.select_to(o);
+        self.moved(w, cx);
+    }
+    fn select_word_right(&mut self, _: &SelectWordRight, w: &mut Window, cx: &mut Context<Self>) {
+        let o = self.buf.next_word(self.buf.cursor());
+        self.buf.select_to(o);
+        self.moved(w, cx);
+    }
+    fn select_home(&mut self, _: &SelectHome, w: &mut Window, cx: &mut Context<Self>) {
+        self.buf.select_to(0);
+        self.moved(w, cx);
+    }
+    fn select_end(&mut self, _: &SelectEnd, w: &mut Window, cx: &mut Context<Self>) {
+        self.buf.select_to(self.buf.text.len());
+        self.moved(w, cx);
+    }
     fn select_all(&mut self, _: &SelectAll, w: &mut Window, cx: &mut Context<Self>) {
         self.buf.select_all();
         self.moved(w, cx);
+    }
+    fn undo(&mut self, _: &Undo, w: &mut Window, cx: &mut Context<Self>) {
+        if self.buf.undo() {
+            self.changed(w, cx);
+        }
+    }
+    fn redo(&mut self, _: &Redo, w: &mut Window, cx: &mut Context<Self>) {
+        if self.buf.redo() {
+            self.changed(w, cx);
+        }
     }
     fn home(&mut self, _: &Home, w: &mut Window, cx: &mut Context<Self>) {
         self.buf.move_to(0);
@@ -288,6 +361,7 @@ impl ImeInput {
     }
     fn paste(&mut self, _: &Paste, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(t) = cx.read_from_clipboard().and_then(|i| i.text()) {
+            let t = t.replace("\r\n", "\n").replace('\r', "\n");
             let t = if self.multiline {
                 t
             } else {
@@ -338,13 +412,19 @@ impl ImeInput {
         if p.y > b.bottom() {
             return self.buf.text.len();
         }
-        l.closest_index_for_x(p.x - b.left())
+        l.closest_index_for_x(p.x - b.left() + self.scroll_x)
             .min(self.buf.text.len())
     }
     fn mouse_down(&mut self, e: &MouseDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         self.selecting = true;
         let i = self.index_at(e.position);
-        if e.modifiers.shift {
+        if e.click_count >= 3 {
+            self.buf.select_all();
+        } else if e.click_count == 2 {
+            let r = self.buf.word_range(i);
+            self.buf.move_to(r.start);
+            self.buf.select_to(r.end);
+        } else if e.modifiers.shift {
             self.buf.select_to(i);
         } else {
             self.buf.move_to(i);
@@ -442,8 +522,8 @@ impl EntityInputHandler for ImeInput {
         }
         let r = self.buf.range_from_utf16(&r16);
         Some(Bounds::from_corners(
-            point(bounds.left() + l.x_for_index(r.start), bounds.top()),
-            point(bounds.left() + l.x_for_index(r.end), bounds.bottom()),
+            point(bounds.left() + l.x_for_index(r.start) - self.scroll_x, bounds.top()),
+            point(bounds.left() + l.x_for_index(r.end) - self.scroll_x, bounds.bottom()),
         ))
     }
     fn selection_bounds_for_range(
@@ -468,7 +548,7 @@ impl EntityInputHandler for ImeInput {
         if l.text != self.buf.text {
             return None;
         }
-        Some(self.buf.to_utf16(l.closest_index_for_x(lp.x)))
+        Some(self.buf.to_utf16(l.closest_index_for_x(lp.x + self.scroll_x)))
     }
 }
 
@@ -587,17 +667,27 @@ impl Element for LineElement {
         }
         let fs = style.font_size.to_pixels(window.rem_size());
         let line = window.text_system().shape_line(shown, fs, &runs, None);
+        let mut scroll_x = if empty { px(0.) } else { input.scroll_x };
+        let caret_x = if empty {
+            px(0.)
+        } else {
+            line.x_for_index(buf.cursor())
+        };
+        let avail_w = (bounds.size.width - px(2.)).max(px(1.));
+        if caret_x - scroll_x > avail_w {
+            scroll_x = caret_x - avail_w;
+        } else if caret_x < scroll_x {
+            scroll_x = caret_x;
+        }
+        let max_scroll = (line.width - avail_w).max(px(0.));
+        scroll_x = scroll_x.clamp(px(0.), max_scroll);
+        let text_left = bounds.left() - scroll_x;
         let (selection, cursor) = if buf.selected.is_empty() {
-            let x = if empty {
-                px(0.)
-            } else {
-                line.x_for_index(buf.cursor())
-            };
             (
                 None,
                 Some(fill(
                     Bounds::new(
-                        point(bounds.left() + x, bounds.top()),
+                        point(text_left + caret_x, bounds.top()),
                         size(px(1.5), bounds.bottom() - bounds.top()),
                     ),
                     c(t, ColorRole::FgDefault),
@@ -608,11 +698,11 @@ impl Element for LineElement {
                 Some(fill(
                     Bounds::from_corners(
                         point(
-                            bounds.left() + line.x_for_index(buf.selected.start),
+                            text_left + line.x_for_index(buf.selected.start),
                             bounds.top(),
                         ),
                         point(
-                            bounds.left() + line.x_for_index(buf.selected.end),
+                            text_left + line.x_for_index(buf.selected.end),
                             bounds.bottom(),
                         ),
                     ),
@@ -621,6 +711,9 @@ impl Element for LineElement {
                 None,
             )
         };
+        self.input.update(cx, |i, _| {
+            i.scroll_x = scroll_x;
+        });
         Prepaint {
             line: Some(line),
             cursor,
@@ -638,28 +731,31 @@ impl Element for LineElement {
         cx: &mut App,
     ) {
         let focus = self.input.read(cx).focus.clone();
+        let scroll_x = self.input.read(cx).scroll_x;
         window.handle_input(
             &focus,
             ElementInputHandler::new(bounds, self.input.clone()),
             cx,
         );
-        if let Some(s) = pre.selection.take() {
-            window.paint_quad(s);
-        }
         let Some(line) = pre.line.take() else { return };
-        let _ = line.paint(
-            bounds.origin,
-            window.line_height(),
-            gpui::TextAlign::Left,
-            None,
-            window,
-            cx,
-        );
-        if focus.is_focused(window)
-            && let Some(cur) = pre.cursor.take()
-        {
-            window.paint_quad(cur);
-        }
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            if let Some(s) = pre.selection.take() {
+                window.paint_quad(s);
+            }
+            let _ = line.paint(
+                point(bounds.left() - scroll_x, bounds.top()),
+                window.line_height(),
+                gpui::TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
+            if focus.is_focused(window)
+                && let Some(cur) = pre.cursor.take()
+            {
+                window.paint_quad(cur);
+            }
+        });
         self.input.update(cx, |i, _| {
             i.layout = Some(line);
             i.bounds = Some(bounds);
@@ -677,15 +773,23 @@ impl Render for ImeInput {
             .cursor(CursorStyle::IBeam)
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::delete))
+            .on_action(cx.listener(Self::delete_word_backward))
+            .on_action(cx.listener(Self::delete_word_forward))
             .on_action(cx.listener(Self::left))
             .on_action(cx.listener(Self::right))
             .on_action(cx.listener(Self::word_left))
             .on_action(cx.listener(Self::word_right))
             .on_action(cx.listener(Self::select_left))
             .on_action(cx.listener(Self::select_right))
+            .on_action(cx.listener(Self::select_word_left))
+            .on_action(cx.listener(Self::select_word_right))
+            .on_action(cx.listener(Self::select_home))
+            .on_action(cx.listener(Self::select_end))
             .on_action(cx.listener(Self::select_all))
             .on_action(cx.listener(Self::home))
             .on_action(cx.listener(Self::end))
+            .on_action(cx.listener(Self::undo))
+            .on_action(cx.listener(Self::redo))
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy))
