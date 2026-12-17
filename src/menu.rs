@@ -33,8 +33,11 @@ pub enum Act {
     Archive,
     Unarchive,
     Delete,
-    /// Project rows: a new session in this folder.
+    /// Open a new clean session linked to this session.
+    ContinueLinked,
+    /// Project rows: a new session in this folder, or save defaults.
     NewSessionHere,
+    SaveProjectDefaults,
     Collapse,
     Expand,
 }
@@ -105,6 +108,7 @@ pub fn thread_menu(f: ThreadFacts) -> Vec<Entry> {
     } else {
         Item::new(Act::MarkUnread, "Mark as unread", "message-unread")
     }));
+    out.push(Entry::Row(Item::new(Act::ContinueLinked, "Continue in linked session", "link")));
     out.push(Entry::Row(Item::new(Act::OpenInExplorer, "Open in File Explorer", "folder-open")));
     let mut copy = Vec::new();
     if f.has_session_id {
@@ -129,6 +133,7 @@ pub fn thread_menu(f: ThreadFacts) -> Vec<Entry> {
 pub fn project_menu(collapsed: bool) -> Vec<Entry> {
     vec![
         Entry::Row(Item::new(Act::NewSessionHere, "New session here", "add-circle")),
+        Entry::Row(Item::new(Act::SaveProjectDefaults, "Save current settings as project defaults", "settings")),
         Entry::Row(Item::new(Act::OpenInExplorer, "Open in File Explorer", "folder-open")),
         Entry::Row(Item::new(Act::CopyWorkdir, "Copy path", "copy")),
         Entry::Separator,
@@ -214,6 +219,7 @@ mod tests {
                 Some(Act::Rename),
                 Some(Act::Pin),
                 Some(Act::MarkUnread),
+                Some(Act::ContinueLinked),
                 Some(Act::OpenInExplorer),
                 Some(Act::Copy),
                 Some(Act::Archive),
@@ -221,7 +227,7 @@ mod tests {
                 Some(Act::Delete),
             ]
         );
-        let copy = &fresh[4].item().unwrap().sub;
+        let copy = &fresh[5].item().unwrap().sub;
         assert_eq!(copy.iter().map(|i| i.act).collect::<Vec<_>>(), vec![Act::CopySessionId, Act::CopyWorkdir, Act::CopyMarkdown]);
         assert!(fresh.last().unwrap().item().unwrap().danger);
         // Archived: no pin, Unarchive instead; no session id yet: Copy has no Session ID.
@@ -238,10 +244,10 @@ mod tests {
     fn keyboard_skips_separators_and_wraps() {
         let m = project_menu(false);
         assert_eq!(next_row(&m, None, 1), Some(0));
-        assert_eq!(next_row(&m, None, -1), Some(4));
-        assert_eq!(next_row(&m, Some(2), 1), Some(4), "skips the separator");
-        assert_eq!(next_row(&m, Some(4), 1), Some(0), "wraps");
-        assert_eq!(next_row(&m, Some(0), -1), Some(4));
+        assert_eq!(next_row(&m, None, -1), Some(5));
+        assert_eq!(next_row(&m, Some(3), 1), Some(5), "skips the separator");
+        assert_eq!(next_row(&m, Some(5), 1), Some(0), "wraps");
+        assert_eq!(next_row(&m, Some(0), -1), Some(5));
         assert_eq!(next_row(&[Entry::Separator], None, 1), None);
     }
 

@@ -60,9 +60,11 @@ use crate::{
     pane_tabs::{self, PaneTabs, Pins, TabKind},
     model_catalog::Catalog,
     prefs::{Accent, Prefs, ThemeChoice},
+    project::{self, ProjectPreset, ProjectStore},
     providers::{self, ProvidersFile},
     secret,
     session::History,
+    session_link::{self, SessionLink, SessionLinkKind},
     session_merge::{EngineSessionEntry, LocalSessionEntry, SessionOrigin, merge_sessions},
     settings::{self, Page, SettingsEvent, SettingsView},
     settings_store::{AppliedSetting, SensitiveProposal},
@@ -430,6 +432,8 @@ pub struct Shell {
     turn_menu_closed: Option<(usize, Instant)>,
     /// The sidebar's Archived section is open.
     archived_open: bool,
+    /// Per-project reusable defaults (`projects.json`).
+    projects: ProjectStore,
 }
 
 struct Session {
@@ -495,6 +499,12 @@ struct Session {
     /// Structured plan steps from `plan_set`/`plan_update_step` or ACP `plan` frames.
     plan: Option<PlanState>,
     plan_collapsed: bool,
+    plan_minimized: bool,
+    todo_input: Entity<ImeInput>,
+    /// Prompts queued with `Ctrl+Enter` or fallback steer; timestamp of latest accepted mid-turn steer.
+    queued_prompts: Vec<String>,
+    steer_picked_up_at: Option<Instant>,
+    paused: bool,
     /// Active `ask_user` / sensitive-setting App MCP prompts waiting in the dock.
     pending_ask: Option<PendingAsk>,
     pending_setting_approval: Option<PendingSettingApproval>,
@@ -630,6 +640,19 @@ impl Session {
                 window.refresh();
             }
         });
+        let todo_input = cx.new(|cx| {
+            let mut input = ImeInput::new(cx, "Add task…");
+            input.set_bare(true);
+            input.set_theme(palette.theme, cx);
+            input
+        });
+        cx.subscribe_in(&todo_input, window_ui, move |shell, _, event: &ImeEvent, _, cx| {
+            if let ImeEvent::Enter { .. } = event {
+                shell.add_todo_step(id, cx);
+            }
+        })
+        .detach();
+        let initial_plan = history.plan.clone();
         let permission_mode = history
             .permission_mode
             .as_deref()
@@ -682,8 +705,13 @@ impl Session {
             pager: Pager::default(),
             mode: ModeEnvelope::Code,
             permission_mode,
-            plan: None,
+            plan: initial_plan,
             plan_collapsed: false,
+            plan_minimized: false,
+            todo_input,
+            queued_prompts: Vec::new(),
+            steer_picked_up_at: None,
+            paused: false,
             pending_ask: None,
             pending_setting_approval: None,
             ledger,
@@ -881,6 +909,7 @@ impl Shell {
             open_turn_menu: None,
             turn_menu_closed: None,
             archived_open,
+            projects: ProjectStore::load_default(),
         };
         if let Some(problem) = providers::sync_at_launch(secret::store()) {
             shell.storage_error = Some(format!("Providers · {problem}"));
@@ -1115,7 +1144,12 @@ impl Shell {
                         || shell
                             .sessions
                             .iter()
-                            .any(|s| s.conversation.busy || s.conversation.roster.running() > 0);
+                            .any(|s| {
+                                s.conversation.busy
+                                    || s.conversation.roster.running() > 0
+                                    || s.steer_picked_up_at
+                                        .is_some_and(|at| at.elapsed() < Duration::from_secs(3))
+                            });
                     if motion::reduced() {
                         let second = clock::now_ms() / 1000;
                         if busy && second != shell.last_tick_s {
@@ -1474,8 +1508,38 @@ impl Shell {
                     })
                     .collect();
                 if !steps.is_empty() {
-                    session.plan = Some(PlanState { title: None, steps });
+                    let plan = PlanState { title: None, steps };
+                    session.history.plan = Some(plan.clone());
+                    session.plan = Some(plan);
                 }
+                cx.notify();
+                return;
+            }
+            AcpEvent::SteerAccepted { .. } => {
+                session.steer_picked_up_at = Some(Instant::now());
+                session.status = None;
+                cx.notify();
+                return;
+            }
+            AcpEvent::SteerPromptRequired { text, .. } => {
+                session.queued_prompts.insert(0, text);
+                cx.notify();
+                return;
+            }
+            AcpEvent::SteerRejected { reason, .. } => {
+                session.status = Some(format!("Steer note queued fallback ({reason})"));
+                cx.notify();
+                return;
+            }
+            AcpEvent::Paused => {
+                session.paused = true;
+                session.status = None;
+                cx.notify();
+                return;
+            }
+            AcpEvent::Resumed => {
+                session.paused = false;
+                session.status = None;
                 cx.notify();
                 return;
             }
@@ -1501,20 +1565,53 @@ impl Shell {
                     session.replaying = false;
                     session.skip_replay = false;
                 }
-                // A new session switches to the default model from Settings › Providers when
-                // Prime Agent offers it (a resumed one keeps its own).
+                // A new session prefers the workspace's ProjectPreset (model & effort), then falls back
+                // to the default model from Settings › Providers.
                 if session.conversation.turns.is_empty()
                     && !replaying
-                    && let Some(default) = providers::ProvidersFile::load().ok().and_then(|f| f.default_model)
-                    && let Some(model) = session.pickers.model()
-                    && let Some(value) =
-                        providers::find_model_value(model.options.iter().map(|(v, _)| v.as_str()), &default)
-                    && value != model.current
                     && let Some(agent) = &session.agent
                 {
-                    let (config_id, value) = (model.id.clone(), value.to_owned());
-                    if agent.set_config(config_id.clone(), value.clone()) {
+                    let preset = self
+                        .projects
+                        .get_for_workspace(&session.history.workspace)
+                        .map(|p| p.preset.clone());
+                    let wanted = if let Some(m_val) = preset.as_ref().and_then(|p| p.model.as_deref()) {
+                        session.pickers.model().and_then(|model| {
+                            model
+                                .options
+                                .iter()
+                                .find(|(v, _)| v == m_val)
+                                .map(|(v, _)| (model.id.clone(), v.clone()))
+                        })
+                    } else {
+                        providers::ProvidersFile::load()
+                            .ok()
+                            .and_then(|f| f.default_model)
+                            .and_then(|default| {
+                                session.pickers.model().and_then(|model| {
+                                    providers::find_model_value(
+                                        model.options.iter().map(|(v, _)| v.as_str()),
+                                        &default,
+                                    )
+                                    .map(|v| (model.id.clone(), v.to_owned()))
+                                })
+                            })
+                    };
+                    if let Some((config_id, value)) = wanted
+                        && session.pickers.model().is_some_and(|m| value != m.current)
+                        && agent.set_config(config_id.clone(), value.clone())
+                    {
                         session.pickers.select(&config_id, &value);
+                    }
+                    if let Some(wanted_effort) = preset.and_then(|p| p.thought_level)
+                        && let Some(effort) = session.pickers.effort()
+                        && effort.options.iter().any(|(v, _)| *v == wanted_effort)
+                        && wanted_effort != effort.current
+                    {
+                        let config_id = effort.id.clone();
+                        if agent.set_config(config_id.clone(), wanted_effort.clone()) {
+                            session.pickers.select(&config_id, &wanted_effort);
+                        }
                     }
                 }
                 session.window = model_window(&session.pickers);
@@ -1631,6 +1728,7 @@ impl Shell {
         let was_busy = session.conversation.busy;
         session.conversation.apply(event);
         if was_busy && !session.conversation.busy {
+            session.paused = false;
             session.permissions.clear();
             session.pager = Pager::default();
             session.pending_ask = None;
@@ -1650,6 +1748,13 @@ impl Shell {
             } else {
                 let finished_turn = self.sessions[index].conversation.turns.len().saturating_sub(1);
                 self.finish_turn_checkpoint(index, finished_turn, cx);
+                if !self.sessions[index].queued_prompts.is_empty()
+                    && self.sessions[index].replay.is_none()
+                    && self.sessions[index].origin != SessionOrigin::LocalOnly
+                {
+                    let next = self.sessions[index].queued_prompts.remove(0);
+                    self.dispatch_text_prompt(index, next, cx);
+                }
             }
         }
         if save_after {
@@ -1721,9 +1826,278 @@ impl Shell {
         let id = SessionId(self.next_session_id);
         self.next_session_id += 1;
         let index = self.sessions.len();
+        let mut history = History::new(workspace.clone());
+        history.project_id = Some(project::normalize_workspace_key(&workspace));
+        if let Some(profile) = self.projects.get_for_workspace(&workspace)
+            && let Some(pm) = profile.preset.permission_mode
+        {
+            history.permission_mode = Some(pm.as_str().to_owned());
+        }
         self.sessions
-            .push(Session::new(id, History::new(workspace), self.palette, window, cx));
+            .push(Session::new(id, history, self.palette, window, cx));
         self.select(index, window, cx);
+    }
+
+    fn select_by_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(index) = self
+            .sessions
+            .iter()
+            .position(|s| !s.deleted && s.history.key == key)
+        {
+            self.select(index, window, cx);
+        }
+    }
+
+    fn steer_or_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let index = self.active;
+        if !self.sessions[index].conversation.busy {
+            self.send(window, cx);
+            return;
+        }
+        let session = &self.sessions[index];
+        if session.replay.is_some() || session.origin == SessionOrigin::LocalOnly {
+            return;
+        }
+        let raw = session.draft_input.read(cx).text().trim().to_owned();
+        if raw.is_empty() {
+            return;
+        }
+        let draft_input = session.draft_input.clone();
+        draft_input.update(cx, |input, cx| input.set_text("", cx));
+        let sent_steer = if self.sessions[index].caps.steering
+            && let Some(agent) = &self.sessions[index].agent
+        {
+            agent.steer(format!("steer-{}", clock::now_ms()), raw.clone())
+        } else {
+            false
+        };
+        if !sent_steer {
+            self.sessions[index].queued_prompts.push(raw);
+        }
+        self.save_session(index, cx);
+        cx.notify();
+    }
+
+    fn queue_or_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let index = self.active;
+        if !self.sessions[index].conversation.busy {
+            self.send(window, cx);
+            return;
+        }
+        let session = &self.sessions[index];
+        if session.replay.is_some() || session.origin == SessionOrigin::LocalOnly {
+            return;
+        }
+        let raw = session.draft_input.read(cx).text().trim().to_owned();
+        if raw.is_empty() {
+            return;
+        }
+        let draft_input = session.draft_input.clone();
+        draft_input.update(cx, |input, cx| input.set_text("", cx));
+        self.sessions[index].queued_prompts.push(raw);
+        self.save_session(index, cx);
+        cx.notify();
+    }
+
+    fn dispatch_text_prompt(&mut self, index: usize, prompt: String, cx: &mut Context<Self>) {
+        if index >= self.sessions.len() || prompt.trim().is_empty() {
+            return;
+        }
+        if !self.ensure_connected(index, cx) {
+            return;
+        }
+        let session = &self.sessions[index];
+        let mut wire_prompt = String::new();
+        if let Some(prefix) = session.mode.prompt_prefix() {
+            wire_prompt.push_str(prefix);
+        }
+        if let Some(perm_prefix) = session.permission_mode.prompt_prefix(session.caps.permissions) {
+            wire_prompt.push_str(perm_prefix);
+        }
+        wire_prompt.push_str(&prompt);
+        let content = vec![serde_json::json!({"type":"text","text":wire_prompt})];
+        if self.dispatch_prompt(index, prompt, Vec::new(), content, cx) {
+            self.save_session(index, cx);
+        }
+        cx.notify();
+    }
+
+    fn trigger_queued_now(&mut self, q_idx: usize, cx: &mut Context<Self>) {
+        let index = self.active;
+        if q_idx >= self.sessions[index].queued_prompts.len() {
+            return;
+        }
+        let text = self.sessions[index].queued_prompts.remove(q_idx);
+        if !self.sessions[index].conversation.busy {
+            self.dispatch_text_prompt(index, text, cx);
+            return;
+        }
+        let steered = if self.sessions[index].caps.steering
+            && let Some(agent) = &self.sessions[index].agent
+        {
+            agent.steer(format!("steer-{}", clock::now_ms()), text.clone())
+        } else {
+            false
+        };
+        if !steered {
+            self.sessions[index].queued_prompts.insert(0, text);
+            if let Some(agent) = &self.sessions[index].agent {
+                let _ = agent.pause();
+            }
+        }
+        cx.notify();
+    }
+
+    fn toggle_pause(&mut self, cx: &mut Context<Self>) {
+        let session = &mut self.sessions[self.active];
+        if !session.conversation.busy || session.replay.is_some() {
+            return;
+        }
+        let Some(agent) = &session.agent else {
+            return;
+        };
+        if session.paused {
+            if !agent.resume() {
+                session.paused = false;
+            }
+        } else if !agent.pause() {
+            session.status = Some("Engine does not support soft pause; use Stop.".into());
+        }
+        cx.notify();
+    }
+
+    fn add_todo_step(&mut self, sid: SessionId, cx: &mut Context<Self>) {
+        let Some(idx) = self.index_of(sid) else { return };
+        let input = self.sessions[idx].todo_input.clone();
+        let title = input.read(cx).text().trim().to_owned();
+        if title.is_empty() {
+            return;
+        }
+        input.update(cx, |i, cx| i.set_text("", cx));
+        let session = &mut self.sessions[idx];
+        let plan = session.plan.get_or_insert_with(|| PlanState {
+            title: Some("Checklist".into()),
+            steps: Vec::new(),
+        });
+        let next_n = plan.steps.len() + 1;
+        plan.steps.push(PlanStep {
+            id: format!("todo-{}-{next_n}", clock::now_ms()),
+            title,
+            status: PlanStepStatus::Pending,
+            note: None,
+        });
+        session.history.plan = Some(plan.clone());
+        self.save_session(idx, cx);
+        cx.notify();
+    }
+
+    fn cycle_todo_step(&mut self, step_idx: usize, cx: &mut Context<Self>) {
+        let active = self.active;
+        let session = &mut self.sessions[active];
+        if let Some(plan) = session.plan.as_mut()
+            && let Some(step) = plan.steps.get_mut(step_idx)
+        {
+            step.status = match step.status {
+                PlanStepStatus::Pending => PlanStepStatus::InProgress,
+                PlanStepStatus::InProgress => PlanStepStatus::Done,
+                PlanStepStatus::Done | PlanStepStatus::Skipped => PlanStepStatus::Pending,
+            };
+            session.history.plan = Some(plan.clone());
+            self.save_session(active, cx);
+            cx.notify();
+        }
+    }
+
+    fn remove_todo_step(&mut self, step_idx: usize, cx: &mut Context<Self>) {
+        let active = self.active;
+        let session = &mut self.sessions[active];
+        if let Some(plan) = session.plan.as_mut()
+            && step_idx < plan.steps.len()
+        {
+            plan.steps.remove(step_idx);
+            session.history.plan = Some(plan.clone());
+            self.save_session(active, cx);
+            cx.notify();
+        }
+    }
+
+    fn save_project_defaults(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let session = self.session();
+        let preset = ProjectPreset {
+            model: session.pickers.model().map(|m| m.current.clone()),
+            thought_level: session.pickers.effort().map(|e| e.current.clone()),
+            permission_mode: Some(session.permission_mode),
+            ..ProjectPreset::default()
+        };
+        if let Err(err) = self.projects.upsert_preset(path, preset) {
+            self.storage_error = Some(format!("Projects · {err}"));
+        } else {
+            self.sessions[self.active].status = Some(format!("Saved defaults for {}", folder_name(path)));
+        }
+        cx.notify();
+    }
+
+    fn continue_in_linked_session(&mut self, parent_idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if parent_idx >= self.sessions.len() || self.sessions[parent_idx].deleted {
+            return;
+        }
+        self.save_session(parent_idx, cx);
+        let parent = &self.sessions[parent_idx];
+        let workspace = parent.history.workspace.clone();
+        let parent_key = parent.history.key.clone();
+        let root_key = parent
+            .history
+            .link
+            .as_ref()
+            .map(|l| l.root_key.clone())
+            .unwrap_or_else(|| parent_key.clone());
+        let parent_title = parent.history.meta.title_or(parent.title());
+        let parent_session_id = parent.history.resume.clone();
+        let plan_snapshot = parent.plan.clone().or_else(|| parent.history.plan.clone());
+        let mut modified_files = Vec::new();
+        for turn in parent.conversation.turns.iter().rev() {
+            if let Some(ch) = &turn.changes {
+                for f in &ch.files {
+                    if !modified_files.contains(&f.path) {
+                        modified_files.push(f.path.clone());
+                    }
+                }
+            }
+        }
+        let draft = session_link::build_handoff_draft(
+            &parent_title,
+            None,
+            plan_snapshot.as_ref(),
+            &modified_files,
+        );
+        let mut history = History::new(workspace.clone());
+        history.project_id = Some(project::normalize_workspace_key(&workspace));
+        if let Some(profile) = self.projects.get_for_workspace(&workspace)
+            && let Some(pm) = profile.preset.permission_mode
+        {
+            history.permission_mode = Some(pm.as_str().to_owned());
+        } else {
+            history.permission_mode = parent.history.permission_mode.clone();
+        }
+        history.draft = draft;
+        history.link = Some(SessionLink {
+            parent_key,
+            parent_session_id,
+            root_key,
+            kind: SessionLinkKind::Handoff,
+            parent_title: Some(parent_title),
+            source_turn_id: None,
+            source_git_sha: None,
+            phase_label: None,
+            created_at_ms: clock::now_ms(),
+        });
+        let id = SessionId(self.next_session_id);
+        self.next_session_id += 1;
+        let idx = self.sessions.len();
+        self.sessions
+            .push(Session::new(id, history, self.palette, window, cx));
+        self.select(idx, window, cx);
+        self.save_session(idx, cx);
     }
 
     fn prompt_event(
@@ -1738,7 +2112,8 @@ impl Shell {
             return;
         };
         match event {
-            PromptEvent::Submit | PromptEvent::QueueSubmit if index == self.active => self.send(window, cx),
+            PromptEvent::Submit if index == self.active => self.steer_or_send(window, cx),
+            PromptEvent::QueueSubmit if index == self.active => self.queue_or_send(window, cx),
             PromptEvent::Submit | PromptEvent::QueueSubmit => {}
             PromptEvent::Changed | PromptEvent::Moved => {
                 if *event == PromptEvent::Changed {
@@ -2586,6 +2961,7 @@ impl Shell {
             AppMcpEvent::PlanUpdated { session_id, plan } => {
                 let idx = self.session_index_for_mcp(&session_id);
                 if let Some(session) = self.sessions.get_mut(idx) {
+                    session.history.plan = Some(plan.clone());
                     session.plan = Some(plan);
                 }
                 cx.notify();
@@ -4214,8 +4590,9 @@ impl Shell {
             }
             Act::Archive => self.update_meta(index, cx, |m| m.set_archived(true)),
             Act::Unarchive => self.update_meta(index, cx, |m| m.set_archived(false)),
+            Act::ContinueLinked => self.continue_in_linked_session(index, window, cx),
             Act::Delete => self.delete_thread(index, window, cx),
-            Act::Copy | Act::NewSessionHere | Act::Collapse | Act::Expand => {}
+            Act::Copy | Act::NewSessionHere | Act::SaveProjectDefaults | Act::Collapse | Act::Expand => {}
         }
     }
 
@@ -4223,6 +4600,7 @@ impl Shell {
         use menu::Act;
         match act {
             Act::NewSessionHere => self.new_session(path, window, cx),
+            Act::SaveProjectDefaults => self.save_project_defaults(&path, cx),
             Act::OpenInExplorer => open_in_explorer(&path),
             Act::CopyWorkdir => cx.write_to_clipboard(gpui::ClipboardItem::new_string(path.display().to_string())),
             Act::Collapse => {
@@ -5683,6 +6061,44 @@ impl Shell {
                     // Empty top-bar space moves the window (double-click maximises / restores,
                     // Aero snap); the buttons around it stay buttons.
                     .window_control_area(gpui::WindowControlArea::Drag)
+                    .when_some(session.history.link.clone(), |bar, link| {
+                        let parent_key = link.parent_key.clone();
+                        let label = link
+                            .parent_title
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("Parent session");
+                        let short: String = if label.chars().count() > 24 {
+                            let h: String = label.chars().take(23).collect();
+                            format!("← Continued from {h}…")
+                        } else {
+                            format!("← Continued from {label}")
+                        };
+                        bar.child(
+                            div()
+                                .id("header-continued-from")
+                                .flex_none()
+                                .h(px(24.))
+                                .px(px(8.))
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .rounded(px(radius::CHIP))
+                                .bg(p.raised)
+                                .border_1()
+                                .border_color(p.hairline)
+                                .text_size(px(11.5))
+                                .text_color(p.muted)
+                                .hover(|b| b.bg(p.hover).text_color(p.fg))
+                                .cursor_pointer()
+                                .tooltip(tooltip(p, "Jump to parent session"))
+                                .child(icon("link", 11., p.subtle))
+                                .child(short)
+                                .on_click(cx.listener(move |shell, _, window, cx| {
+                                    shell.select_by_key(&parent_key, window, cx);
+                                })),
+                        )
+                    })
                     .when(has_turns || session.history.meta.title.is_some(), |title| {
                         title.child(
                             div()
@@ -6251,6 +6667,59 @@ impl Shell {
             }
         };
 
+        let picked_up = session
+            .steer_picked_up_at
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(3));
+        let paused = session.paused;
+        let has_draft_text = !draft_text.trim().is_empty();
+        let pause_btn = (busy && session.replay.is_none()).then(|| {
+            div()
+                .id("pause-resume")
+                .size(px(30.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .bg(p.card)
+                .border_1()
+                .border_color(p.hairline)
+                .hover(|b| b.bg(p.hover))
+                .cursor_pointer()
+                .child(icon(if paused { "play" } else { "pause" }, 13., p.fg))
+                .tooltip(tooltip(p, if paused { "Resume turn" } else { "Pause at safe boundary" }))
+                .on_click(cx.listener(|shell, _, _, cx| shell.toggle_pause(cx)))
+        });
+        let steer_btn = (busy && has_draft_text && !read_only && session.replay.is_none()).then(|| {
+            let can_steer = session.caps.steering;
+            div()
+                .id("steer-send")
+                .h(px(30.))
+                .px(px(10.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .rounded_full()
+                .bg(p.card)
+                .border_1()
+                .border_color(p.border)
+                .text_size(px(11.5))
+                .text_color(p.fg)
+                .hover(|b| b.bg(p.hover))
+                .cursor_pointer()
+                .child(icon("arrow-up", 13., p.fg))
+                .child(if can_steer { "Steer" } else { "Queue" })
+                .tooltip(tooltip(
+                    p,
+                    if can_steer {
+                        "Enter sends mid-turn steer · Ctrl+Enter queues"
+                    } else {
+                        "Queue for next turn"
+                    },
+                ))
+                .on_click(cx.listener(|shell, _, window, cx| shell.steer_or_send(window, cx)))
+        });
         let send = div()
             .id("send")
             .size(px(32.))
@@ -6266,7 +6735,7 @@ impl Shell {
                 if busy { 13. } else { 17. },
                 if enabled { p.surface } else { p.subtle },
             ))
-            .tooltip(tooltip(p, if busy { "Stop" } else { "Send" }))
+            .tooltip(tooltip(p, if busy { "Stop (Esc)" } else { "Send (Enter)" }))
             .on_click(cx.listener(|shell, _, window, cx| {
                 if shell.session().conversation.busy {
                     shell.stop(cx)
@@ -6483,10 +6952,29 @@ impl Shell {
                                 }),
                         )
                     })
+                    .when(picked_up, |row| {
+                        row.child(
+                            div()
+                                .px(px(8.))
+                                .h(px(22.))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .rounded_full()
+                                .bg(p.card)
+                                .text_size(px(11.))
+                                .text_color(p.add)
+                                .child(icon("check", 11., p.add))
+                                .child("Picked up"),
+                        )
+                    })
                     .child(div().flex_1())
                     .children(picker)
                     .child(ring)
                     .child(div().w(px(4.)))
+                    .children(steer_btn)
+                    .children(pause_btn)
                     .child(send),
             )
             .child(drop_overlay);
@@ -7075,6 +7563,8 @@ impl Shell {
         let session = self.session();
         let busy = session.conversation.busy;
         let has_plan = session.plan.as_ref().is_some_and(|pl| !pl.steps.is_empty());
+        let has_queue = !session.queued_prompts.is_empty();
+        let paused = session.paused;
         let has_toast = self
             .setting_toast
             .as_ref()
@@ -7082,10 +7572,125 @@ impl Shell {
         let has_prompt = !session.permissions.is_empty()
             || session.pending_setting_approval.is_some()
             || session.pending_ask.is_some();
-        if !busy && !has_prompt && !has_plan && !has_toast {
+        if !busy && !has_prompt && !has_plan && !has_toast && !has_queue && !paused {
             return None;
         }
         let mut dock = div().w_full().flex().flex_col().gap(px(6.));
+        if paused && busy {
+            dock = dock.child(
+                div()
+                    .id("dock-paused-banner")
+                    .w_full()
+                    .px(px(12.))
+                    .py(px(7.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .rounded(px(radius::ROW))
+                    .bg(p.raised)
+                    .border_1()
+                    .border_color(p.border)
+                    .child(icon("pause", 13., p.warning))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(text::SMALL))
+                            .text_color(p.fg)
+                            .child("Paused · You can edit files, type a steer, or resume."),
+                    )
+                    .child(
+                        div()
+                            .id("dock-resume-btn")
+                            .h(px(24.))
+                            .px(px(9.))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .rounded(px(6.))
+                            .bg(p.fg)
+                            .text_size(px(11.5))
+                            .text_color(p.surface)
+                            .hover(|b| b.opacity(0.88))
+                            .cursor_pointer()
+                            .child(icon("play", 11., p.surface))
+                            .child("Resume")
+                            .on_click(cx.listener(|shell, _, _, cx| shell.toggle_pause(cx))),
+                    ),
+            );
+        }
+        if has_queue {
+            dock = dock.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .children(session.queued_prompts.iter().enumerate().map(|(qi, text)| {
+                        let snippet: String = {
+                            let one = text.lines().next().unwrap_or(text).trim();
+                            if one.chars().count() > 42 {
+                                let head: String = one.chars().take(41).collect();
+                                format!("{head}…")
+                            } else {
+                                one.to_owned()
+                            }
+                        };
+                        div()
+                            .id(("queued-chip", qi))
+                            .h(px(28.))
+                            .pl(px(9.))
+                            .pr(px(4.))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .rounded(px(8.))
+                            .bg(p.raised)
+                            .border_1()
+                            .border_color(p.hairline)
+                            .text_size(px(text::FOOTNOTE))
+                            .child(icon("clock", 12., p.subtle))
+                            .child(div().max_w(px(240.)).truncate().text_color(p.fg).child(snippet))
+                            .child(
+                                div()
+                                    .id(("queued-now", qi))
+                                    .h(px(20.))
+                                    .px(px(6.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(5.))
+                                    .bg(p.card)
+                                    .text_size(px(11.))
+                                    .text_color(p.fg)
+                                    .hover(|b| b.bg(p.hover))
+                                    .cursor_pointer()
+                                    .child("Now")
+                                    .on_click(cx.listener(move |shell, _, _, cx| {
+                                        shell.trigger_queued_now(qi, cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id(("queued-drop", qi))
+                                    .size(px(20.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(5.))
+                                    .hover(|b| b.bg(p.hover))
+                                    .cursor_pointer()
+                                    .child(icon("x", 11., p.subtle))
+                                    .on_click(cx.listener(move |shell, _, _, cx| {
+                                        let q = &mut shell.sessions[shell.active].queued_prompts;
+                                        if qi < q.len() {
+                                            q.remove(qi);
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                    })),
+            );
+        }
         if let Some(plan) = session.plan.as_ref().filter(|pl| !pl.steps.is_empty()) {
             let done = plan
                 .steps
@@ -7093,110 +7698,222 @@ impl Shell {
                 .filter(|s| s.status == PlanStepStatus::Done)
                 .count();
             let total = plan.steps.len();
-            let collapsed = session.plan_collapsed;
-            dock = dock.child(
-                div()
-                    .id("live-plan-card")
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .rounded(px(radius::CARD))
-                    .bg(p.raised)
-                    .border_1()
-                    .border_color(p.border)
-                    .child(
+            if session.plan_minimized {
+                dock = dock.child(
+                    div().w_full().flex().child(
                         div()
-                            .id("live-plan-toggle")
-                            .h(px(34.))
-                            .px(px(12.))
+                            .id("live-plan-pill")
+                            .h(px(26.))
+                            .px(px(10.))
                             .flex()
                             .items_center()
-                            .gap(px(8.))
-                            .cursor_pointer()
+                            .gap(px(6.))
+                            .rounded_full()
+                            .bg(p.raised)
+                            .border_1()
+                            .border_color(p.border)
+                            .text_size(px(text::FOOTNOTE))
+                            .text_color(p.fg)
                             .hover(|b| b.bg(p.hover))
-                            .child(icon("list-checks", 14., p.fg))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(text::SMALL))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.fg)
-                                    .child(plan.title.clone().unwrap_or_else(|| "Execution Plan".into())),
-                            )
-                            .child(
-                                div()
-                                    .px(px(6.))
-                                    .py(px(1.))
-                                    .rounded(px(5.))
-                                    .bg(p.surface)
-                                    .text_size(px(11.))
-                                    .text_color(p.muted)
-                                    .child(format!("{done}/{total}")),
-                            )
-                            .child(icon(
-                                if collapsed { "chevron-right" } else { "chevron-down" },
-                                13.,
-                                p.subtle,
-                            ))
+                            .cursor_pointer()
+                            .child(icon("list-checks", 12., p.subtle))
+                            .child(format!("Tasks · {done}/{total}"))
                             .on_click(cx.listener(|shell, _, _, cx| {
-                                let s = &mut shell.sessions[shell.active];
-                                s.plan_collapsed = !s.plan_collapsed;
+                                shell.sessions[shell.active].plan_minimized = false;
                                 cx.notify();
                             })),
-                    )
-                    .when(!collapsed, |card| {
-                        card.child(
+                    ),
+                );
+            } else {
+                let collapsed = session.plan_collapsed;
+                dock = dock.child(
+                    div()
+                        .id("live-plan-card")
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .rounded(px(radius::CARD))
+                        .bg(p.raised)
+                        .border_1()
+                        .border_color(p.border)
+                        .child(
                             div()
+                                .id("live-plan-toggle")
+                                .h(px(34.))
                                 .px(px(12.))
-                                .pb(px(10.))
-                                .pt(px(2.))
                                 .flex()
-                                .flex_col()
-                                .gap(px(5.))
-                                .border_t_1()
-                                .border_color(p.hairline)
-                                .children(plan.steps.iter().map(|step| {
-                                    let (glyph, tint) = match step.status {
-                                        PlanStepStatus::Done => ("check", p.success),
-                                        PlanStepStatus::InProgress => ("loader-circle", p.fg),
-                                        PlanStepStatus::Skipped => ("ban", p.subtle),
-                                        PlanStepStatus::Pending => ("clock", p.subtle),
-                                    };
+                                .items_center()
+                                .gap(px(8.))
+                                .cursor_pointer()
+                                .hover(|b| b.bg(p.hover))
+                                .child(icon("list-checks", 14., p.fg))
+                                .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(text::SMALL))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.fg)
+                                        .child(plan.title.clone().unwrap_or_else(|| "Execution Plan".into())),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(6.))
+                                        .py(px(1.))
+                                        .rounded(px(5.))
+                                        .bg(p.surface)
+                                        .text_size(px(11.))
+                                        .text_color(p.muted)
+                                        .child(format!("{done}/{total}")),
+                                )
+                                .child(
+                                    div()
+                                        .id("live-plan-minimize")
+                                        .size(px(22.))
                                         .flex()
                                         .items_center()
-                                        .gap(px(8.))
-                                        .text_size(px(text::SMALL))
-                                        .child(icon(glyph, 13., tint))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .text_color(if step.status == PlanStepStatus::InProgress {
-                                                    p.fg
-                                                } else if step.status == PlanStepStatus::Done {
-                                                    p.muted
-                                                } else {
-                                                    p.subtle
-                                                })
-                                                .child(step.title.clone()),
-                                        )
-                                        .when_some(step.note.clone(), |row, note| {
-                                            row.child(
-                                                div()
-                                                    .max_w(px(180.))
-                                                    .truncate()
-                                                    .text_size(px(11.))
-                                                    .text_color(p.subtle)
-                                                    .child(note),
-                                            )
-                                        })
+                                        .justify_center()
+                                        .rounded(px(5.))
+                                        .hover(|b| b.bg(p.card))
+                                        .tooltip(tooltip(p, "Minimize to pill"))
+                                        .child(icon("minimize-2", 12., p.subtle))
+                                        .on_click(cx.listener(|shell, _, _, cx| {
+                                            cx.stop_propagation();
+                                            shell.sessions[shell.active].plan_minimized = true;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(icon(
+                                    if collapsed { "chevron-right" } else { "chevron-down" },
+                                    13.,
+                                    p.subtle,
+                                ))
+                                .on_click(cx.listener(|shell, _, _, cx| {
+                                    let s = &mut shell.sessions[shell.active];
+                                    s.plan_collapsed = !s.plan_collapsed;
+                                    cx.notify();
                                 })),
                         )
-                    }),
-            );
+                        .when(!collapsed, |card| {
+                            let todo_sid = session.id;
+                            card.child(
+                                div()
+                                    .px(px(12.))
+                                    .pb(px(10.))
+                                    .pt(px(4.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.))
+                                    .border_t_1()
+                                    .border_color(p.hairline)
+                                    .children(plan.steps.iter().enumerate().map(|(si, step)| {
+                                        let (glyph, tint) = match step.status {
+                                            PlanStepStatus::Done => ("check", p.success),
+                                            PlanStepStatus::InProgress => ("loader-circle", p.fg),
+                                            PlanStepStatus::Skipped => ("ban", p.subtle),
+                                            PlanStepStatus::Pending => ("clock", p.subtle),
+                                        };
+                                        let row_group: SharedString = format!("plan-step-row-{si}").into();
+                                        div()
+                                            .id(("plan-step", si))
+                                            .group(row_group.clone())
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.))
+                                            .text_size(px(text::SMALL))
+                                            .child(
+                                                div()
+                                                    .id(("plan-step-check", si))
+                                                    .size(px(20.))
+                                                    .flex_none()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .rounded(px(5.))
+                                                    .hover(|b| b.bg(p.hover))
+                                                    .cursor_pointer()
+                                                    .child(icon(glyph, 13., tint))
+                                                    .on_click(cx.listener(move |shell, _, _, cx| {
+                                                        shell.cycle_todo_step(si, cx);
+                                                    })),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_color(if step.status == PlanStepStatus::InProgress {
+                                                        p.fg
+                                                    } else if step.status == PlanStepStatus::Done {
+                                                        p.muted
+                                                    } else {
+                                                        p.subtle
+                                                    })
+                                                    .child(step.title.clone()),
+                                            )
+                                            .when_some(step.note.clone(), |row, note| {
+                                                row.child(
+                                                    div()
+                                                        .max_w(px(160.))
+                                                        .truncate()
+                                                        .text_size(px(11.))
+                                                        .text_color(p.subtle)
+                                                        .child(note),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .id(("plan-step-del", si))
+                                                    .size(px(18.))
+                                                    .flex_none()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .rounded(px(4.))
+                                                    .opacity(0.)
+                                                    .group_hover(row_group, |b| b.opacity(1.))
+                                                    .hover(|b| b.bg(p.hover))
+                                                    .cursor_pointer()
+                                                    .child(icon("x", 11., p.subtle))
+                                                    .on_click(cx.listener(move |shell, _, _, cx| {
+                                                        shell.remove_todo_step(si, cx);
+                                                    })),
+                                            )
+                                    }))
+                                    .child(
+                                        div()
+                                            .mt(px(2.))
+                                            .h(px(26.))
+                                            .px(px(6.))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .rounded(px(6.))
+                                            .bg(p.surface)
+                                            .border_1()
+                                            .border_color(p.hairline)
+                                            .child(div().flex_1().min_w_0().child(session.todo_input.clone()))
+                                            .child(
+                                                div()
+                                                    .id("plan-step-add")
+                                                    .size(px(20.))
+                                                    .flex_none()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .rounded(px(5.))
+                                                    .hover(|b| b.bg(p.hover))
+                                                    .cursor_pointer()
+                                                    .child(icon("plus", 12., p.muted))
+                                                    .on_click(cx.listener(move |shell, _, _, cx| {
+                                                        shell.add_todo_step(todo_sid, cx);
+                                                    })),
+                                            ),
+                                    ),
+                            )
+                        }),
+                );
+            }
         }
         let len = session.permissions.len();
         if let Some(approval) = session.permissions.get(session.pager.page(len)) {
