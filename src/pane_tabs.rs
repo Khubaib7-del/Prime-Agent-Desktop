@@ -38,12 +38,14 @@ pub enum TabKind {
     Subagents,
     /// What fills the context window, from what Prime Agent reports (src/context_info.rs).
     Context,
+    /// Inline read-only file / image preview opened from Files, Review, chat links, or tools.
+    Preview,
     Terminal,
     Browser,
 }
 
 impl TabKind {
-    /// Every kind, in the `+` menu's order.
+    /// Launcher kinds shown in the `+` menu (excludes `Preview`, which opens on file click).
     pub const ALL: [TabKind; 6] = [
         TabKind::Review,
         TabKind::Files,
@@ -59,12 +61,16 @@ impl TabKind {
             TabKind::Files => "files",
             TabKind::Subagents => "subagents",
             TabKind::Context => "context",
+            TabKind::Preview => "preview",
             TabKind::Terminal => "terminal",
             TabKind::Browser => "browser",
         }
     }
 
     pub fn from_value(value: &str) -> Option<TabKind> {
+        if value == "preview" {
+            return Some(TabKind::Preview);
+        }
         TabKind::ALL.into_iter().find(|kind| kind.value() == value)
     }
 
@@ -74,6 +80,7 @@ impl TabKind {
             TabKind::Files => "Files",
             TabKind::Subagents => "Subagents",
             TabKind::Context => "Context",
+            TabKind::Preview => "File",
             TabKind::Terminal => "Terminal",
             TabKind::Browser => "Browser",
         }
@@ -86,16 +93,19 @@ impl TabKind {
             TabKind::Files => "files",
             TabKind::Subagents => "network",
             TabKind::Context => "chart-ring",
+            TabKind::Preview => "file-text",
             TabKind::Terminal => "terminal",
             TabKind::Browser => "globe",
         }
     }
 
-
     /// Whether the tab has real content yet. The others are listed as "Coming soon" and can't
     /// be opened: the pane never shows a stand-in terminal or browser.
     pub fn available(self) -> bool {
-        matches!(self, TabKind::Review | TabKind::Files | TabKind::Subagents | TabKind::Context)
+        matches!(
+            self,
+            TabKind::Review | TabKind::Files | TabKind::Subagents | TabKind::Context | TabKind::Preview
+        )
     }
 }
 
@@ -351,6 +361,10 @@ mod tests {
         assert!(p.close_kind(TabKind::Review));
         assert!(p.tabs.is_empty());
         assert_eq!(p.active, None);
+        assert!(p.open(TabKind::Preview));
+        assert_eq!(p.active, Some(TabKind::Preview));
+        assert!(!Pins::default().groups().1.contains(&TabKind::Preview));
+        assert!(p.close_kind(TabKind::Preview));
         assert!(!p.close(0));
     }
 

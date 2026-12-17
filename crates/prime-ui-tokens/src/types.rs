@@ -68,6 +68,11 @@ impl Color {
         let (hi, lo) = if a > b { (a, b) } else { (b, a) };
         (hi + 0.05) / (lo + 0.05)
     }
+
+    /// WCAG 2.x contrast ratio of `self` composited over opaque `bg` against `bg`.
+    pub fn contrast_over(self, bg: Color) -> f64 {
+        self.over(bg).contrast(bg)
+    }
 }
 
 /// Unit of a [`Dimension`].

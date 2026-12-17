@@ -238,7 +238,12 @@ pub fn active_token(text: &str, caret: usize) -> Option<(Trigger, usize, String)
         .unwrap_or(0);
     let tok = &head[start..];
     let mut ch = tok.chars();
-    let kind = match ch.next()? {
+    let trigger_ch = ch.next()?;
+    let rest = ch.as_str();
+    if rest.starts_with(trigger_ch) {
+        return None;
+    }
+    let kind = match trigger_ch {
         '@' => Trigger::Mention,
         '/' => {
             let line_start = head[..start].rfind('\n').map(|i| i + 1).unwrap_or(0);
@@ -249,7 +254,7 @@ pub fn active_token(text: &str, caret: usize) -> Option<(Trigger, usize, String)
         }
         _ => return None,
     };
-    Some((kind, start, ch.as_str().to_string()))
+    Some((kind, start, rest.to_string()))
 }
 
 /// A suggestion.
@@ -915,5 +920,9 @@ mod tests {
         assert_eq!(s.phase(ClockMs(1_600), st), SteerPhase::Pending);
         assert_eq!(s.phase(ClockMs(2_100), st), SteerPhase::Delivered);
         assert_eq!(s.phase(ClockMs(4_100), st), SteerPhase::Applied);
+        assert!(active_token("@main", 5).is_some());
+        assert!(active_token("@@main", 6).is_none());
+        assert!(active_token("/plan", 5).is_some());
+        assert!(active_token("//comment", 9).is_none());
     }
 }

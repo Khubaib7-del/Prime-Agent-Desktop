@@ -203,25 +203,25 @@ pub enum PastedItem {
 
 /// Parses either a GFM pipe table or a uniform multi-column TSV snippet (`>= 2` rows x `>= 2` cols).
 pub fn parse_table(text: &str) -> Option<PastedTable> {
-    let lines: Vec<&str> = text
+    let raw_lines: Vec<&str> = text
         .lines()
-        .map(str::trim_end)
+        .map(|l| l.trim_end_matches(['\r', '\n']))
         .filter(|l| !l.trim().is_empty())
         .collect();
-    if lines.len() < 2 {
+    if raw_lines.len() < 2 {
         return None;
     }
 
     // 1. Try GFM pipe table (`| a | b |` + `|---|---|`).
-    if lines[0].contains('|') && lines[1].contains('|') {
+    if raw_lines[0].contains('|') && raw_lines[1].contains('|') {
         let split_pipe = |line: &str| -> Vec<String> {
             let trimmed = line.trim();
             let inner = trimmed.strip_prefix('|').unwrap_or(trimmed);
             let inner = inner.strip_suffix('|').unwrap_or(inner);
             inner.split('|').map(|c| c.trim().to_owned()).collect()
         };
-        let headers = split_pipe(lines[0]);
-        let sep = split_pipe(lines[1]);
+        let headers = split_pipe(raw_lines[0]);
+        let sep = split_pipe(raw_lines[1]);
         let is_sep = sep.len() == headers.len()
             && headers.len() >= 2
             && sep.iter().all(|c| {
@@ -231,7 +231,7 @@ pub fn parse_table(text: &str) -> Option<PastedTable> {
             });
         if is_sep {
             let mut rows = Vec::new();
-            for line in &lines[2..] {
+            for line in &raw_lines[2..] {
                 if !line.contains('|') {
                     return None;
                 }
@@ -247,9 +247,9 @@ pub fn parse_table(text: &str) -> Option<PastedTable> {
         }
     }
 
-    // 2. Try TSV (Excel / Sheets / SQL result grid).
-    if lines.iter().all(|l| l.contains('\t')) {
-        let parsed: Vec<Vec<String>> = lines
+    // 2. Try TSV (Excel / Sheets / HTML-copied tables). Preserve trailing empty `\t` columns!
+    if raw_lines.iter().all(|l| l.contains('\t')) {
+        let parsed: Vec<Vec<String>> = raw_lines
             .iter()
             .map(|l| l.split('\t').map(|c| c.trim().to_owned()).collect())
             .collect();
@@ -269,6 +269,72 @@ pub fn parse_table(text: &str) -> Option<PastedTable> {
     }
 
     None
+}
+
+/// Extracts any embedded GFM pipe tables or contiguous TSV blocks from mixed prose+table clipboard
+/// text, returning `(remaining_prose, tables)` when at least one valid table is found.
+pub fn extract_paste_tables(text: &str) -> Option<(String, Vec<PastedTable>)> {
+    if let Some(whole) = parse_table(text) {
+        return Some((String::new(), vec![whole]));
+    }
+    let lines: Vec<&str> = text
+        .lines()
+        .map(|l| l.trim_end_matches(['\r', '\n']))
+        .collect();
+    let mut prose_lines: Vec<&str> = Vec::new();
+    let mut tables: Vec<PastedTable> = Vec::new();
+    let mut i = 0;
+
+    while i < lines.len() {
+        let line = lines[i];
+        // Check contiguous GFM pipe table starting at `i`.
+        if line.contains('|') && i + 1 < lines.len() && lines[i + 1].contains('|') {
+            let mut end = i + 2;
+            while end < lines.len() && lines[end].contains('|') && !lines[end].trim().is_empty() {
+                end += 1;
+            }
+            let slice = lines[i..end].join("\n");
+            if let Some(tbl) = parse_table(&slice) {
+                tables.push(tbl);
+                i = end;
+                continue;
+            }
+        }
+        // Check contiguous TSV block starting at `i` (tolerating 1 blank line after header row).
+        if line.contains('\t') {
+            let mut end = i + 1;
+            while end < lines.len() {
+                if lines[end].contains('\t') {
+                    end += 1;
+                } else if lines[end].trim().is_empty()
+                    && end == i + 1
+                    && end + 1 < lines.len()
+                    && lines[end + 1].contains('\t')
+                {
+                    end += 1;
+                } else {
+                    break;
+                }
+            }
+            let slice = lines[i..end].join("\n");
+            if let Some(tbl) = parse_table(&slice) {
+                tables.push(tbl);
+                i = end;
+                continue;
+            }
+        }
+        prose_lines.push(line);
+        i += 1;
+    }
+
+    if tables.is_empty() {
+        return None;
+    }
+    let trimmed_prose = prose_lines
+        .join("\n")
+        .trim_matches(['\r', '\n', ' '])
+        .to_owned();
+    Some((trimmed_prose, tables))
 }
 
 /// Formats a [`PastedTable`] as clean Markdown for wire prompts or inline editing.
@@ -418,5 +484,12 @@ mod tests {
             panic!("expected large text item");
         };
         assert_eq!(line_count, 12);
+
+        let mixed = "4. Recommended startup commands\nThese stay here.\nCommand\tBehaviour\t\nrecall\tOpen home\t\nrecall .\tOpen dir\t";
+        let (prose, tables) = extract_paste_tables(mixed).expect("mixed prose + TSV must extract");
+        assert!(prose.contains("Recommended startup commands"));
+        assert_eq!(tables.len(), 1);
+        assert_eq!(tables[0].headers, vec!["Command", "Behaviour", ""]);
+        assert_eq!(tables[0].rows.len(), 2);
     }
 }

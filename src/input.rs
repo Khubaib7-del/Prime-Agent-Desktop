@@ -67,6 +67,7 @@ actions!(
         Cut,
         Copy,
         Submit,
+        QueueSubmit,
         Newline,
         Complete,
         Dismiss,
@@ -126,7 +127,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-x", Cut, ctx),
         KeyBinding::new("cmd-x", Cut, ctx),
         KeyBinding::new("enter", Submit, ctx),
-        KeyBinding::new("ctrl-enter", Submit, ctx),
+        KeyBinding::new("ctrl-enter", QueueSubmit, ctx),
         KeyBinding::new("shift-enter", Newline, ctx),
         KeyBinding::new("tab", Complete, ctx),
         KeyBinding::new("escape", Dismiss, ctx),
@@ -140,6 +141,8 @@ pub enum PromptEvent {
     Changed,
     /// Enter outside an IME composition.
     Submit,
+    /// Ctrl+Enter outside an IME composition (explicitly queue prompt while working).
+    QueueSubmit,
     /// Paste key pressed (`Shell` handles images, files, tables, large text, or inserts plain text).
     Paste,
     /// Up on the first visual line.
@@ -594,6 +597,11 @@ impl PromptInput {
     fn submit(&mut self, _: &Submit, _: &mut Window, cx: &mut Context<Self>) {
         if !self.composing() && !self.popup_key(PopupKey::Accept, cx) {
             cx.emit(PromptEvent::Submit);
+        }
+    }
+    fn queue_submit(&mut self, _: &QueueSubmit, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.composing() && !self.popup_key(PopupKey::Accept, cx) {
+            cx.emit(PromptEvent::QueueSubmit);
         }
     }
     fn newline(&mut self, _: &Newline, window: &mut Window, cx: &mut Context<Self>) {
@@ -1122,6 +1130,7 @@ impl Render for PromptInput {
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::submit))
+            .on_action(cx.listener(Self::queue_submit))
             .on_action(cx.listener(Self::newline))
             .on_action(cx.listener(Self::complete))
             .on_action(cx.listener(Self::dismiss))
