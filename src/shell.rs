@@ -1623,8 +1623,8 @@ impl Shell {
             return;
         };
         match event {
-            PromptEvent::Submit if index == self.active => self.send(window, cx),
-            PromptEvent::Submit => {}
+            PromptEvent::Submit | PromptEvent::QueueSubmit if index == self.active => self.send(window, cx),
+            PromptEvent::Submit | PromptEvent::QueueSubmit => {}
             PromptEvent::Changed | PromptEvent::Moved => {
                 if *event == PromptEvent::Changed {
                     let (caret, text) = {
@@ -11700,6 +11700,8 @@ mod tests {
             title: "cargo test".into(),
             status: "completed".into(),
             output: String::new(),
+            stderr: String::new(),
+            exit_code: None,
             expanded: false,
             kind: "execute".into(),
             target: Some("cargo test".into()),
@@ -11725,6 +11727,8 @@ mod tests {
             title: "Python cell".into(),
             status: "failed".into(),
             output: "kernel startup failed after 15997ms: uv pip install failed\ncause: SystemTime must be later than UNIX_EPOCH".into(),
+            stderr: String::new(),
+            exit_code: None,
             expanded: false,
             kind: "execute".into(),
             target: Some("import heapq".into()),
@@ -11797,6 +11801,8 @@ mod tests {
                 title: "Python".into(),
                 status: "failed".into(),
                 output: "error".into(),
+                stderr: String::new(),
+                exit_code: None,
                 expanded: false,
                 kind: "execute".into(),
                 target: None,

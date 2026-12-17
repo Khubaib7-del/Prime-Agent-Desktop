@@ -7,7 +7,15 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::{config::Pickers, context_info::Ledger, conversation::Turn, pane_tabs::PaneTabs, threads::Meta};
+use crate::{
+    app_mcp::tools::PlanState,
+    config::Pickers,
+    context_info::Ledger,
+    conversation::Turn,
+    pane_tabs::PaneTabs,
+    session_link::SessionLink,
+    threads::Meta,
+};
 
 static NEXT_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -32,9 +40,18 @@ pub struct History {
     /// Unsent composer draft text saved per session.
     #[serde(default)]
     pub draft: String,
-    /// User-selected permission mode (`ask` / `auto_edit` / `plan_only`).
+    /// User-selected permission mode (`ask` / `auto_edit` / `plan_only` / `full_auto`).
     #[serde(default)]
     pub permission_mode: Option<String>,
+    /// Live interactive task checklist for this session.
+    #[serde(default)]
+    pub plan: Option<PlanState>,
+    /// Associated project identifier / workspace key.
+    #[serde(default)]
+    pub project_id: Option<String>,
+    /// Parent/child continuity metadata when started from "Continue in linked session".
+    #[serde(default)]
+    pub link: Option<SessionLink>,
 }
 
 impl History {
@@ -55,6 +72,9 @@ impl History {
             ledger: Ledger::default(),
             draft: String::new(),
             permission_mode: None,
+            plan: None,
+            project_id: None,
+            link: None,
         }
     }
 
@@ -66,6 +86,8 @@ impl History {
             || self.meta.title.is_some()
             || self.meta.pinned
             || self.meta.archived
+            || self.plan.is_some()
+            || self.link.is_some()
     }
 
     /// Reads all readable sessions from `%LOCALAPPDATA%\Prime Agent Desktop\sessions`, isolating
@@ -137,6 +159,10 @@ impl History {
             pickers: &'a Pickers,
             ledger: &'a Ledger,
             draft: &'a str,
+            permission_mode: &'a Option<String>,
+            plan: &'a Option<PlanState>,
+            project_id: &'a Option<String>,
+            link: &'a Option<SessionLink>,
         }
         fs::create_dir_all(dir)?;
         let target = dir.join(format!("{}.json", self.key));
@@ -151,6 +177,10 @@ impl History {
             pickers,
             ledger,
             draft,
+            permission_mode: &self.permission_mode,
+            plan: &self.plan,
+            project_id: &self.project_id,
+            link: &self.link,
         })?;
         fs::write(&temporary, data)?;
         fs::rename(temporary, target)
@@ -206,6 +236,8 @@ mod tests {
         let dir = scratch("corrupt");
         let mut h = History::new(PathBuf::from(r"D:\repo"));
         h.resume = Some("sess-1".into());
+        h.permission_mode = Some("auto_edit".into());
+        h.project_id = Some("d:\\repo".into());
         let pickers = Pickers {
             options: vec![ConfigOption {
                 id: "model".into(),
@@ -229,6 +261,8 @@ mod tests {
         assert_eq!(loaded[0].pickers, pickers);
         assert_eq!(loaded[0].ledger, ledger);
         assert_eq!(loaded[0].draft, "work in progress");
+        assert_eq!(loaded[0].permission_mode.as_deref(), Some("auto_edit"));
+        assert_eq!(loaded[0].project_id.as_deref(), Some("d:\\repo"));
 
         // Legacy session JSON without new fields still deserializes cleanly.
         fs::write(

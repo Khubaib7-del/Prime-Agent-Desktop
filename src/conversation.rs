@@ -110,6 +110,12 @@ pub struct Tool {
     pub title: String,
     pub status: String,
     pub output: String,
+    /// Standard error captured from `rawOutput.stderr` when provided.
+    #[serde(default)]
+    pub stderr: String,
+    /// Process exit code captured from `rawOutput` when provided.
+    #[serde(default)]
+    pub exit_code: Option<i32>,
     pub expanded: bool,
     /// ACP tool kind (`read`, `edit`, `execute`, `search`, `fetch`, …).
     #[serde(default)]
@@ -147,6 +153,94 @@ pub struct Thought {
     pub seconds: Option<u64>,
     #[serde(skip)]
     pub started_at: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ThoughtDisplay {
+    Empty,
+    EncryptedOnly,
+    Readable(String),
+}
+
+/// Separates readable Markdown reasoning from encrypted `#1.0.<base64>` reasoning blocks.
+pub fn classify_thought(text: &str) -> ThoughtDisplay {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return ThoughtDisplay::Empty;
+    }
+    if !trimmed.contains("#1.0.") {
+        return ThoughtDisplay::Readable(trimmed.to_owned());
+    }
+    let mut stripped = String::with_capacity(trimmed.len());
+    let mut rest = trimmed;
+    let mut saw_encrypted = false;
+    while let Some(idx) = rest.find("#1.0.") {
+        stripped.push_str(&rest[..idx]);
+        let after = &rest[idx + "#1.0.".len()..];
+        let b64_len = after
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
+            .count();
+        if b64_len >= 12 {
+            saw_encrypted = true;
+            rest = &after[b64_len..];
+        } else {
+            stripped.push_str("#1.0.");
+            rest = after;
+        }
+    }
+    stripped.push_str(rest);
+    let mut cleaned = String::new();
+    let mut blank_run = 0usize;
+    for line in stripped.lines() {
+        if line.trim().is_empty() {
+            if !cleaned.is_empty() {
+                blank_run += 1;
+            }
+        } else {
+            if !cleaned.is_empty() {
+                cleaned.push_str(if blank_run > 0 { "\n\n" } else { "\n" });
+            }
+            blank_run = 0;
+            cleaned.push_str(line.trim_end());
+        }
+    }
+    if cleaned.is_empty() {
+        if saw_encrypted {
+            ThoughtDisplay::EncryptedOnly
+        } else {
+            ThoughtDisplay::Empty
+        }
+    } else {
+        ThoughtDisplay::Readable(cleaned)
+    }
+}
+
+/// Single-line label summarising a tool invocation's path, command, target, or title.
+pub fn tool_row_label(tool: &Tool) -> String {
+    let raw = tool
+        .locations
+        .first()
+        .or(tool.target.as_ref())
+        .or(tool.command.as_ref())
+        .unwrap_or(&tool.title);
+    let first_line = raw
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_else(|| tool.title.trim());
+    let single = if first_line.is_empty() {
+        tool.title.trim()
+    } else {
+        first_line
+    };
+    const MAX_CHARS: usize = 84;
+    if single.chars().count() <= MAX_CHARS {
+        single.to_owned()
+    } else {
+        let head: String = single.chars().take(MAX_CHARS - 1).collect();
+        format!("{head}…")
+    }
 }
 
 impl Tool {
@@ -552,6 +646,8 @@ fn apply_tool(steps: &mut Vec<Step>, patch: ToolPatch, now: Option<u64>) {
             title: "Tool call".into(),
             status: if now.is_some() { "pending" } else { "completed" }.into(),
             output: String::new(),
+            stderr: String::new(),
+            exit_code: None,
             expanded: false,
             kind: String::new(),
             target: None,
@@ -615,6 +711,25 @@ fn apply_tool(steps: &mut Vec<Step>, patch: ToolPatch, now: Option<u64>) {
             tool.output.push('\n');
         }
         tool.output.push_str(&patch.output);
+    }
+    if let Some(raw_out) = &patch.raw_output {
+        if let Some(err) = raw_out["stderr"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !tool.stderr.is_empty() {
+                tool.stderr.push('\n');
+            }
+            tool.stderr.push_str(err);
+        }
+        if let Some(code) = ["exitCode", "exit_code", "code"]
+            .iter()
+            .find_map(|key| raw_out[*key].as_i64())
+            .and_then(|v| i32::try_from(v).ok())
+        {
+            tool.exit_code = Some(code);
+        }
     }
 }
 
@@ -983,5 +1098,43 @@ mod tests {
         assert!(turn.reply_to.is_none());
         assert!(turn.prior_steps.is_empty());
         assert!(turn.changes.is_none());
+        assert_eq!(turn.steps.len(), 1);
+        if let Step::Tool(tool) = &turn.steps[0] {
+            assert!(tool.stderr.is_empty());
+            assert_eq!(tool.exit_code, None);
+        }
+    }
+
+    #[test]
+    fn classify_thought_separates_encrypted_blobs_from_markdown() {
+        assert_eq!(classify_thought("   \n "), ThoughtDisplay::Empty);
+        assert_eq!(
+            classify_thought("#1.0.QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=="),
+            ThoughtDisplay::EncryptedOnly
+        );
+        assert_eq!(
+            classify_thought("## Checking files\n#1.0.QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo==\nLooks good."),
+            ThoughtDisplay::Readable("## Checking files\n\nLooks good.".into())
+        );
+    }
+
+    #[test]
+    fn apply_tool_captures_stderr_and_exit_code_from_raw_output() {
+        let mut conversation = Conversation::default();
+        conversation.submit("Run".into(), vec![], false);
+        conversation.apply(AcpEvent::Tool(ToolPatch {
+            id: "sh-1".into(),
+            title: Some("cargo check".into()),
+            kind: Some("execute".into()),
+            status: Some("failed".into()),
+            raw_output: Some(json!({"stderr": "error[E0425]: missing", "exitCode": 101})),
+            ..ToolPatch::default()
+        }));
+        let Step::Tool(tool) = &conversation.turns[0].steps[0] else {
+            panic!("expected tool");
+        };
+        assert_eq!(tool.stderr, "error[E0425]: missing");
+        assert_eq!(tool.exit_code, Some(101));
+        assert_eq!(tool_row_label(tool), "cargo check");
     }
 }
