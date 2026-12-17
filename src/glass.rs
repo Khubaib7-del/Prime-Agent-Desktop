@@ -39,10 +39,10 @@ fn rgba(hex: u32, alpha: f32) -> Hsla {
 /// The popover colours for `p`'s theme.
 pub fn tint(p: Palette) -> Tint {
     if p.dark {
-        // #2a2a2a, a step above the raised #252525 so the sheet reads over the composer.
-        Tint { fill: rgba(0x2a2a2a, 1.), edge: gpui::white().opacity(0.1) }
+        // #2e2e32, one step above raised #27272a so floating popovers read clearly over the composer.
+        Tint { fill: rgba(0x2e2e32, 1.), edge: gpui::white().opacity(0.13) }
     } else {
-        Tint { fill: gpui::white(), edge: gpui::black().opacity(0.12) }
+        Tint { fill: gpui::white(), edge: gpui::black().opacity(0.14) }
     }
 }
 
