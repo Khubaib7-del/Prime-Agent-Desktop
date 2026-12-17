@@ -7644,6 +7644,9 @@ impl Shell {
                         shell.export_markdown_file(fb_key, name, text, window, cx);
                     });
                 }),
+                is_code_expanded: None,
+                on_toggle_code_fold: None,
+                on_open_file: None,
             }
         };
 
@@ -11523,7 +11526,7 @@ impl Render for Tooltip {
     }
 }
 
-fn tooltip(p: Palette, label: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView {
+pub(crate) fn tooltip(p: Palette, label: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView {
     let label = label.into();
     move |_, cx| {
         cx.new(|_| Tooltip {

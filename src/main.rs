@@ -4,7 +4,8 @@ use gpui::{App, AppContext as _, Bounds, KeyBinding, TitlebarOptions, WindowBoun
 
 pub(crate) use pad_core::{
     acp, agent, app_mcp, approval, checkpoints, config, context_info, crash, doctor, export,
-    mention, model_catalog, secret, session_merge, settings_store, subagents, workspace,
+    mention, model_catalog, project, secret, session_link, session_merge, settings_store,
+    subagents, workspace,
 };
 
 mod assets;
@@ -33,6 +34,7 @@ mod shell;
 mod splash;
 mod stream;
 mod strip;
+mod syntax;
 mod theme;
 mod threads;
 mod update;

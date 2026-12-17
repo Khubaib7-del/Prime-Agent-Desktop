@@ -1,0 +1,4 @@
+<!-- Stroke-rounded play icon matching Hugeicons 1.5px stroke, MIT -->
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none">
+  <path d="M7.5 5.42C7.5 4.62 8.39 4.13 9.07 4.56L18.45 10.94C19.07 11.36 19.07 12.64 18.45 13.06L9.07 19.44C8.39 19.87 7.5 19.38 7.5 18.58V5.42Z" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" />
+</svg>
