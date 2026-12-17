@@ -118,6 +118,8 @@ enum Command {
         message_id: String,
         text: String,
     },
+    Pause,
+    Resume,
     Permission(Value, Option<String>),
     Cancel,
     SetConfig(String, String),
@@ -191,6 +193,14 @@ impl SessionHandle {
             .is_ok()
     }
 
+    pub fn pause(&self) -> bool {
+        self.tx.send(ClientMsg::Cmd(Command::Pause)).is_ok()
+    }
+
+    pub fn resume(&self) -> bool {
+        self.tx.send(ClientMsg::Cmd(Command::Resume)).is_ok()
+    }
+
     pub fn cancel(&self) -> bool {
         self.tx.send(ClientMsg::Cmd(Command::Cancel)).is_ok()
     }
@@ -259,7 +269,10 @@ enum RequestKind {
     },
     Steer {
         message_id: String,
+        text: String,
     },
+    Pause,
+    Resume,
 }
 
 struct PendingRequest {
@@ -577,6 +590,8 @@ fn wait_backoff(
                 });
             }
             Ok(ClientMsg::Cmd(Command::Permission(..)))
+            | Ok(ClientMsg::Cmd(Command::Pause))
+            | Ok(ClientMsg::Cmd(Command::Resume))
             | Ok(ClientMsg::Frame(..))
             | Ok(ClientMsg::Closed(..)) => {}
             Err(mpsc::RecvTimeoutError::Timeout) => return BackoffOutcome::Retry,
@@ -713,7 +728,7 @@ fn run_connection(
                             RequestKind::SessionList { reply, .. } => {
                                 let _ = reply.send(Err(reason));
                             }
-                            RequestKind::Steer { message_id } => {
+                            RequestKind::Steer { message_id, .. } => {
                                 if let Err(exit) = emit(AcpEvent::SteerRejected {
                                     message_id,
                                     reason,
@@ -721,6 +736,7 @@ fn run_connection(
                                     return exit;
                                 }
                             }
+                            RequestKind::Pause | RequestKind::Resume => {}
                         }
                     }
                 }
@@ -1212,15 +1228,43 @@ fn run_connection(
                             }
                         }
                     }
-                    RequestKind::Steer { message_id } => {
+                    RequestKind::Steer { message_id, text } => {
                         if let Some(msg) = error {
-                            if let Err(exit) = emit(AcpEvent::SteerRejected {
+                            if frame["error"]["code"].as_i64() == Some(-32601) {
+                                if let Err(exit) = emit(AcpEvent::SteerPromptRequired {
+                                    message_id,
+                                    text,
+                                }) {
+                                    return exit;
+                                }
+                            } else if let Err(exit) = emit(AcpEvent::SteerRejected {
                                 message_id,
                                 reason: msg.to_owned(),
                             }) {
                                 return exit;
                             }
+                        } else if frame["result"]["outcome"].as_str() == Some("promptRequired") {
+                            if let Err(exit) = emit(AcpEvent::SteerPromptRequired {
+                                message_id,
+                                text,
+                            }) {
+                                return exit;
+                            }
                         } else if let Err(exit) = emit(AcpEvent::SteerAccepted { message_id }) {
+                            return exit;
+                        }
+                    }
+                    RequestKind::Pause => {
+                        if error.is_none()
+                            && let Err(exit) = emit(AcpEvent::Paused)
+                        {
+                            return exit;
+                        }
+                    }
+                    RequestKind::Resume => {
+                        if error.is_none()
+                            && let Err(exit) = emit(AcpEvent::Resumed)
+                        {
                             return exit;
                         }
                     }
@@ -1235,8 +1279,11 @@ fn run_connection(
                 }
             }
             ClientMsg::Cmd(Command::Steer { message_id, text }) => {
-                if session_established
-                    && active_prompt_id.is_some()
+                if !state.caps.steering || active_prompt_id.is_none() {
+                    if let Err(exit) = emit(AcpEvent::SteerPromptRequired { message_id, text }) {
+                        return exit;
+                    }
+                } else if session_established
                     && let Some(sid) = &state.session_id
                 {
                     let req_id = alloc_id();
@@ -1252,14 +1299,73 @@ fn run_connection(
                     pending.insert(
                         req_id,
                         PendingRequest {
-                            kind: RequestKind::Steer { message_id },
+                            kind: RequestKind::Steer { message_id, text },
                             deadline: Some(Instant::now() + options.request_timeout),
                         },
                     );
-                } else if let Err(exit) = emit(AcpEvent::SteerRejected {
-                    message_id,
-                    reason: "No prompt is currently running.".into(),
-                }) {
+                } else if let Err(exit) = emit(AcpEvent::SteerPromptRequired { message_id, text }) {
+                    return exit;
+                }
+            }
+            ClientMsg::Cmd(Command::Pause) => {
+                if session_established
+                    && state.caps.pause
+                    && active_prompt_id.is_some()
+                    && let Some(sid) = &state.session_id
+                {
+                    let req_id = alloc_id();
+                    if let Err(e) = send(&mut child.input, &wire::session_pause_request(req_id, sid)) {
+                        return ConnectionExit::Recoverable {
+                            reason: e.to_string(),
+                            stderr_tail: None,
+                        };
+                    }
+                    pending.insert(
+                        req_id,
+                        PendingRequest {
+                            kind: RequestKind::Pause,
+                            deadline: Some(Instant::now() + options.request_timeout),
+                        },
+                    );
+                } else if let Some(sid) = &state.session_id
+                    && let Some(prompt_id) = active_prompt_id
+                {
+                    // Safe-boundary fallback when engine does not advertise `_session/pause`:
+                    // cancel the active turn while preserving the live session and Python kernel.
+                    if let Err(e) = send(&mut child.input, &wire::session_cancel_notification(sid)) {
+                        return ConnectionExit::Recoverable {
+                            reason: e.to_string(),
+                            stderr_tail: None,
+                        };
+                    }
+                    if let Some(req) = pending.get_mut(&prompt_id) {
+                        req.deadline = Some(Instant::now() + options.cancel_timeout);
+                    }
+                    if let Err(exit) = emit(AcpEvent::Paused) {
+                        return exit;
+                    }
+                }
+            }
+            ClientMsg::Cmd(Command::Resume) => {
+                if session_established
+                    && state.caps.pause
+                    && let Some(sid) = &state.session_id
+                {
+                    let req_id = alloc_id();
+                    if let Err(e) = send(&mut child.input, &wire::session_resume_request(req_id, sid)) {
+                        return ConnectionExit::Recoverable {
+                            reason: e.to_string(),
+                            stderr_tail: None,
+                        };
+                    }
+                    pending.insert(
+                        req_id,
+                        PendingRequest {
+                            kind: RequestKind::Resume,
+                            deadline: Some(Instant::now() + options.request_timeout),
+                        },
+                    );
+                } else if let Err(exit) = emit(AcpEvent::Resumed) {
                     return exit;
                 }
             }

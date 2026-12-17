@@ -128,7 +128,7 @@ const SCHEMAS: &[SchemaDef] = &[
     },
     SchemaDef {
         key: "permission_mode",
-        sensitivity: Sensitivity::Safe,
+        sensitivity: Sensitivity::Sensitive,
         description: "Approval policy for tool actions (ask, auto_edit, read_only, full_auto).",
         allowed_values: &["ask", "auto_edit", "read_only", "full_auto"],
     },

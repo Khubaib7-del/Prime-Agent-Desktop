@@ -160,6 +160,26 @@ impl PermissionMode {
         }
     }
 
+    /// Concise advisory runtime guidance prepended only when the active engine does not support
+    /// native `session/request_permission` interception (`caps_permissions == false`).
+    pub fn prompt_prefix(self, caps_permissions: bool) -> Option<&'static str> {
+        if caps_permissions {
+            return None;
+        }
+        match self {
+            Self::FullAuto => None,
+            Self::Ask => Some(
+                "[Permission Policy: Ask (advisory)] Before installing or downloading packages/toolchains (uv, pip, npm, cargo, installers) or running destructive/system-changing commands, ask the user first via `ask_user` on `prime-desktop`.\n\n",
+            ),
+            Self::AutoEdit => Some(
+                "[Permission Policy: Auto-edit (advisory)] Workspace file reads and edits are allowed; before installing/downloading packages (uv, pip, npm, cargo) or running destructive commands, ask the user first via `ask_user` on `prime-desktop`.\n\n",
+            ),
+            Self::ReadOnly => Some(
+                "[Permission Policy: Read-only (advisory)] Inspect the workspace without modifying files, downloading packages, or running mutating shell commands; use `ask_user` if you need confirmation.\n\n",
+            ),
+        }
+    }
+
     /// Returns `Some(true)` to auto-approve, `Some(false)` to auto-deny, or `None` to show the card.
     pub fn auto_decision_for_acp_kind(self, kind: &str) -> Option<bool> {
         let k = kind.trim().to_ascii_lowercase();
@@ -505,5 +525,14 @@ mod tests {
         assert_eq!(fs::read_to_string(path).unwrap(), big);
         assert!(resolve_artifact_path(&dir, "_last_stdout").is_ok());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn permission_mode_advisory_prefix_respects_engine_caps() {
+        assert!(PermissionMode::Ask.prompt_prefix(true).is_none());
+        assert!(PermissionMode::FullAuto.prompt_prefix(false).is_none());
+        assert!(PermissionMode::Ask.prompt_prefix(false).is_some());
+        assert!(PermissionMode::AutoEdit.prompt_prefix(false).is_some());
+        assert!(PermissionMode::ReadOnly.prompt_prefix(false).is_some());
     }
 }

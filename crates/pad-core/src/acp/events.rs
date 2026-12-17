@@ -23,6 +23,8 @@ pub struct AgentCaps {
     pub session_close: bool,
     pub session_list: bool,
     pub steering: bool,
+    pub permissions: bool,
+    pub pause: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -169,10 +171,16 @@ pub enum AcpEvent {
     SteerAccepted {
         message_id: String,
     },
+    SteerPromptRequired {
+        message_id: String,
+        text: String,
+    },
     SteerRejected {
         message_id: String,
         reason: String,
     },
+    Paused,
+    Resumed,
     Reconnecting {
         attempt: u32,
         max_attempts: u32,

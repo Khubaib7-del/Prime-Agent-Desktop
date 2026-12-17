@@ -152,8 +152,31 @@ pub fn session_steering_request(id: u64, session_id: &str, message_id: &str, tex
         "params": {
             "sessionId": session_id,
             "messageId": message_id,
-            "prompt": [{"type": "text", "text": text}]
+            "prompt": [{"type": "text", "text": text}],
+            "_meta": {
+                "steering": {
+                    "idleBehavior": "promptRequired"
+                }
+            }
         }
+    })
+}
+
+pub fn session_pause_request(id: u64, session_id: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "_session/pause",
+        "params": { "sessionId": session_id }
+    })
+}
+
+pub fn session_resume_request(id: u64, session_id: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "_session/resume",
+        "params": { "sessionId": session_id }
     })
 }
 
@@ -207,6 +230,9 @@ pub fn parse_initialize_result(result: &Value) -> (AgentInfo, AgentCaps) {
         session_close: cap_root["sessionCapabilities"]["close"].is_object(),
         session_list: cap_root["sessionCapabilities"]["list"].is_object(),
         steering: result["_meta"]["steering"]["supported"].as_bool() == Some(true),
+        permissions: result["_meta"]["permissions"]["supported"].as_bool() == Some(true)
+            || cap_root["permissions"].is_object(),
+        pause: result["_meta"]["pause"]["supported"].as_bool() == Some(true),
     };
     (agent, caps)
 }
