@@ -434,6 +434,9 @@ pub struct Shell {
     archived_open: bool,
     /// Per-project reusable defaults (`projects.json`).
     projects: ProjectStore,
+    /// Session created by a one-launch `PRIME_DESKTOP_NEW=1` override; cleared once the user
+    /// modifies it, switches away, or deliberately clicks New session.
+    explicit_new_session_id: Option<SessionId>,
 }
 
 struct Session {
@@ -879,12 +882,27 @@ impl Shell {
             }
             Err(error) => (Vec::new(), Some(format!("History · {error}"))),
         };
+        let explicit_new = std::env::var("PRIME_DESKTOP_NEW")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
         let fallback_dir = prefs
             .last_workspace
             .clone()
             .filter(|p| p.is_dir())
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-        let (history, active) = prepare_startup_sessions(history, fallback_dir, replay.is_some());
+        let startup = prepare_startup_sessions(
+            history,
+            StartupRequest {
+                saved_key: prefs.last_active_session.as_deref(),
+                prefer_new: prefs.prefer_new_on_launch,
+                explicit_new,
+                fallback_dir,
+                is_replay: replay.is_some(),
+            },
+        );
+        let active = startup.active;
+        let startup_fallback = startup.fallback;
+        let history = startup.sessions;
         let sidebar_open = prefs.sidebar_open;
         let collapsed_projects: BTreeSet<PathBuf> = prefs.collapsed_projects.iter().cloned().collect();
         let archived_open = prefs.archived_open;
@@ -927,6 +945,7 @@ impl Shell {
                 (None, None)
             }
         };
+        let explicit_new_session_id = (explicit_new && replay.is_none()).then(|| sessions[active].id);
         let mut shell = Self {
             weak: cx.weak_entity(),
             focus: cx.focus_handle(),
@@ -1001,9 +1020,19 @@ impl Shell {
             turn_menu_closed: None,
             archived_open,
             projects: ProjectStore::load_default(),
+            explicit_new_session_id,
         };
-        if let Some(problem) = providers::sync_at_launch(secret::store()) {
+        if let Some(problem) = providers::sync_at_launch(secret::store())
+            && shell.storage_error.is_none()
+        {
             shell.storage_error = Some(format!("Providers · {problem}"));
+        }
+        let missing_workspace = {
+            let ws = &shell.sessions[active].history.workspace;
+            (!ws.is_dir()).then(|| ws.clone())
+        };
+        if let Some(notice) = startup_fallback_notice(&startup_fallback, missing_workspace.as_deref()) {
+            shell.sessions[active].status = Some(notice);
         }
         shell.sync_app_mcp();
         if let Some(rx) = app_mcp_rx {
@@ -1022,12 +1051,19 @@ impl Shell {
         match replay {
             Some(path) => shell.start_replay(active, PathBuf::from(path), cx),
             None => {
-                shell.connect(active, cx);
+                if shell.sessions[active].history.workspace.is_dir() {
+                    shell.connect(active, cx);
+                }
                 if shell.session().history.pane.shown {
                     shell.sync_pane(true, cx);
                 }
             }
         }
+        let close_weak = shell.weak.clone();
+        window.on_window_should_close(cx, move |_window, cx| {
+            let _ = close_weak.update(cx, |shell, cx| shell.flush_on_close(cx));
+            true
+        });
         Self::start_ticker(cx);
         Self::start_placeholder_rotator(cx);
         shell.probe_change_count(active, cx);
@@ -1139,6 +1175,7 @@ impl Shell {
             turn_menu_closed: None,
             archived_open: false,
             projects: ProjectStore::default(),
+            explicit_new_session_id: None,
         };
         shell.sync_pane(false, cx);
         shell
@@ -2023,9 +2060,17 @@ impl Shell {
                 && !session.history.meta.archived
                 && normalize_workspace_key(&session.history.workspace) == target_key
         }) {
-            self.select(index, window, cx);
+            let was_override = self.explicit_new_session_id.take().is_some();
+            if index == self.active {
+                if was_override {
+                    self.save_prefs();
+                }
+            } else {
+                self.select(index, window, cx);
+            }
             return;
         }
+        self.explicit_new_session_id = None;
         let id = SessionId(self.next_session_id);
         self.next_session_id += 1;
         let index = self.sessions.len();
@@ -4322,14 +4367,42 @@ impl Shell {
     }
 
     fn save_prefs(&mut self) {
+        if self.sessions[self.active].replay.is_some() {
+            return;
+        }
         #[cfg(test)]
         if self.sessions.iter().any(|s| s.replay.is_some()) {
             return;
         }
-        let workspace = self.sessions[self.active].history.workspace.clone();
-        // Always launch on one fresh blank New session rather than resurrecting the last chat.
-        self.prefs.last_active_session = None;
-        self.prefs.last_workspace = Some(workspace);
+        let active = &self.sessions[self.active];
+        let workspace = active.history.workspace.clone();
+        let active_restorable = !active.deleted
+            && active.replay.is_none()
+            && !active.history.meta.archived
+            && active
+                .history
+                .should_persist(&active.conversation.turns, &active.history.draft);
+        let active_transient_blank = !active.deleted && !active.history.meta.archived && !active_restorable;
+        let has_other_restorable = self.sessions.iter().enumerate().any(|(i, s)| {
+            i != self.active
+                && !s.deleted
+                && s.replay.is_none()
+                && !s.history.meta.archived
+                && s.history.should_persist(&s.conversation.turns, &s.history.draft)
+        });
+        let on_untouched_launch_override =
+            self.explicit_new_session_id == Some(active.id) && active_transient_blank;
+        if !on_untouched_launch_override {
+            self.explicit_new_session_id = None;
+        }
+        apply_saved_selection(
+            &mut self.prefs,
+            active_restorable.then_some(active.history.key.as_str()),
+            active_transient_blank,
+            has_other_restorable,
+            on_untouched_launch_override,
+            workspace,
+        );
         self.prefs.sidebar_open = self.sidebar.open;
         self.prefs.collapsed_projects = self.collapsed_projects.iter().cloned().collect();
         self.prefs.archived_open = self.archived_open;
@@ -4340,16 +4413,27 @@ impl Shell {
         }
     }
 
+    fn flush_on_close(&mut self, cx: &App) {
+        if self.sessions[self.active].replay.is_some() {
+            return;
+        }
+        self.save_session(self.active, cx);
+        self.save_prefs();
+    }
+
     /// Writes a session when it holds turns, a non-empty draft, or user metadata (name/pin/archive).
     /// Untouched empty 0-turn shells are never persisted.
     fn save_session(&mut self, index: usize, cx: &App) {
         let draft = self.sessions[index].draft_input.read(cx).text().to_owned();
+        let mut sync_prefs = false;
         let session = &mut self.sessions[index];
         session.history.draft = draft.clone();
         if session.replay.is_none()
             && !session.deleted
             && session.history.should_persist(&session.conversation.turns, &draft)
         {
+            let key = session.history.key.clone();
+            let archived = session.history.meta.archived;
             match session.history.save(
                 &session.conversation.turns,
                 &session.pickers,
@@ -4360,11 +4444,21 @@ impl Shell {
                     if self.storage_error.as_deref().is_some_and(|e| e.starts_with("History · ")) {
                         self.storage_error = None;
                     }
+                    if index == self.active
+                        && !archived
+                        && (self.prefs.last_active_session.as_deref() != Some(key.as_str())
+                            || self.prefs.prefer_new_on_launch)
+                    {
+                        sync_prefs = true;
+                    }
                 }
                 Err(error) => {
                     self.storage_error = Some(format!("History · {error}"));
                 }
             }
+        }
+        if sync_prefs {
+            self.save_prefs();
         }
     }
 
@@ -4829,8 +4923,18 @@ impl Shell {
                 let title = session.history.meta.title_or(session.title());
                 copy(cx, threads::transcript_markdown(&title, &session.conversation.turns));
             }
-            Act::Archive => self.update_meta(index, cx, |m| m.set_archived(true)),
-            Act::Unarchive => self.update_meta(index, cx, |m| m.set_archived(false)),
+            Act::Archive => {
+                self.update_meta(index, cx, |m| m.set_archived(true));
+                if index == self.active {
+                    self.save_prefs();
+                }
+            }
+            Act::Unarchive => {
+                self.update_meta(index, cx, |m| m.set_archived(false));
+                if index == self.active {
+                    self.save_prefs();
+                }
+            }
             Act::ContinueLinked => self.continue_in_linked_session(index, window, cx),
             Act::Delete => self.delete_thread(index, window, cx),
             Act::Copy | Act::NewSessionHere | Act::SaveProjectDefaults | Act::Collapse | Act::Expand => {}
@@ -4913,7 +5017,24 @@ impl Shell {
         session.agent = None;
         session.replaying = false;
         session.skip_replay = false;
-        session.conversation.busy = false;
+        // Release heavy payloads on the tombstoned slot while keeping indexes in flight valid.
+        session.conversation = Conversation::default();
+        session.history.turns.clear();
+        session.history.turns.shrink_to_fit();
+        session.history.draft.clear();
+        session.sent.clear();
+        session.sent.shrink_to_fit();
+        session.pasted.clear();
+        session.attachments.clear();
+        session.mentions.clear();
+        session.queued_prompts.clear();
+        session.permissions.clear();
+        session.pager = Pager::default();
+        session.expanded_full_tools.clear();
+        session.expanded_code_blocks.clear();
+        session.preview = None;
+        session.plan = None;
+        session.status = None;
         session.pending_ask = None;
         session.pending_setting_approval = None;
         if self.renaming == Some(index) {
@@ -13503,23 +13624,190 @@ impl Pane {
     }
 }
 
-/// Prepares the initial session list for app startup: drops untouched 0-turn ghost files, keeps
-/// all saved conversations intact for the sidebar, and always opens on one fresh blank
-/// `New session` without resurrecting previous sessions.
-fn prepare_startup_sessions(
-    mut loaded: Vec<History>,
+#[derive(Clone, Debug)]
+struct StartupRequest<'a> {
+    saved_key: Option<&'a str>,
+    prefer_new: bool,
+    explicit_new: bool,
     fallback_dir: PathBuf,
     is_replay: bool,
-) -> (Vec<History>, usize) {
-    loaded.retain(|h| h.should_persist(&h.turns, &h.draft));
-    let start_dir = if is_replay {
-        std::env::current_dir().unwrap_or(fallback_dir)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum StartupFallback {
+    Replay,
+    ExplicitNew,
+    FirstLaunch,
+    RestoredSaved,
+    RestoredMostRecent,
+    ArchivedSavedKey {
+        key: String,
+        restored_fallback: bool,
+    },
+    MissingSavedKey {
+        key: String,
+        restored_fallback: bool,
+    },
+}
+
+struct StartupPlan {
+    sessions: Vec<History>,
+    active: usize,
+    fallback: StartupFallback,
+}
+
+/// Computes `(last_active_session, prefer_new_on_launch)` for `Prefs` without mutating disk.
+fn compute_saved_selection(
+    active_restorable_key: Option<&str>,
+    active_transient_blank: bool,
+    has_other_restorable: bool,
+) -> (Option<String>, bool) {
+    if let Some(key) = active_restorable_key {
+        (Some(key.to_owned()), false)
+    } else if active_transient_blank && has_other_restorable {
+        (None, true)
     } else {
-        fallback_dir
+        (None, false)
+    }
+}
+
+/// Applies startup-selection fields to `prefs`, preserving the prior selection when closing
+/// an untouched `PRIME_DESKTOP_NEW=1` one-launch override.
+fn apply_saved_selection(
+    prefs: &mut Prefs,
+    active_restorable_key: Option<&str>,
+    active_transient_blank: bool,
+    has_other_restorable: bool,
+    on_untouched_launch_override: bool,
+    workspace: PathBuf,
+) {
+    if on_untouched_launch_override {
+        return;
+    }
+    let (last_active_session, prefer_new_on_launch) = compute_saved_selection(
+        active_restorable_key,
+        active_transient_blank,
+        has_other_restorable,
+    );
+    prefs.last_active_session = last_active_session;
+    prefs.prefer_new_on_launch = prefer_new_on_launch;
+    prefs.last_workspace = Some(workspace);
+}
+
+/// Prepares the initial session list for app startup: drops untouched 0-turn ghost files,
+/// preserves all saved conversations for the sidebar, and deterministically selects which
+/// conversation opens without starting a prompt or creating unwanted blank shells.
+fn prepare_startup_sessions(mut loaded: Vec<History>, req: StartupRequest<'_>) -> StartupPlan {
+    loaded.retain(|h| h.should_persist(&h.turns, &h.draft));
+    let push_blank = |sessions: &mut Vec<History>, dir: PathBuf| {
+        let active = sessions.len();
+        sessions.push(History::new(dir));
+        active
     };
-    let active = loaded.len();
-    loaded.push(History::new(start_dir));
-    (loaded, active)
+
+    if req.is_replay {
+        let start_dir = std::env::current_dir().unwrap_or(req.fallback_dir);
+        let active = push_blank(&mut loaded, start_dir);
+        return StartupPlan {
+            sessions: loaded,
+            active,
+            fallback: StartupFallback::Replay,
+        };
+    }
+
+    if req.explicit_new || req.prefer_new {
+        let active = push_blank(&mut loaded, req.fallback_dir);
+        return StartupPlan {
+            sessions: loaded,
+            active,
+            fallback: StartupFallback::ExplicitNew,
+        };
+    }
+
+    let most_recent_eligible = |sessions: &[History]| sessions.iter().rposition(|h| !h.meta.archived);
+
+    if let Some(saved) = req.saved_key.map(str::trim).filter(|k| !k.is_empty()) {
+        if let Some(idx) = loaded.iter().position(|h| h.key == saved) {
+            if !loaded[idx].meta.archived {
+                return StartupPlan {
+                    sessions: loaded,
+                    active: idx,
+                    fallback: StartupFallback::RestoredSaved,
+                };
+            }
+            let (active, restored_fallback) = match most_recent_eligible(&loaded) {
+                Some(fallback_idx) => (fallback_idx, true),
+                None => (push_blank(&mut loaded, req.fallback_dir), false),
+            };
+            return StartupPlan {
+                sessions: loaded,
+                active,
+                fallback: StartupFallback::ArchivedSavedKey {
+                    key: saved.to_owned(),
+                    restored_fallback,
+                },
+            };
+        }
+        let (active, restored_fallback) = match most_recent_eligible(&loaded) {
+            Some(fallback_idx) => (fallback_idx, true),
+            None => (push_blank(&mut loaded, req.fallback_dir), false),
+        };
+        return StartupPlan {
+            sessions: loaded,
+            active,
+            fallback: StartupFallback::MissingSavedKey {
+                key: saved.to_owned(),
+                restored_fallback,
+            },
+        };
+    }
+
+    match most_recent_eligible(&loaded) {
+        Some(active) => StartupPlan {
+            sessions: loaded,
+            active,
+            fallback: StartupFallback::RestoredMostRecent,
+        },
+        None => {
+            let active = push_blank(&mut loaded, req.fallback_dir);
+            StartupPlan {
+                sessions: loaded,
+                active,
+                fallback: StartupFallback::FirstLaunch,
+            }
+        }
+    }
+}
+
+fn startup_fallback_notice(fallback: &StartupFallback, missing_workspace: Option<&Path>) -> Option<String> {
+    let mut parts = Vec::new();
+    match fallback {
+        StartupFallback::ArchivedSavedKey {
+            restored_fallback: true,
+            ..
+        } => parts.push("Previous conversation is archived — opened most recent active session.".into()),
+        StartupFallback::ArchivedSavedKey {
+            restored_fallback: false,
+            ..
+        } => parts.push("Previous conversation is archived — started a new session.".into()),
+        StartupFallback::MissingSavedKey {
+            restored_fallback: true,
+            ..
+        } => parts.push("Previous conversation could not be found — opened most recent session.".into()),
+        StartupFallback::MissingSavedKey {
+            restored_fallback: false,
+            ..
+        } => parts.push("Previous conversation could not be found — started a new session.".into()),
+        StartupFallback::Replay
+        | StartupFallback::ExplicitNew
+        | StartupFallback::FirstLaunch
+        | StartupFallback::RestoredSaved
+        | StartupFallback::RestoredMostRecent => {}
+    }
+    if let Some(path) = missing_workspace {
+        parts.push(format!("Folder not found: {}", path.display()));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 #[cfg(test)]
@@ -13710,47 +13998,328 @@ mod tests {
         );
     }
 
-    #[test]
-    fn ten_open_close_cycles_keep_single_new_session_and_zero_ghost_files() {
-        let workspace = PathBuf::from(r"d:\workspace-test");
-        let saved_json = {
-            let mut h = History::new(workspace.clone());
-            h.turns.push(crate::conversation::Turn {
-                prompt: "Saved chat".into(),
-                attachments: Vec::new(),
-                reply_to: None,
-                edited: false,
-                prior_steps: Vec::new(),
-                changes: None,
-                steps: Vec::new(),
-                outcome: Some("end_turn".into()),
-                worked_ms: Some(100),
-                started_at: None,
-            });
-            let mut initial = vec![History::new(workspace.clone()), h];
-            // Strip untouched ghost entry before persisting, just as runtime save_session does.
-            initial.retain(|entry| entry.should_persist(&entry.turns, &entry.draft));
-            serde_json::to_string(&initial).expect("serialize sessions")
-        };
+    fn saved_turn_history(workspace: PathBuf, key: &str, prompt: &str) -> History {
+        let mut h = History::new(workspace);
+        h.key = key.into();
+        h.turns.push(crate::conversation::Turn {
+            prompt: prompt.into(),
+            attachments: Vec::new(),
+            reply_to: None,
+            edited: false,
+            prior_steps: Vec::new(),
+            changes: None,
+            steps: Vec::new(),
+            outcome: Some("end_turn".into()),
+            worked_ms: Some(100),
+            started_at: None,
+        });
+        h
+    }
 
-        let mut persisted_json = saved_json;
-        for _ in 0..10 {
+    #[test]
+    fn restore_saved_eligible_session_does_not_append_blank() {
+        let workspace = PathBuf::from(r"d:\workspace-test");
+        let h = saved_turn_history(workspace.clone(), "saved-eligible-key", "Saved chat");
+        let plan = prepare_startup_sessions(
+            vec![h],
+            StartupRequest {
+                saved_key: Some("saved-eligible-key"),
+                prefer_new: false,
+                explicit_new: false,
+                fallback_dir: workspace,
+                is_replay: false,
+            },
+        );
+        assert_eq!(plan.fallback, StartupFallback::RestoredSaved);
+        assert_eq!(plan.sessions.len(), 1, "must not append unwanted blank session");
+        assert_eq!(plan.active, 0);
+        assert_eq!(plan.sessions[plan.active].key, "saved-eligible-key");
+    }
+
+    #[test]
+    fn ten_open_close_cycles_restore_selected_key_with_zero_ghost_files() {
+        let workspace = PathBuf::from(r"d:\workspace-test");
+        let mut initial = vec![
+            History::new(workspace.clone()),
+            saved_turn_history(workspace.clone(), "sess-target", "Target chat"),
+            saved_turn_history(workspace.clone(), "sess-newer", "Newer chat"),
+        ];
+        // Strip untouched ghost entry before persisting, just as runtime save_session does.
+        initial.retain(|entry| entry.should_persist(&entry.turns, &entry.draft));
+        let mut persisted_json = serde_json::to_string(&initial).expect("serialize sessions");
+        let mut saved_key: Option<String> = Some("sess-target".into());
+        let mut prefer_new = false;
+
+        for cycle in 0..10 {
             let on_disk: Vec<History> =
                 serde_json::from_str(&persisted_json).expect("deserialize sessions");
-            let (sessions, active) = prepare_startup_sessions(on_disk, workspace.clone(), false);
-            // Active session is always one fresh blank New session at the end, never the prior chat.
-            assert_eq!(active, 1);
-            assert_eq!(sessions.len(), 2);
-            assert!(sessions[active].turns.is_empty());
-            assert_eq!(sessions[0].turns.len(), 1);
-            // Closing without typing never persists untouched New session shells.
-            let persisted: Vec<History> = sessions
+            let plan = prepare_startup_sessions(
+                on_disk,
+                StartupRequest {
+                    saved_key: saved_key.as_deref(),
+                    prefer_new,
+                    explicit_new: false,
+                    fallback_dir: workspace.clone(),
+                    is_replay: false,
+                },
+            );
+            assert_eq!(plan.fallback, StartupFallback::RestoredSaved, "cycle {cycle}");
+            assert_eq!(plan.sessions.len(), 2, "cycle {cycle}: must not append blank shell");
+            assert_eq!(plan.sessions[plan.active].key, "sess-target", "cycle {cycle}");
+            let (next_key, next_prefer_new) = compute_saved_selection(
+                Some(&plan.sessions[plan.active].key),
+                false,
+                true,
+            );
+            saved_key = next_key;
+            prefer_new = next_prefer_new;
+            assert!(!prefer_new);
+
+            let persisted: Vec<History> = plan
+                .sessions
                 .into_iter()
                 .filter(|h| h.should_persist(&h.turns, &h.draft))
                 .collect();
-            assert_eq!(persisted.len(), 1);
+            assert_eq!(persisted.len(), 2, "cycle {cycle}: zero history growth");
             persisted_json = serde_json::to_string(&persisted).expect("re-serialize sessions");
         }
+    }
+
+    #[test]
+    fn first_launch_and_explicit_new_persist_zero_ghost_files() {
+        let workspace = PathBuf::from(r"d:\workspace-test");
+        // 10 empty first-launch cycles
+        let mut persisted: Vec<History> = Vec::new();
+        for _ in 0..10 {
+            let plan = prepare_startup_sessions(
+                persisted,
+                StartupRequest {
+                    saved_key: None,
+                    prefer_new: false,
+                    explicit_new: false,
+                    fallback_dir: workspace.clone(),
+                    is_replay: false,
+                },
+            );
+            assert_eq!(plan.fallback, StartupFallback::FirstLaunch);
+            assert_eq!(plan.sessions.len(), 1);
+            assert!(plan.sessions[plan.active].turns.is_empty());
+            let (k, pn) = compute_saved_selection(None, true, false);
+            assert_eq!((k, pn), (None, false));
+            persisted = plan
+                .sessions
+                .into_iter()
+                .filter(|h| h.should_persist(&h.turns, &h.draft))
+                .collect();
+            assert!(persisted.is_empty());
+        }
+
+        // Explicit New / prefer_new_on_launch wins over saved key without creating ghost files.
+        let saved = vec![saved_turn_history(workspace.clone(), "sess-a", "A")];
+        let plan = prepare_startup_sessions(
+            saved,
+            StartupRequest {
+                saved_key: Some("sess-a"),
+                prefer_new: true,
+                explicit_new: false,
+                fallback_dir: workspace.clone(),
+                is_replay: false,
+            },
+        );
+        assert_eq!(plan.fallback, StartupFallback::ExplicitNew);
+        assert_eq!(plan.sessions.len(), 2);
+        assert_eq!(plan.active, 1);
+        assert!(plan.sessions[plan.active].turns.is_empty());
+        let (k, pn) = compute_saved_selection(None, true, true);
+        assert_eq!((k, pn), (None, true));
+
+        let env_new = prepare_startup_sessions(
+            vec![saved_turn_history(workspace.clone(), "sess-a", "A")],
+            StartupRequest {
+                saved_key: Some("sess-a"),
+                prefer_new: false,
+                explicit_new: true,
+                fallback_dir: workspace,
+                is_replay: false,
+            },
+        );
+        assert_eq!(env_new.fallback, StartupFallback::ExplicitNew);
+        assert!(env_new.sessions[env_new.active].turns.is_empty());
+    }
+
+    #[test]
+    fn prime_desktop_new_override_does_not_persist_when_closed_untouched() {
+        let prior_ws = PathBuf::from(r"d:\prior-workspace");
+        let override_ws = PathBuf::from(r"d:\override-workspace");
+        let mut prefs = Prefs {
+            last_active_session: Some("0001-target".into()),
+            prefer_new_on_launch: false,
+            last_workspace: Some(prior_ws.clone()),
+            ..Prefs::default()
+        };
+
+        // Case (a): PRIME_DESKTOP_NEW=1 closed untouched preserves prior selection and workspace.
+        apply_saved_selection(&mut prefs, None, true, true, true, override_ws.clone());
+        assert_eq!(prefs.last_active_session.as_deref(), Some("0001-target"));
+        assert!(!prefs.prefer_new_on_launch);
+        assert_eq!(prefs.last_workspace.as_deref(), Some(prior_ws.as_path()));
+
+        // Next launch without PRIME_DESKTOP_NEW still restores 0001-target.
+        let next = prepare_startup_sessions(
+            vec![
+                saved_turn_history(prior_ws.clone(), "0001-target", "Target"),
+                saved_turn_history(prior_ws.clone(), "0002-newer", "Newer"),
+            ],
+            StartupRequest {
+                saved_key: prefs.last_active_session.as_deref(),
+                prefer_new: prefs.prefer_new_on_launch,
+                explicit_new: false,
+                fallback_dir: prior_ws.clone(),
+                is_replay: false,
+            },
+        );
+        assert_eq!(next.fallback, StartupFallback::RestoredSaved);
+        assert_eq!(next.sessions[next.active].key, "0001-target");
+
+        // Case (b): typing/saving in the override session or switching clears the override and
+        // persists the new active restorable key.
+        apply_saved_selection(
+            &mut prefs,
+            Some("0003-new-chat"),
+            false,
+            true,
+            false,
+            override_ws.clone(),
+        );
+        assert_eq!(prefs.last_active_session.as_deref(), Some("0003-new-chat"));
+        assert!(!prefs.prefer_new_on_launch);
+        assert_eq!(prefs.last_workspace.as_deref(), Some(override_ws.as_path()));
+
+        // Case (c): deliberate in-app New blank leave sets prefer_new_on_launch = true and clears
+        // last_active_session.
+        apply_saved_selection(&mut prefs, None, true, true, false, prior_ws.clone());
+        assert_eq!(prefs.last_active_session, None);
+        assert!(prefs.prefer_new_on_launch);
+        assert_eq!(prefs.last_workspace.as_deref(), Some(prior_ws.as_path()));
+    }
+
+    #[test]
+    fn startup_fallbacks_handle_archived_missing_upgrade_corrupt_and_replay() {
+        let workspace = PathBuf::from(r"d:\workspace-test");
+
+        // Upgrade from v1.3.7 (no saved key, prefer_new=false) restores most recent eligible.
+        let upgrade = prepare_startup_sessions(
+            vec![
+                saved_turn_history(workspace.clone(), "sess-1", "One"),
+                saved_turn_history(workspace.clone(), "sess-2", "Two"),
+            ],
+            StartupRequest {
+                saved_key: None,
+                prefer_new: false,
+                explicit_new: false,
+                fallback_dir: workspace.clone(),
+                is_replay: false,
+            },
+        );
+        assert_eq!(upgrade.fallback, StartupFallback::RestoredMostRecent);
+        assert_eq!(upgrade.sessions[upgrade.active].key, "sess-2");
+
+        // Archived saved key falls back to most recent active eligible with visible notice.
+        let mut archived = saved_turn_history(workspace.clone(), "sess-arch", "Archived");
+        archived.meta.set_archived(true);
+        let arch_plan = prepare_startup_sessions(
+            vec![
+                saved_turn_history(workspace.clone(), "sess-live", "Live"),
+                archived,
+            ],
+            StartupRequest {
+                saved_key: Some("sess-arch"),
+                prefer_new: false,
+                explicit_new: false,
+                fallback_dir: workspace.clone(),
+                is_replay: false,
+            },
+        );
+        assert_eq!(
+            arch_plan.fallback,
+            StartupFallback::ArchivedSavedKey {
+                key: "sess-arch".into(),
+                restored_fallback: true
+            }
+        );
+        assert_eq!(arch_plan.sessions[arch_plan.active].key, "sess-live");
+        assert!(
+            startup_fallback_notice(&arch_plan.fallback, None)
+                .unwrap()
+                .contains("archived")
+        );
+
+        // Missing/deleted saved key when all remaining are archived starts a blank with notice.
+        let mut only_arch = saved_turn_history(workspace.clone(), "sess-arch", "Archived");
+        only_arch.meta.set_archived(true);
+        let miss_blank = prepare_startup_sessions(
+            vec![only_arch],
+            StartupRequest {
+                saved_key: Some("sess-gone"),
+                prefer_new: false,
+                explicit_new: false,
+                fallback_dir: workspace.clone(),
+                is_replay: false,
+            },
+        );
+        assert_eq!(
+            miss_blank.fallback,
+            StartupFallback::MissingSavedKey {
+                key: "sess-gone".into(),
+                restored_fallback: false
+            }
+        );
+        assert!(miss_blank.sessions[miss_blank.active].turns.is_empty());
+        assert!(
+            startup_fallback_notice(&miss_blank.fallback, Some(Path::new(r"d:\missing-dir")))
+                .unwrap()
+                .contains("Folder not found")
+        );
+
+        // Corrupt sibling JSON on disk does not block restoring healthy saved key.
+        let dir = std::env::temp_dir().join(format!("pad-d02-corrupt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let h_ok = saved_turn_history(workspace.clone(), "sess-healthy", "Healthy");
+        h_ok.save_to(&dir, &h_ok.turns, &h_ok.pickers, &h_ok.ledger, "")
+            .unwrap();
+        std::fs::write(dir.join("0000-broken.json"), b"{corrupt").unwrap();
+        let (loaded, skipped) = History::read_all_from(&dir).unwrap();
+        assert_eq!(skipped.len(), 1);
+        let corrupt_plan = prepare_startup_sessions(
+            loaded,
+            StartupRequest {
+                saved_key: Some("sess-healthy"),
+                prefer_new: false,
+                explicit_new: false,
+                fallback_dir: workspace.clone(),
+                is_replay: false,
+            },
+        );
+        assert_eq!(corrupt_plan.fallback, StartupFallback::RestoredSaved);
+        assert_eq!(corrupt_plan.sessions[corrupt_plan.active].key, "sess-healthy");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Replay mode keeps sidebar history intact and selects a transient replay session.
+        let replay_plan = prepare_startup_sessions(
+            vec![saved_turn_history(workspace.clone(), "sess-a", "A")],
+            StartupRequest {
+                saved_key: Some("sess-a"),
+                prefer_new: false,
+                explicit_new: false,
+                fallback_dir: workspace,
+                is_replay: true,
+            },
+        );
+        assert_eq!(replay_plan.fallback, StartupFallback::Replay);
+        assert_eq!(replay_plan.sessions.len(), 2);
+        assert_eq!(replay_plan.active, 1);
+        assert!(replay_plan.sessions[replay_plan.active].turns.is_empty());
     }
 
     fn load_tall_scroll_history(workspace: PathBuf, label: &str) -> History {
@@ -14375,6 +14944,15 @@ mod tests {
                                     window_handle
                                         .update(cx, |shell, window, cx| {
                                             shell.delete_thread(new_idx, window, cx);
+                                            let tomb = &shell.sessions[new_idx];
+                                            assert!(tomb.deleted);
+                                            assert!(tomb.agent.is_none());
+                                            assert!(tomb.conversation.turns.is_empty());
+                                            assert!(tomb.history.turns.is_empty());
+                                            assert!(tomb.history.draft.is_empty());
+                                            assert!(tomb.sent.is_empty());
+                                            assert!(tomb.attachments.is_empty());
+                                            assert!(tomb.queued_prompts.is_empty());
                                         })
                                         .expect("scenario 7 - delete");
                                     pump_draw(cx);
@@ -14392,6 +14970,70 @@ mod tests {
                                         "deleted session {n} scroll_sync retained extra strong refs (count={count})"
                                     );
                                 }
+                        })?;
+
+                        // Scenario 8: DirectManipulation precision-touchpad gesture lifecycle
+                        // (Started -> fractional Moved inertia -> zero-delta Ended, both directions).
+                        run_in_app(cx, move |cx: &mut gpui::App| {
+                            pump_draw(cx);
+                            window_handle
+                                .update(cx, |shell, _window, _cx| {
+                                    let session = shell.session();
+                                    session.scroll_sync.invalidate();
+                                    session.list.scroll_to_end();
+                                    session.list.set_follow_mode(FollowMode::Tail);
+                                })
+                                .expect("scenario 8 - reset to tail");
+                            pump_draw(cx);
+                            let pos = scroll_pos(cx);
+                            let send_dm = |phase: TouchPhase, dx: f32, dy: f32, cx: &mut gpui::App| {
+                                any_win
+                                    .update(cx, |_view, window, cx| {
+                                        window.dispatch_event(
+                                            PlatformInput::Scroll(ScrollEvent {
+                                                position: pos,
+                                                delta: ScrollDelta::Pixels(point(px(dx), px(dy))),
+                                                modifiers: Modifiers::default(),
+                                                touch_phase: phase,
+                                                source: ScrollSource::Pointer,
+                                            }),
+                                            cx,
+                                        );
+                                    })
+                                    .expect("scenario 8 - dispatch dm");
+                            };
+                            send_dm(TouchPhase::Started, 2.5, 18.5, cx);
+                            for _ in 0..8 {
+                                send_dm(TouchPhase::Moved, -1.25, 14.75, cx);
+                            }
+                            send_dm(TouchPhase::Ended, 0.0, 0.0, cx);
+                            window_handle
+                                .update(cx, |shell, _window, _cx| {
+                                    assert!(
+                                        shell.away_from_latest(),
+                                        "DirectManipulation scroll up past 72px must mark away_from_latest"
+                                    );
+                                })
+                                .expect("scenario 8 - away");
+
+                            pump_draw(cx);
+                            send_dm(TouchPhase::Started, 0.5, -24.0, cx);
+                            for _ in 0..10 {
+                                send_dm(TouchPhase::Moved, 0.25, -22.5, cx);
+                            }
+                            send_dm(TouchPhase::Ended, 0.0, 0.0, cx);
+                        })?;
+                        run_in_app(cx, move |cx: &mut gpui::App| {
+                            pump_draw(cx);
+                            window_handle
+                                .update(cx, |shell, _window, _cx| {
+                                    assert!(!shell.session().scroll_sync.is_pending());
+                                    assert!(
+                                        !shell.away_from_latest(),
+                                        "DirectManipulation scroll back down must clear away_from_latest"
+                                    );
+                                })
+                                .expect("scenario 8 - returned");
                         })?;
 
                         Ok(())
