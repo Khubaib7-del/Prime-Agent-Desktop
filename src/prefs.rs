@@ -127,6 +127,9 @@ pub struct Prefs {
     pub reduce_motion: bool,
     /// Session key that was active when the app closed, restored at next launch.
     pub last_active_session: Option<String>,
+    /// True when the user explicitly left the app on an untouched blank `New session`
+    /// while other saved conversations exist, so relaunch preserves explicit New.
+    pub prefer_new_on_launch: bool,
     /// Workspace directory of the last active session.
     pub last_workspace: Option<PathBuf>,
     /// Whether the left sidebar is open.
@@ -145,6 +148,7 @@ impl Default for Prefs {
             check_updates: true,
             reduce_motion: false,
             last_active_session: None,
+            prefer_new_on_launch: false,
             last_workspace: None,
             sidebar_open: true,
             collapsed_projects: Vec::new(),
@@ -223,6 +227,7 @@ mod tests {
             check_updates: false,
             reduce_motion: true,
             last_active_session: Some("12345-99-0".into()),
+            prefer_new_on_launch: true,
             last_workspace: Some(PathBuf::from(r"D:\repo")),
             sidebar_open: false,
             collapsed_projects: vec![PathBuf::from(r"D:\other")],
@@ -231,13 +236,17 @@ mod tests {
         prefs.save_to(&path).unwrap();
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("\"system\"") && text.contains("\"violet\"") && text.contains("\"checkUpdates\": false"));
-        assert!(text.contains("\"lastActiveSession\": \"12345-99-0\"") && text.contains("\"sidebarOpen\": false"));
+        assert!(
+            text.contains("\"lastActiveSession\": \"12345-99-0\"")
+                && text.contains("\"preferNewOnLaunch\": true")
+                && text.contains("\"sidebarOpen\": false")
+        );
         assert_eq!(Prefs::load_from(&path), Some(prefs));
         // An app.json from before the accent, update and UI layout settings still loads cleanly.
         fs::write(&path, r#"{"theme":"light"}"#).unwrap();
         assert_eq!(
             Prefs::load_from(&path),
-            Some(Prefs { theme: ThemeChoice::Light, ..Prefs::default() })
+            Some(Prefs { theme: ThemeChoice::Light, prefer_new_on_launch: false, ..Prefs::default() })
         );
         assert_eq!(Prefs::load_from(&dir.join("missing.json")), None);
         let _ = fs::remove_dir_all(dir);
