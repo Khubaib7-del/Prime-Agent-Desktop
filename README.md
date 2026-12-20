@@ -343,16 +343,7 @@ replay, nothing can be sent from it and it is never saved. Normal runs never set
 
 ## Roadmap
 
-- **M1, foundation and shell** (in progress). GPUI at a pinned revision, the UI components, the
-  MiniMax-grade layout, icons, streaming trail, brand, Ctrl+K command palette, `@` mentions.
-  Remaining: Terminal and Files tabs, file and edit result cards with Review / Undo, a diff viewer in
-  Review, side-by-side comparison screenshots. Plan: [docs/plan/M1-minimax-shell.md](docs/plan/M1-minimax-shell.md).
-- **M2, settings and providers.** Full-window settings; a provider list (SubQ Savant first, then
-  any OpenAI-compatible endpoint) with keys in Windows Credential Manager, written to Prime Agent's
-  `models.json`; a connection test.
-- **M3, self-editing settings.** One typed settings file the UI watches, exposed to the agent
-  through an app MCP server passed in `session/new`, with approval for sensitive keys. API keys
-  are never readable by the agent.
+The [desktop roadmap](docs/roadmap.md) prioritizes session restoration, reliable execution and inspectable changes. Browse the [documentation index](docs/README.md) for the design proposals, delivery sequence and contributor learning path.
 
 ## Licence
 
