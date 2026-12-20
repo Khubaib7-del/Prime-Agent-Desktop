@@ -343,7 +343,7 @@ replay, nothing can be sent from it and it is never saved. Normal runs never set
 
 ## Roadmap
 
-The [desktop roadmap](docs/roadmap.md) prioritizes session restoration, reliable execution and inspectable changes. Browse the [documentation index](docs/README.md) for the design proposals, delivery sequence and contributor learning path.
+The [desktop roadmap](docs/roadmap.md) prioritizes session restoration, reliable execution and inspectable changes. Browse the [documentation index](docs/README.md) for the design proposals, PR plan and verification workflow.
 
 ## Licence
 

@@ -25,6 +25,6 @@ Browser work comes first. Later Windows actions remain restricted to approved ta
 - [Runtime](plan/runtime.md) separates the project, worker, task, permission and durable operation.
 - [Research](plan/research.md) connects evidence to testable product choices.
 - [Verification](plan/verification.md) defines evidence and contribution boundaries.
-- [Learning path](plan/learning.md) starts from programming fundamentals.
+- [PR plan](plan/pr-plan.md) maps each item to its prerequisites, branch and review boundary.
 
 No schedule, upstream commitment, service availability or automatic permission to implement or publish is implied.
