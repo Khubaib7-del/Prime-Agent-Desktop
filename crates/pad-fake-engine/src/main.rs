@@ -63,8 +63,33 @@ fn params_match(expected: &Value, actual: &Value) -> bool {
     true
 }
 
+fn trace_frame(trace_path: Option<&str>, run_idx: u64, msg: &Value) {
+    let Some(path_str) = trace_path else {
+        return;
+    };
+    let path = Path::new(path_str);
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+        let entry = json!({
+            "run": run_idx,
+            "method": msg.get("method").cloned().unwrap_or(Value::Null),
+            "id": msg.get("id").cloned().unwrap_or(Value::Null),
+        });
+        if let Ok(line) = serde_json::to_string(&entry) {
+            let _ = writeln!(file, "{line}");
+        }
+    }
+}
+
 fn main() {
     let run_idx = next_run_index();
+    let trace_path = env::var("PAD_FAKE_ENGINE_TRACE")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
     let script_spec = env::var("PAD_FAKE_ENGINE_SCRIPT")
         .expect("PAD_FAKE_ENGINE_SCRIPT must be set for pad-fake-engine");
     let parts: Vec<&str> = script_spec
@@ -86,10 +111,11 @@ fn main() {
             if trimmed.is_empty() {
                 continue;
             }
-            if let Ok(val) = serde_json::from_str::<Value>(trimmed)
-                && rx_tx.send(val).is_err()
-            {
-                break;
+            if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                trace_frame(trace_path.as_deref(), run_idx, &val);
+                if rx_tx.send(val).is_err() {
+                    break;
+                }
             }
         }
     });
@@ -187,8 +213,12 @@ fn main() {
 
         if let Some(expect) = directive.get("expect") {
             let expected_method = expect["method"].as_str().expect("expect.method");
+            let timeout_sec = directive
+                .get("timeoutSec")
+                .and_then(Value::as_u64)
+                .unwrap_or(10);
             let msg = rx
-                .recv_timeout(Duration::from_secs(10))
+                .recv_timeout(Duration::from_secs(timeout_sec))
                 .unwrap_or_else(|_| panic!("timed out waiting for {expected_method}"));
             let actual_method = msg["method"].as_str().unwrap_or("");
             assert_eq!(

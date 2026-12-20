@@ -434,6 +434,9 @@ pub struct Shell {
     archived_open: bool,
     /// Per-project reusable defaults (`projects.json`).
     projects: ProjectStore,
+    /// Session created by a one-launch `PRIME_DESKTOP_NEW=1` override; cleared once the user
+    /// modifies it, switches away, or deliberately clicks New session.
+    explicit_new_session_id: Option<SessionId>,
 }
 
 struct Session {
@@ -942,6 +945,7 @@ impl Shell {
                 (None, None)
             }
         };
+        let explicit_new_session_id = (explicit_new && replay.is_none()).then(|| sessions[active].id);
         let mut shell = Self {
             weak: cx.weak_entity(),
             focus: cx.focus_handle(),
@@ -1016,6 +1020,7 @@ impl Shell {
             turn_menu_closed: None,
             archived_open,
             projects: ProjectStore::load_default(),
+            explicit_new_session_id,
         };
         if let Some(problem) = providers::sync_at_launch(secret::store())
             && shell.storage_error.is_none()
@@ -1170,6 +1175,7 @@ impl Shell {
             turn_menu_closed: None,
             archived_open: false,
             projects: ProjectStore::default(),
+            explicit_new_session_id: None,
         };
         shell.sync_pane(false, cx);
         shell
@@ -2054,9 +2060,17 @@ impl Shell {
                 && !session.history.meta.archived
                 && normalize_workspace_key(&session.history.workspace) == target_key
         }) {
-            self.select(index, window, cx);
+            let was_override = self.explicit_new_session_id.take().is_some();
+            if index == self.active {
+                if was_override {
+                    self.save_prefs();
+                }
+            } else {
+                self.select(index, window, cx);
+            }
             return;
         }
+        self.explicit_new_session_id = None;
         let id = SessionId(self.next_session_id);
         self.next_session_id += 1;
         let index = self.sessions.len();
@@ -4376,14 +4390,19 @@ impl Shell {
                 && !s.history.meta.archived
                 && s.history.should_persist(&s.conversation.turns, &s.history.draft)
         });
-        let (last_active_session, prefer_new_on_launch) = compute_saved_selection(
+        let on_untouched_launch_override =
+            self.explicit_new_session_id == Some(active.id) && active_transient_blank;
+        if !on_untouched_launch_override {
+            self.explicit_new_session_id = None;
+        }
+        apply_saved_selection(
+            &mut self.prefs,
             active_restorable.then_some(active.history.key.as_str()),
             active_transient_blank,
             has_other_restorable,
+            on_untouched_launch_override,
+            workspace,
         );
-        self.prefs.last_active_session = last_active_session;
-        self.prefs.prefer_new_on_launch = prefer_new_on_launch;
-        self.prefs.last_workspace = Some(workspace);
         self.prefs.sidebar_open = self.sidebar.open;
         self.prefs.collapsed_projects = self.collapsed_projects.iter().cloned().collect();
         self.prefs.archived_open = self.archived_open;
@@ -13652,6 +13671,29 @@ fn compute_saved_selection(
     }
 }
 
+/// Applies startup-selection fields to `prefs`, preserving the prior selection when closing
+/// an untouched `PRIME_DESKTOP_NEW=1` one-launch override.
+fn apply_saved_selection(
+    prefs: &mut Prefs,
+    active_restorable_key: Option<&str>,
+    active_transient_blank: bool,
+    has_other_restorable: bool,
+    on_untouched_launch_override: bool,
+    workspace: PathBuf,
+) {
+    if on_untouched_launch_override {
+        return;
+    }
+    let (last_active_session, prefer_new_on_launch) = compute_saved_selection(
+        active_restorable_key,
+        active_transient_blank,
+        has_other_restorable,
+    );
+    prefs.last_active_session = last_active_session;
+    prefs.prefer_new_on_launch = prefer_new_on_launch;
+    prefs.last_workspace = Some(workspace);
+}
+
 /// Prepares the initial session list for app startup: drops untouched 0-turn ghost files,
 /// preserves all saved conversations for the sidebar, and deterministically selects which
 /// conversation opens without starting a prompt or creating unwanted blank shells.
@@ -14103,6 +14145,62 @@ mod tests {
         );
         assert_eq!(env_new.fallback, StartupFallback::ExplicitNew);
         assert!(env_new.sessions[env_new.active].turns.is_empty());
+    }
+
+    #[test]
+    fn prime_desktop_new_override_does_not_persist_when_closed_untouched() {
+        let prior_ws = PathBuf::from(r"d:\prior-workspace");
+        let override_ws = PathBuf::from(r"d:\override-workspace");
+        let mut prefs = Prefs {
+            last_active_session: Some("0001-target".into()),
+            prefer_new_on_launch: false,
+            last_workspace: Some(prior_ws.clone()),
+            ..Prefs::default()
+        };
+
+        // Case (a): PRIME_DESKTOP_NEW=1 closed untouched preserves prior selection and workspace.
+        apply_saved_selection(&mut prefs, None, true, true, true, override_ws.clone());
+        assert_eq!(prefs.last_active_session.as_deref(), Some("0001-target"));
+        assert!(!prefs.prefer_new_on_launch);
+        assert_eq!(prefs.last_workspace.as_deref(), Some(prior_ws.as_path()));
+
+        // Next launch without PRIME_DESKTOP_NEW still restores 0001-target.
+        let next = prepare_startup_sessions(
+            vec![
+                saved_turn_history(prior_ws.clone(), "0001-target", "Target"),
+                saved_turn_history(prior_ws.clone(), "0002-newer", "Newer"),
+            ],
+            StartupRequest {
+                saved_key: prefs.last_active_session.as_deref(),
+                prefer_new: prefs.prefer_new_on_launch,
+                explicit_new: false,
+                fallback_dir: prior_ws.clone(),
+                is_replay: false,
+            },
+        );
+        assert_eq!(next.fallback, StartupFallback::RestoredSaved);
+        assert_eq!(next.sessions[next.active].key, "0001-target");
+
+        // Case (b): typing/saving in the override session or switching clears the override and
+        // persists the new active restorable key.
+        apply_saved_selection(
+            &mut prefs,
+            Some("0003-new-chat"),
+            false,
+            true,
+            false,
+            override_ws.clone(),
+        );
+        assert_eq!(prefs.last_active_session.as_deref(), Some("0003-new-chat"));
+        assert!(!prefs.prefer_new_on_launch);
+        assert_eq!(prefs.last_workspace.as_deref(), Some(override_ws.as_path()));
+
+        // Case (c): deliberate in-app New blank leave sets prefer_new_on_launch = true and clears
+        // last_active_session.
+        apply_saved_selection(&mut prefs, None, true, true, false, prior_ws.clone());
+        assert_eq!(prefs.last_active_session, None);
+        assert!(prefs.prefer_new_on_launch);
+        assert_eq!(prefs.last_workspace.as_deref(), Some(prior_ws.as_path()));
     }
 
     #[test]
