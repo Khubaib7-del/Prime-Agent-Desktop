@@ -452,6 +452,8 @@ struct Session {
     /// The transcript: one list item per turn, virtualised, following the tail unless the user
     /// scrolls up.
     list: ListState,
+    /// Cycle-free, generation-guarded deferred scroll reconciliation state.
+    scroll_sync: Rc<ScrollSync>,
     /// Per-session composer field preserving cursor, selection, IME and undo stack across switches.
     draft_input: Entity<PromptInput>,
     sent: Vec<String>,
@@ -570,6 +572,106 @@ enum Connection {
     Failed(String),
 }
 
+const JUMP_LATEST_THRESHOLD_PX: f32 = 72.;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ScrollObservedState {
+    top_item: usize,
+    away: bool,
+    following_tail: bool,
+}
+
+struct ScrollSync {
+    pending: Cell<Option<u64>>,
+    generation: Cell<u64>,
+    last_observed: Cell<Option<ScrollObservedState>>,
+}
+
+impl ScrollSync {
+    fn new(initial_top: usize) -> Rc<Self> {
+        Rc::new(Self {
+            pending: Cell::new(None),
+            generation: Cell::new(0),
+            last_observed: Cell::new(Some(ScrollObservedState {
+                top_item: initial_top,
+                away: false,
+                following_tail: true,
+            })),
+        })
+    }
+
+    fn invalidate(&self) {
+        self.generation.set(self.generation.get().wrapping_add(1));
+        self.pending.set(None);
+    }
+
+    #[cfg(test)]
+    fn is_pending(&self) -> bool {
+        self.pending.get() == Some(self.generation.get())
+    }
+}
+
+struct ClearPendingOnDrop<'a> {
+    pending: &'a Cell<Option<u64>>,
+    expected_gen: u64,
+}
+
+impl Drop for ClearPendingOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.pending.get() == Some(self.expected_gen) {
+            self.pending.set(None);
+        }
+    }
+}
+
+fn scroll_distance_from_bottom(max_y: f32, cur_y: f32) -> f32 {
+    if !max_y.is_finite() || !cur_y.is_finite() || max_y <= 0. {
+        return 0.;
+    }
+    (max_y - cur_y.clamp(0., max_y)).max(0.)
+}
+
+fn away_from_latest_metrics(
+    has_turns: bool,
+    is_following_tail: bool,
+    max_y: f32,
+    cur_y: f32,
+) -> bool {
+    if !has_turns || is_following_tail {
+        return false;
+    }
+    scroll_distance_from_bottom(max_y, cur_y) > JUMP_LATEST_THRESHOLD_PX
+}
+
+/// Attaches a cycle-free scroll handler that never reads `list` inside GPUI's mutable `RefCell`
+/// borrow during `StateInner::scroll`. All measurements are deferred until after the scroll
+/// listener returns and guarded by `session_id` + `ScrollSync::generation`.
+fn attach_transcript_scroll_handler(
+    list: &ListState,
+    session_id: SessionId,
+    sync: Rc<ScrollSync>,
+    weak_shell: WeakEntity<Shell>,
+) {
+    list.set_scroll_handler(move |_event, window, cx| {
+        let expected_gen = sync.generation.get();
+        if sync.pending.get() == Some(expected_gen) {
+            return;
+        }
+        sync.pending.set(Some(expected_gen));
+        let sync_deferred = Rc::clone(&sync);
+        let weak = weak_shell.clone();
+        window.defer(cx, move |window, cx| {
+            let _clear = ClearPendingOnDrop {
+                pending: &sync_deferred.pending,
+                expected_gen,
+            };
+            let _ = weak.update(cx, |shell, cx| {
+                shell.finish_transcript_scroll(session_id, expected_gen, window, cx);
+            });
+        });
+    });
+}
+
 impl Session {
     fn new(
         id: SessionId,
@@ -626,20 +728,8 @@ impl Session {
         let context_window = model_window(&pickers);
         let list = ListState::new(turns.len(), ListAlignment::Top, px(800.));
         list.set_follow_mode(FollowMode::Tail);
-        let last_top = Cell::new(turns.len().saturating_sub(1));
-        let last_away = Cell::new(false);
-        let list_handle = list.clone();
-        list.set_scroll_handler(move |event, window, _| {
-            let top = event.visible_range.start;
-            let max_y = f32::from(list_handle.max_offset_for_scrollbar().y);
-            let cur_y = -f32::from(list_handle.scroll_px_offset_for_scrollbar().y);
-            let away = !event.is_following_tail && max_y > 0. && (max_y - cur_y) > 72.;
-            if top != last_top.get() || away != last_away.get() {
-                last_top.set(top);
-                last_away.set(away);
-                window.refresh();
-            }
-        });
+        let scroll_sync = ScrollSync::new(turns.len().saturating_sub(1));
+        attach_transcript_scroll_handler(&list, id, Rc::clone(&scroll_sync), cx.weak_entity());
         let todo_input = cx.new(|cx| {
             let mut input = ImeInput::new(cx, "Add task…");
             input.set_bare(true);
@@ -674,6 +764,7 @@ impl Session {
             },
             pickers,
             list,
+            scroll_sync,
             draft_input,
             sent,
             recall: None,
@@ -941,6 +1032,115 @@ impl Shell {
         Self::start_placeholder_rotator(cx);
         shell.probe_change_count(active, cx);
         Self::open_on_start(window, cx);
+        shell
+    }
+
+    #[cfg(test)]
+    fn new_for_scroll_test(
+        histories: Vec<History>,
+        active: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        motion::set_user_reduced(true);
+        let palette = Palette::dark();
+        let updater = cx.new(|cx| Updater::new(false, cx));
+        let commands_input = cx.new(|cx| {
+            let mut input = ImeInput::new(cx, "Type a command or search sessions");
+            input.set_bare(true);
+            input.set_theme(palette.theme, cx);
+            input
+        });
+        let rename_input = cx.new(|cx| {
+            let mut input = ImeInput::new(cx, "Session name");
+            input.set_bare(true);
+            input.set_theme(palette.theme, cx);
+            input
+        });
+        let mut next_session_id = 1_u64;
+        let sessions: Vec<Session> = histories
+            .into_iter()
+            .map(|h| {
+                let id = SessionId(next_session_id);
+                next_session_id += 1;
+                let mut s = Session::new(id, h, palette, window, cx);
+                s.replay = Some("scroll-test.jsonl".into());
+                s.origin = SessionOrigin::LocalOnly;
+                s
+            })
+            .collect();
+        let mut shell = Self {
+            weak: cx.weak_entity(),
+            focus: cx.focus_handle(),
+            palette,
+            sidebar: Pane::with_motion(SIDEBAR_WIDTH, true, true),
+            details: Pane::with_motion(pane_tabs::NORMAL_MIN, false, true),
+            details_wide: false,
+            pins: Pins::default(),
+            pins_editing: false,
+            sessions,
+            next_session_id,
+            active,
+            os_dialog_open: false,
+            menu: Popovers::new(),
+            triggers: Triggers::default(),
+            workspace_changes: HashMap::new(),
+            synced_workspaces: HashSet::new(),
+            pending_engine_sessions: Vec::new(),
+            storage_error: None,
+            toggled_groups: BTreeSet::new(),
+            collapsed_projects: BTreeSet::new(),
+            full_groups: BTreeSet::new(),
+            expanded_subagents: HashSet::new(),
+            subagents_expand_all: false,
+            focused_tool: None,
+            last_tick_s: 0,
+            flight: Flight::new(FLIGHT_SEED),
+            flight_ms: None,
+            commands: None,
+            commands_input,
+            commands_reveal: Reveal::new(true),
+            commands_scroll: ScrollHandle::new(),
+            mention_popup: None,
+            mention_reveal: Reveal::new(true),
+            mention_scroll: ScrollHandle::new(),
+            indexes: HashMap::new(),
+            settings: None,
+            prefs: Prefs::default(),
+            providers_file: ProvidersFile::default(),
+            composer_bounds: Rc::default(),
+            updater,
+            settings_reveal: Reveal::with_durations(true, SETTINGS_OPEN, SETTINGS_CLOSE),
+            pending_settings_apply: false,
+            gear: Reveal::with_durations(true, GEAR_IN, GEAR_OUT),
+            sidebar_scroll: ScrollHandle::new(),
+            context_scroll: ScrollHandle::new(),
+            glide_plus: Glide::new(),
+            glide_model: Glide::new(),
+            glide_perm: Glide::new(),
+            glide_sidebar: Glide::new(),
+            glide_ctx: Glide::new(),
+            glide_sub: Glide::new(),
+            placeholder_ix: 0,
+            app_mcp: None,
+            setting_toast: None,
+            last_system_dark: true,
+            effort_slide: RefCell::new(Tween::new(Duration::from_millis(180), Curve::Spring)),
+            effort_drag: None,
+            effort_track_x: Rc::default(),
+            ctx: None,
+            ctx_reveal: Reveal::with_durations(true, Duration::from_millis(140), Duration::from_millis(100)),
+            ctx_sub_bounds: Rc::default(),
+            ctx_closed: None,
+            renaming: None,
+            rename_input,
+            action_feedback: HashMap::new(),
+            open_turn_menu: None,
+            turn_menu_closed: None,
+            archived_open: false,
+            projects: ProjectStore::default(),
+        };
+        shell.sync_pane(false, cx);
         shell
     }
 
@@ -1711,6 +1911,7 @@ impl Shell {
                 session.conversation.apply_replay(event);
                 let after = session.conversation.turns.len();
                 if after != before {
+                    session.scroll_sync.invalidate();
                     session.list.reset(after);
                 }
                 cx.notify();
@@ -1776,6 +1977,8 @@ impl Shell {
             return;
         }
         let prev = self.active;
+        self.sessions[prev].scroll_sync.invalidate();
+        self.sessions[index].scroll_sync.invalidate();
         self.save_session(prev, cx);
         self.active = index;
         self.sessions[index].last_active_at = Instant::now();
@@ -2687,6 +2890,7 @@ impl Shell {
         {
             return false;
         }
+        session.scroll_sync.invalidate();
         session.list.reset(session.conversation.turns.len());
         session.list.set_follow_mode(FollowMode::Tail);
         session.sent.push(new_prompt);
@@ -3154,17 +3358,50 @@ impl Shell {
         cx.notify();
     }
 
-    fn away_from_latest(&self) -> bool {
-        let session = self.session();
-        if session.conversation.turns.is_empty() || session.list.is_following_tail() {
-            return false;
-        }
+    fn measure_scroll_state(&self, session: &Session) -> ScrollObservedState {
+        let following_tail = session.list.is_following_tail();
         let max_y = f32::from(session.list.max_offset_for_scrollbar().y);
-        if max_y <= 0. {
-            return false;
-        }
         let cur_y = -f32::from(session.list.scroll_px_offset_for_scrollbar().y);
-        (max_y - cur_y) > 72.
+        let away = away_from_latest_metrics(
+            !session.conversation.turns.is_empty(),
+            following_tail,
+            max_y,
+            cur_y,
+        );
+        ScrollObservedState {
+            top_item: session.list.logical_scroll_top().item_ix,
+            away,
+            following_tail,
+        }
+    }
+
+    fn finish_transcript_scroll(
+        &mut self,
+        session_id: SessionId,
+        expected_gen: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(active) = self.sessions.get(self.active) else {
+            return;
+        };
+        if active.id != session_id
+            || active.deleted
+            || active.scroll_sync.generation.get() != expected_gen
+        {
+            return;
+        }
+        let observed = self.measure_scroll_state(active);
+        if active.scroll_sync.last_observed.get() != Some(observed) {
+            active.scroll_sync.last_observed.set(Some(observed));
+            window.refresh();
+            cx.notify();
+        }
+    }
+
+    #[cfg(test)]
+    fn away_from_latest(&self) -> bool {
+        self.measure_scroll_state(self.session()).away
     }
 
     // ── files ──
@@ -4085,6 +4322,10 @@ impl Shell {
     }
 
     fn save_prefs(&mut self) {
+        #[cfg(test)]
+        if self.sessions.iter().any(|s| s.replay.is_some()) {
+            return;
+        }
         let workspace = self.sessions[self.active].history.workspace.clone();
         // Always launch on one fresh blank New session rather than resurrecting the last chat.
         self.prefs.last_active_session = None;
@@ -4665,6 +4906,9 @@ impl Shell {
             return;
         }
         session.deleted = true;
+        session.scroll_sync.invalidate();
+        session.list.set_scroll_handler(|_, _, _| {});
+        session.list.reset(0);
         session.connection_gen += 1;
         session.agent = None;
         session.replaying = false;
@@ -12380,9 +12624,11 @@ impl Shell {
                                     let session = &shell.sessions[shell.active];
                                     let count = session.conversation.turns.len();
                                     if i + 1 == count {
+                                        session.scroll_sync.invalidate();
                                         session.list.scroll_to_end();
                                         session.list.set_follow_mode(FollowMode::Tail);
                                     } else if i < count {
+                                        session.scroll_sync.invalidate();
                                         session.list.set_follow_mode(FollowMode::Normal);
                                         session.list.scroll_to(ListOffset {
                                             item_ix: i,
@@ -12503,7 +12749,9 @@ impl Render for Shell {
         } else {
             self.flight_ms = None;
         }
-        let away = !empty && self.away_from_latest();
+        let observed_scroll = self.measure_scroll_state(self.session());
+        self.session().scroll_sync.last_observed.set(Some(observed_scroll));
+        let away = !empty && observed_scroll.away;
         let main = div()
             .flex_1()
             .min_w_0()
@@ -12557,7 +12805,9 @@ impl Render for Shell {
                                     .cursor_pointer()
                                     .child(icon("arrow-down", 16., p.fg))
                                     .on_click(cx.listener(|shell, _, _, cx| {
-                                        let list = &shell.session().list;
+                                        let session = shell.session();
+                                        session.scroll_sync.invalidate();
+                                        let list = &session.list;
                                         list.scroll_to_end();
                                         list.set_follow_mode(FollowMode::Tail);
                                         cx.notify();
@@ -13500,6 +13750,662 @@ mod tests {
                 .collect();
             assert_eq!(persisted.len(), 1);
             persisted_json = serde_json::to_string(&persisted).expect("re-serialize sessions");
+        }
+    }
+
+    fn load_tall_scroll_history(workspace: PathBuf, label: &str) -> History {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/acp/tall-scroll.jsonl");
+        let text = std::fs::read_to_string(&path).expect("read tall-scroll.jsonl");
+        let prompt = text
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("// prompt:"))
+            .map(|p| p.trim().to_owned())
+            .unwrap_or_else(|| "Tall scroll report".into());
+        let mut conv = Conversation::default();
+        conv.submit(format!("{label}: {prompt}"), Vec::new(), false);
+        for frame in crate::agent::fixture_frames(&text) {
+            for event in acp::wire::replay_events(&frame) {
+                conv.apply(event);
+            }
+        }
+        assert!(!conv.busy, "tall-scroll fixture must terminate cleanly");
+        assert_eq!(conv.turns.len(), 1);
+        let mut h = History::new(workspace);
+        h.turns = conv.turns;
+        h
+    }
+
+    #[test]
+    fn scroll_distance_and_72px_threshold_boundary() {
+        assert_eq!(scroll_distance_from_bottom(0., 0.), 0.);
+        assert_eq!(scroll_distance_from_bottom(-10., 0.), 0.);
+        assert_eq!(scroll_distance_from_bottom(f32::NAN, 0.), 0.);
+        assert_eq!(scroll_distance_from_bottom(1000., f32::INFINITY), 0.);
+        // Overscroll clamping
+        assert_eq!(scroll_distance_from_bottom(1000., -50.), 1000.);
+        assert_eq!(scroll_distance_from_bottom(1000., 1080.), 0.);
+        // Empty turns or following tail always false
+        assert!(!away_from_latest_metrics(false, false, 1000., 0.));
+        assert!(!away_from_latest_metrics(true, true, 1000., 0.));
+        // Exact 71 / 72 / 73 px threshold
+        assert!(!away_from_latest_metrics(true, false, 1000., 929.)); // 71 px away
+        assert!(!away_from_latest_metrics(true, false, 1000., 928.)); // 72 px away
+        assert!(away_from_latest_metrics(true, false, 1000., 927.));  // 73 px away
+        assert!(away_from_latest_metrics(true, false, 1000., 927.01 - 0.5)); // > 72 px
+    }
+
+    #[test]
+    fn scroll_handler_has_no_strong_list_state_cycle() {
+        struct DropFlag(Rc<Cell<bool>>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+
+        // Control: prove the old strong self-capture pattern leaks ListState & its closure.
+        let old_dropped = Rc::new(Cell::new(false));
+        {
+            let list = ListState::new(1, ListAlignment::Top, px(800.));
+            let captured = list.clone();
+            let flag = DropFlag(Rc::clone(&old_dropped));
+            list.set_scroll_handler(move |_, _, _| {
+                let _ = (&captured, &flag);
+            });
+            drop(list);
+        }
+        assert!(
+            !old_dropped.get(),
+            "old self-capturing scroll handler must leak via Rc cycle"
+        );
+
+        // New cycle-free pattern: dropping ListState immediately drops the ScrollSync clone
+        // held inside the handler closure (strong_count drops from 2 back to 1).
+        let sync = ScrollSync::new(0);
+        let new_dropped = Rc::new(Cell::new(false));
+        {
+            let list = ListState::new(1, ListAlignment::Top, px(800.));
+            let flag = DropFlag(Rc::clone(&new_dropped));
+            let sync_clone = Rc::clone(&sync);
+            list.set_scroll_handler(move |_event, _window, _cx| {
+                let _ = (&sync_clone, &flag);
+            });
+            assert_eq!(Rc::strong_count(&sync), 2);
+            drop(list);
+        }
+        assert!(
+            new_dropped.get(),
+            "cycle-free scroll handler must drop immediately with ListState"
+        );
+        assert_eq!(Rc::strong_count(&sync), 1);
+    }
+
+    #[test]
+    fn scroll_sync_coalescing_and_clear_on_drop() {
+        let sync = ScrollSync::new(0);
+        assert!(!sync.is_pending());
+        sync.pending.set(Some(0));
+        assert!(sync.is_pending());
+
+        // Invalidating bumps generation and clears pending.
+        sync.invalidate();
+        assert_eq!(sync.generation.get(), 1);
+        assert!(!sync.is_pending());
+
+        // A new callback registered for generation 1 sets pending = Some(1).
+        sync.pending.set(Some(1));
+        assert!(sync.is_pending());
+
+        // A stale gen-0 ClearPendingOnDrop must NOT wipe gen-1's pending flag.
+        {
+            let _stale = ClearPendingOnDrop {
+                pending: &sync.pending,
+                expected_gen: 0,
+            };
+        }
+        assert_eq!(sync.pending.get(), Some(1));
+        assert!(sync.is_pending());
+
+        // Matching gen-1 ClearPendingOnDrop clears pending unconditionally on exit.
+        {
+            let _current = ClearPendingOnDrop {
+                pending: &sync.pending,
+                expected_gen: 1,
+            };
+        }
+        assert_eq!(sync.pending.get(), None);
+        assert!(!sync.is_pending());
+    }
+
+    #[test]
+    fn gpui_scroll_input_path_regression() {
+        use gpui::{
+            Bounds, Modifiers, PlatformInput, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase,
+            WindowBounds, WindowOptions, point, size,
+        };
+        use std::sync::{Arc, Mutex};
+
+        let result: Arc<Mutex<Option<Result<(), String>>>> = Arc::new(Mutex::new(None));
+        let result_out = Arc::clone(&result);
+        let ws = PathBuf::from(r"D:\synthetic-scroll-test");
+
+        gpui_platform::application()
+            .with_assets(crate::assets::Assets)
+            .run(move |cx: &mut gpui::App| {
+                let opened = cx.open_window(
+                    WindowOptions {
+                        show: true,
+                        focus: false,
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                            point(px(20.), px(20.)),
+                            size(px(1280.), px(720.)),
+                        ))),
+                        ..Default::default()
+                    },
+                    move |window, cx| {
+                        let histories = vec![
+                            load_tall_scroll_history(ws.clone(), "Session A"),
+                            load_tall_scroll_history(ws.clone(), "Session B"),
+                        ];
+                        cx.new(|cx| Shell::new_for_scroll_test(histories, 0, window, cx))
+                    },
+                );
+
+                let window_handle = match opened {
+                    Ok(handle) => handle,
+                    Err(err) => {
+                        *result_out.lock().unwrap() = Some(Err(format!(
+                            "open GPUI window for scroll regression failed: {err}"
+                        )));
+                        cx.quit();
+                        return;
+                    }
+                };
+                let any_win: gpui::AnyWindowHandle = window_handle.into();
+
+                cx.spawn(async move |cx: &mut gpui::AsyncApp| {
+                    fn run_in_app<F: FnOnce(&mut gpui::App)>(
+                        cx: &gpui::AsyncApp,
+                        f: F,
+                    ) -> Result<(), String> {
+                        cx.update(|cx: &mut gpui::App| {
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(cx)))
+                                .map_err(|payload| {
+                                    payload
+                                        .downcast_ref::<&str>()
+                                        .map(|s| (*s).to_owned())
+                                        .or_else(|| payload.downcast_ref::<String>().cloned())
+                                        .unwrap_or_else(|| "unknown panic".into())
+                                })
+                        })
+                    }
+
+                    let outcome: Result<(), String> = (|| async {
+                        // Let initial Win32 placement/WM_SIZE settle on the foreground executor.
+                        cx.foreground_executor().spawn(async {}).await;
+
+                        let pump_draw = move |cx: &mut gpui::App| {
+                            any_win
+                                .update(cx, |_view, window, cx| {
+                                    let _ = window.draw(cx);
+                                })
+                                .expect("pump_draw");
+                        };
+
+                        let scroll_pos = move |cx: &mut gpui::App| -> gpui::Point<Pixels> {
+                            window_handle
+                                .update(cx, |shell, _window, _cx| {
+                                    shell.session().list.viewport_bounds().center()
+                                })
+                                .expect("read list viewport center")
+                        };
+
+                        let send_wheel_px = move |dy: f32, cx: &mut gpui::App| {
+                            let pos = scroll_pos(cx);
+                            any_win
+                                .update(cx, |_view, window, cx| {
+                                    window.dispatch_event(
+                                        PlatformInput::MouseMove(MouseMoveEvent {
+                                            position: pos,
+                                            pressed_button: None,
+                                            modifiers: Modifiers::default(),
+                                        }),
+                                        cx,
+                                    );
+                                    window.dispatch_event(
+                                        PlatformInput::Scroll(ScrollEvent {
+                                            position: pos,
+                                            delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+                                            modifiers: Modifiers::default(),
+                                            touch_phase: TouchPhase::Moved,
+                                            source: ScrollSource::Pointer,
+                                        }),
+                                        cx,
+                                    );
+                                })
+                                .expect("send_wheel_px");
+                        };
+
+                        let send_wheel_lines = move |dy: f32, cx: &mut gpui::App| {
+                            let pos = scroll_pos(cx);
+                            any_win
+                                .update(cx, |_view, window, cx| {
+                                    window.dispatch_event(
+                                        PlatformInput::MouseMove(MouseMoveEvent {
+                                            position: pos,
+                                            pressed_button: None,
+                                            modifiers: Modifiers::default(),
+                                        }),
+                                        cx,
+                                    );
+                                    window.dispatch_event(
+                                        PlatformInput::Scroll(ScrollEvent {
+                                            position: pos,
+                                            delta: ScrollDelta::Lines(point(0., dy)),
+                                            modifiers: Modifiers::default(),
+                                            touch_phase: TouchPhase::Moved,
+                                            source: ScrollSource::Pointer,
+                                        }),
+                                        cx,
+                                    );
+                                })
+                                .expect("send_wheel_lines");
+                        };
+
+                        // Scenarios 1-4 run synchronously on the settled 1280x720 window.
+                        run_in_app(cx, move |cx: &mut gpui::App| {
+                                // Initial draw to measure the tall single-turn conversation.
+                                pump_draw(cx);
+
+                                // Scenario 1: Single tall restored turn & exact 71 / 72 / 73 px boundary.
+                                window_handle
+                                    .update(cx, |shell, _window, _cx| {
+                                        let bounds = shell.session().list.viewport_bounds();
+                                        assert!(
+                                            bounds.size.width > px(100.)
+                                                && bounds.size.height > px(100.),
+                                            "list viewport must have real size before scroll tests (got {bounds:?})"
+                                        );
+                                        let max_y = f32::from(
+                                            shell.session().list.max_offset_for_scrollbar().y,
+                                        );
+                                        let cur_y = -f32::from(
+                                            shell.session().list.scroll_px_offset_for_scrollbar().y,
+                                        );
+                                        assert!(
+                                            max_y > 500.,
+                                            "tall-scroll fixture must overflow viewport (got max_y={max_y}, cur_y={cur_y}, bounds={bounds:?})"
+                                        );
+                                        assert!(!shell.away_from_latest());
+                                        assert!(shell.session().list.is_following_tail());
+                                    })
+                                    .expect("scenario 1 - init");
+
+                                // Scroll up 71 px inside item 0 -> away must stay false.
+                                send_wheel_px(71., cx);
+                                window_handle
+                                    .update(cx, |shell, _window, _cx| {
+                                        let bounds = shell.session().list.viewport_bounds();
+                                        let max_y = f32::from(
+                                            shell.session().list.max_offset_for_scrollbar().y,
+                                        );
+                                        let cur_y = -f32::from(
+                                            shell.session().list.scroll_px_offset_for_scrollbar().y,
+                                        );
+                                        let following = shell.session().list.is_following_tail();
+                                        assert!(
+                                            !following,
+                                            "scroll up 71px must stop following tail (max_y={max_y}, cur_y={cur_y}, bounds={bounds:?})"
+                                        );
+                                        assert!(
+                                            !shell.away_from_latest(),
+                                            "71 px from bottom must be false (max_y={max_y}, cur_y={cur_y})"
+                                        );
+                                    })
+                                    .expect("scenario 1 - 71px");
+
+                                pump_draw(cx);
+                                send_wheel_px(1., cx); // 72 px away
+                                window_handle
+                                    .update(cx, |shell, _window, _cx| {
+                                        assert!(
+                                            !shell.away_from_latest(),
+                                            "72 px from bottom must be false"
+                                        );
+                                    })
+                                    .expect("scenario 1 - 72px");
+
+                                pump_draw(cx);
+                                send_wheel_px(1., cx); // 73 px away
+                                window_handle
+                                    .update(cx, |shell, _window, _cx| {
+                                        assert!(
+                                            shell.away_from_latest(),
+                                            "73 px from bottom must be true"
+                                        );
+                                    })
+                                    .expect("scenario 1 - 73px");
+
+                                pump_draw(cx);
+                                send_wheel_px(-1., cx); // back to 72 px
+                                window_handle
+                                    .update(cx, |shell, _window, _cx| {
+                                        assert!(
+                                            !shell.away_from_latest(),
+                                            "back to 72 px must be false"
+                                        );
+                                    })
+                                    .expect("scenario 1 - back to 72px");
+
+                                pump_draw(cx);
+                                send_wheel_px(-1., cx); // back to 71 px
+                                window_handle
+                                    .update(cx, |shell, _window, _cx| {
+                                        assert!(
+                                            !shell.away_from_latest(),
+                                            "back to 71 px must be false"
+                                        );
+                                    })
+                                    .expect("scenario 1 - back to 71px");
+
+                                // Scenario 2: Burst coalescing + 100 continuous up/down wheel & line cycles.
+                                pump_draw(cx);
+                                let burst_pos = scroll_pos(cx);
+                                any_win
+                                    .update(cx, |view, window, cx| {
+                                        let shell = view.downcast::<Shell>().expect("Shell root");
+                                        // Dispatch 4 events inside one update window (before deferred flush runs):
+                                        // pending must stay latched on the first event and coalesce the rest.
+                                        for _ in 0..4 {
+                                            window.dispatch_event(
+                                                PlatformInput::Scroll(ScrollEvent {
+                                                    position: burst_pos,
+                                                    delta: ScrollDelta::Pixels(point(
+                                                        px(0.),
+                                                        px(30.),
+                                                    )),
+                                                    modifiers: Modifiers::default(),
+                                                    touch_phase: TouchPhase::Moved,
+                                                    source: ScrollSource::Pointer,
+                                                }),
+                                                cx,
+                                            );
+                                        }
+                                        assert!(shell.read(cx).session().scroll_sync.is_pending());
+                                    })
+                                    .expect("scenario 2 - burst coalesce");
+                        })?;
+
+                        // Outer App::update exited; GPUI flushed deferred scroll callback cleanly.
+                        run_in_app(cx, move |cx: &mut gpui::App| {
+                                window_handle
+                                    .update(cx, |shell, _window, _cx| {
+                                        assert!(!shell.session().scroll_sync.is_pending());
+                                        assert!(shell.away_from_latest());
+                                    })
+                                    .expect("scenario 2 - drained");
+
+                                for cycle in 0..100 {
+                                    pump_draw(cx);
+                                    if cycle % 2 == 0 {
+                                        send_wheel_px(95., cx);
+                                        send_wheel_px(-40., cx);
+                                    } else {
+                                        send_wheel_lines(3., cx);
+                                        send_wheel_lines(-3., cx);
+                                    }
+                                    window_handle
+                                        .update(cx, |shell, _window, _cx| {
+                                            let max_y = f32::from(
+                                                shell.session().list.max_offset_for_scrollbar().y,
+                                            );
+                                            assert!(max_y.is_finite() && max_y > 0.);
+                                        })
+                                        .expect("scenario 2 - cycle");
+                                }
+
+                                // Scenario 3: Jump-to-latest re-engages follow_tail cleanly.
+                                pump_draw(cx);
+                                send_wheel_px(300., cx);
+                                window_handle
+                                    .update(cx, |shell, _window, _cx| {
+                                        assert!(shell.away_from_latest());
+                                        assert!(!shell.session().list.is_following_tail());
+
+                                        let session = shell.session();
+                                        session.scroll_sync.invalidate();
+                                        session.list.scroll_to_end();
+                                        session.list.set_follow_mode(FollowMode::Tail);
+                                    })
+                                    .expect("scenario 3 - jump");
+                                pump_draw(cx);
+                                window_handle
+                                    .update(cx, |shell, _window, _cx| {
+                                        assert!(!shell.away_from_latest());
+                                        assert!(shell.session().list.is_following_tail());
+                                    })
+                                    .expect("scenario 3 - verify jump");
+
+                                // Scenario 4: Streaming growth while following tail vs manually scrolled up.
+                                window_handle
+                                    .update(cx, |shell, _window, _cx| {
+                                        let idx = shell.active;
+                                        shell.sessions[idx].conversation.busy = true;
+                                        if let Some(turn) =
+                                            shell.sessions[idx].conversation.turns.last_mut()
+                                        {
+                                            turn.steps.push(Step::Text(
+                                                crate::conversation::Answer::new(
+                                                    "Streamed extra paragraph while following tail.\n\nLine 2.\n\nLine 3.\n".into(),
+                                                ),
+                                            ));
+                                        }
+                                        shell.remeasure(0);
+                                    })
+                                    .expect("scenario 4 - stream tail");
+                                pump_draw(cx);
+                                window_handle
+                                    .update(cx, |shell, _window, _cx| {
+                                        assert!(shell.session().list.is_following_tail());
+                                        assert!(!shell.away_from_latest());
+                                    })
+                                    .expect("scenario 4 - verify tail");
+
+                                // Scroll up manually, then append more streamed text -> must stay up!
+                                send_wheel_px(250., cx);
+                                pump_draw(cx);
+                                window_handle
+                                    .update(cx, |shell, _window, _cx| {
+                                        assert!(!shell.session().list.is_following_tail());
+                                        assert!(shell.away_from_latest());
+
+                                        let idx = shell.active;
+                                        if let Some(turn) =
+                                            shell.sessions[idx].conversation.turns.last_mut()
+                                        {
+                                            turn.steps.push(Step::Text(
+                                                crate::conversation::Answer::new(
+                                                    "Additional streamed lines while user reads above.\n\nA\n\nB\n\nC\n\nD\n".into(),
+                                                ),
+                                            ));
+                                        }
+                                        shell.remeasure(0);
+                                    })
+                                    .expect("scenario 4 - stream while away");
+                                pump_draw(cx);
+                                window_handle
+                                    .update(cx, |shell, _window, _cx| {
+                                        assert!(!shell.session().list.is_following_tail());
+                                        assert!(shell.away_from_latest());
+                                        let idx = shell.active;
+                                        shell.sessions[idx].conversation.busy = false;
+                                    })
+                                    .expect("scenario 4 - verify stayed away");
+                        })?;
+
+                        // Scenario 5: Right-pane toggle & real Win32 window resize during scrolled state.
+                        let w_initial_slot = std::sync::Arc::new(std::sync::Mutex::new(px(0.)));
+                        let w_initial_write = std::sync::Arc::clone(&w_initial_slot);
+                        run_in_app(cx, move |cx: &mut gpui::App| {
+                            window_handle
+                                .update(cx, |shell, _window, cx| {
+                                    shell.open_tab(TabKind::Review, cx);
+                                })
+                                .expect("scenario 5 - open review");
+                            pump_draw(cx);
+                            let w_initial = window_handle
+                                .update(cx, |shell, _window, _cx| {
+                                    shell.session().list.viewport_bounds().size.width
+                                })
+                                .expect("scenario 5 - initial width");
+                            *w_initial_write.lock().unwrap() = w_initial;
+                            send_wheel_px(80., cx);
+                            any_win
+                                .update(cx, |_view, window, _cx| {
+                                    window.resize(size(px(1024.), px(640.)));
+                                })
+                                .expect("scenario 5 - resize small");
+                        })?;
+                        // Flush FIFO foreground executor so WindowsWindow::resize's SetWindowPos runs.
+                        cx.foreground_executor().spawn(async {}).await;
+                        let w_initial = *w_initial_slot.lock().unwrap();
+                        run_in_app(cx, move |cx: &mut gpui::App| {
+                            pump_draw(cx);
+                            let w_small = window_handle
+                                .update(cx, |shell, _window, _cx| {
+                                    shell.session().list.viewport_bounds().size.width
+                                })
+                                .expect("scenario 5 - small width");
+                            assert!(
+                                w_small < w_initial,
+                                "resize 1280->1024 must shrink list viewport (initial={w_initial:?}, small={w_small:?})"
+                            );
+                            send_wheel_px(-60., cx);
+                            any_win
+                                .update(cx, |_view, window, _cx| {
+                                    window.resize(size(px(1280.), px(720.)));
+                                })
+                                .expect("scenario 5 - resize restore");
+                        })?;
+                        cx.foreground_executor().spawn(async {}).await;
+                        let sync_refs_slot = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+                        let sync_refs_write = std::sync::Arc::clone(&sync_refs_slot);
+                        run_in_app(cx, move |cx: &mut gpui::App| {
+                                pump_draw(cx);
+                                let w_restored = window_handle
+                                    .update(cx, |shell, _window, _cx| {
+                                        shell.session().list.viewport_bounds().size.width
+                                    })
+                                    .expect("scenario 5 - restored width");
+                                assert!(
+                                    (f32::from(w_restored) - f32::from(w_initial)).abs() < 2.,
+                                    "resize 1024->1280 must restore list viewport width (initial={w_initial:?}, restored={w_restored:?})"
+                                );
+                                window_handle
+                                    .update(cx, |shell, _window, cx| {
+                                        shell.update_pane(cx, |pane| {
+                                            pane.shown = false;
+                                            true
+                                        });
+                                    })
+                                    .expect("scenario 5 - close review");
+                                pump_draw(cx);
+
+                                // Scenario 6: Rapid session switching while callbacks are pending.
+                                for i in 0..20 {
+                                    let target = (i + 1) % 2;
+                                    let prev = i % 2;
+                                    pump_draw(cx);
+                                    let switch_pos = scroll_pos(cx);
+                                    any_win
+                                        .update(cx, |view, window, cx| {
+                                            let shell = view.downcast::<Shell>().expect("Shell root");
+                                            window.dispatch_event(
+                                                PlatformInput::Scroll(ScrollEvent {
+                                                    position: switch_pos,
+                                                    delta: ScrollDelta::Pixels(point(
+                                                        px(0.),
+                                                        px(120.),
+                                                    )),
+                                                    modifiers: Modifiers::default(),
+                                                    touch_phase: TouchPhase::Moved,
+                                                    source: ScrollSource::Pointer,
+                                                }),
+                                                cx,
+                                            );
+                                            // Switch immediately before the deferred callback drains.
+                                            shell.update(cx, |shell, cx| {
+                                                shell.select(target, window, cx);
+                                            });
+                                        })
+                                        .expect("scenario 6 - scroll + switch");
+                                    window_handle
+                                        .update(cx, |shell, _window, _cx| {
+                                            assert_eq!(shell.active, target);
+                                            assert!(!shell.sessions[prev].scroll_sync.is_pending());
+                                            assert!(!shell.sessions[target].scroll_sync.is_pending());
+                                        })
+                                        .expect("scenario 6 - verify isolation");
+                                    pump_draw(cx);
+                                }
+
+                                // Scenario 7: 30 open / draw / scroll / delete cycles with leak check.
+                                let mut sync_refs = Vec::new();
+                                for n in 0..30 {
+                                    let new_idx = window_handle
+                                        .update(cx, |shell, window, cx| {
+                                            let h = load_tall_scroll_history(
+                                                PathBuf::from(r"D:\synthetic-scroll-test"),
+                                                &format!("Temp {n}"),
+                                            );
+                                            let id = SessionId(shell.next_session_id);
+                                            shell.next_session_id += 1;
+                                            let mut s = Session::new(id, h, shell.palette, window, cx);
+                                            s.replay = Some("scroll-test.jsonl".into());
+                                            s.origin = SessionOrigin::LocalOnly;
+                                            sync_refs.push(Rc::downgrade(&s.scroll_sync));
+                                            let idx = shell.sessions.len();
+                                            shell.sessions.push(s);
+                                            shell.select(idx, window, cx);
+                                            idx
+                                        })
+                                        .expect("scenario 7 - open");
+                                    pump_draw(cx);
+                                    send_wheel_px(140., cx);
+                                    window_handle
+                                        .update(cx, |shell, window, cx| {
+                                            shell.delete_thread(new_idx, window, cx);
+                                        })
+                                        .expect("scenario 7 - delete");
+                                    pump_draw(cx);
+                                }
+                                *sync_refs_write.lock().unwrap() = sync_refs;
+                        })?;
+
+                        // Wait for outer App::update defer queue to drain, then confirm zero retained clones.
+                        run_in_app(cx, move |_cx: &mut gpui::App| {
+                                let sync_refs = sync_refs_slot.lock().unwrap();
+                                for (n, w) in sync_refs.iter().enumerate() {
+                                    let count = w.strong_count();
+                                    assert!(
+                                        count <= 1,
+                                        "deleted session {n} scroll_sync retained extra strong refs (count={count})"
+                                    );
+                                }
+                        })?;
+
+                        Ok(())
+                    })()
+                    .await;
+
+                    *result_out.lock().unwrap() = Some(outcome);
+                    cx.update(|cx: &mut gpui::App| cx.quit());
+                })
+                .detach();
+            });
+
+        if let Some(Err(msg)) = result.lock().unwrap().take() {
+            panic!("gpui_scroll_input_path_regression failed: {msg}");
         }
     }
 }
