@@ -1,10 +1,12 @@
 # Desktop delivery plan
 
-This is a proposal against the 1.3.7 client. IDs identify reviewable changes, not GitHub PR numbers or shipped features. Verify the current branch before assigning work. The shortest useful release proves that someone can leave a task, return to the same conversation, understand an interruption and verify a real change.
+[Visual acceptance by delivery and sheet family](design-review.md)
+
+The 1.3.8 baseline includes D01 and D02. See the [numbered interaction checks](interaction.md#desktop-acceptance-by-proposed-pr). IDs identify reviewable changes, not GitHub PR numbers or shipped features. Verify the current branch before assigning work. The shortest useful release proves that someone can leave a task, return to the same conversation, understand an interruption and verify a real change.
 
 ## Starting points
 
-- [Shell](../../src/shell.rs) owns startup selection, events and views. At this baseline, prepare_startup_sessions selects an appended blank and preference saving clears last_active_session. That explains a blank launch. Count persisted histories separately before reporting duplicates.
+- [Shell](../../src/shell.rs) owns startup selection, events and views. D02 restored startup selection. Preserve explicit New and the no-duplicate-history tests. Count persisted histories separately before reporting duplicates.
 - [Core](../../crates/pad-core/src/) already has ACP, project input, permissions and usage parsing. [Session history](../../src/session.rs) and engine replay have distinct lifetimes. Preserve the CLI as execution authority.
 - [Fake engine](../../crates/pad-fake-engine/) and [ACP fixtures](../../tests/fixtures/acp/) provide the offline test path. Keep the GPUI revision pinned. Revalidate the existing scroll fix separately before merging any list changes.
 
@@ -29,13 +31,13 @@ Each entry below is a candidate PR. Take one numbered item at a time. Estimates 
 
 1. **D01 Scroll ownership.** Reconcile deferred measurement after list callbacks. Prove 71/72/73 px boundaries, rapid switching and release of old views.
 2. **D02 Selection.** Restore an eligible stable key. Explicit New wins. Handle missing, archived and corrupt records with a visible fallback. Preserve replay mode.
-3. **D03 Drafts.** Persist caret, draft revision, pane and turn-relative anchor with atomic saves. Kill during typing and race two windows.
+3. **D03 Drafts and display safety.** Apply the [D03a contract](pr-plan.md#next-implementation-contract) before viewport restoration. Persist caret, draft revision, pane and turn-relative anchor with atomic saves. Kill during typing and race two windows.
 4. **D04 Event identity.** Bind local and remote IDs, replay generation and terminal status. Inject duplicates, delayed tools and reconnect.
 5. **D05 Control receipts.** Queue, steering, pause and cancellation acknowledge independently. Reject stale delivery after navigation.
 
 ## 2 • Native shell and input
 
-1. **D06 Tokens.** Extract semantic surfaces, geometry, icon metrics and motion. Capture dark, light and high contrast.
+1. **D06 Tokens.** Share a single canvas across the shell and composer. Extract semantic surfaces, geometry, icon metrics and motion. Capture dark, light and high contrast.
 2. **D07 Navigation.** Project tree, chat search and native title-bar hit testing. Prove collapse and keyboard focus restore.
 3. **D08 Inspector.** Route by object and revision. Resize around a known turn without a scroll jump.
 4. **D09 Composer.** Multiline, IME, clipboard and one primary action. No paste or composition event submits a turn.

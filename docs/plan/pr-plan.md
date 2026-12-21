@@ -1,8 +1,10 @@
 # Pull request plan
 
+[Visual acceptance by delivery and sheet family](design-review.md)
+
 [Roadmap](../roadmap.md) · [Acceptance checks](delivery.md) · [Review workflow](verification.md)
 
-Use this queue to pick a change. Use the matching D number in the delivery plan to determine when it is done. GitHub assigns PR numbers independently. [#25](https://github.com/Khubaib7-del/Prime-Agent-Desktop/pull/25) is the baseline feature merge, [#26](https://github.com/Khubaib7-del/Prime-Agent-Desktop/pull/26) covers the plan and [#27](https://github.com/Khubaib7-del/Prime-Agent-Desktop/pull/27) covers D01. Verify their current states before opening a branch. D02 is the next proposed implementation after D01.
+Use this queue to pick a change. Use the matching D number in the delivery plan to determine when it is done. GitHub assigns PR numbers independently. [#25](https://github.com/Khubaib7-del/Prime-Agent-Desktop/pull/25) is the baseline feature merge, [#26](https://github.com/Khubaib7-del/Prime-Agent-Desktop/pull/26) covers the plan and [#27](https://github.com/Khubaib7-del/Prime-Agent-Desktop/pull/27) covers D01. PRs #26 and #27 merged. [#28](https://github.com/Khubaib7-del/Prime-Agent-Desktop/pull/28) delivered D02. Next is D03a, provisionally #29.
 
 ## Operating rules
 
@@ -12,9 +14,13 @@ Use this queue to pick a change. Use the matching D number in the delivery plan 
 - If a row needs multiple reviews, suffix the ID with a, b and so on. Record the dependency in each PR. Prefer tests and the correction together. A dependency is complete when all its required parts land.
 - Security, privacy, recovery and accessibility regressions block their affected feature immediately. Recheck after D17 before committing to later work. No phase automatically authorizes a release or external action.
 
-## First implementation contract after D01
+## Next implementation contract
 
-D02 should change startup selection and preference persistence only. Read src/shell.rs, src/prefs.rs and src/session.rs. First demonstrate a saved eligible key being replaced by an empty selection. Test valid selection, explicit New, archived or missing key, corrupt sibling, first launch and replay. Prove ten launches do not send a prompt or grow saved history. Preserve the existing scroll tests. Defer new draft storage to D03 and replay routing to D04. Reverting D02 must leave existing histories readable.
+D03a (#29) has two independently reversible commits. First reproduce the display defect in [conversation.rs](../../src/conversation.rs) and the expanded view in [shell.rs](../../src/shell.rs). The current classifier accepts strings lacking the legacy `#1.0.` marker as readable. Synthetic `rt1.` envelopes must never appear as prose, even when split across events. Prefer typed, explicitly displayable summaries. Hide unknown thought data and preserve provider-owned continuation state. Test live, mixed, empty, malformed, replayed and reopened turns, including copy and accessibility paths. Ordinary answer text and code remain intact.
+
+Recover unsent text, selection and caret by workspace and conversation, including explicit New without creating transcript entries. Atomically persist revisions, reject older writers and clear only the submitted revision after acceptance. Test Unicode, forced exit, two windows, switch and return, rejected sends and ten relaunches. Never dispatch on restore. Keep viewport recovery in D03b (#30).
+
+See [interaction acceptance](interaction.md#desktop-acceptance-by-proposed-pr) for the numbered split and later follow-ups.
 
 ## Queue
 
@@ -25,7 +31,7 @@ D02 should change startup selection and preference persistence only. Read src/sh
 |---|---|---|---|---|
 |D01|`fix/gpui-scroll-reentrancy`|Base|Defer transcript measurement|Scroll callback, coalescing and stale view guards|
 |D02|`fix/restore-selection`|D01|Restore the last eligible session|Startup selector and preferences only|
-|D03|`fix/draft-recovery`|D02|Recover draft and viewport|Atomic save, caret and stable anchor|
+|D03|`fix/draft-recovery`|D02|Recover drafts and viewport, guard thought display|D03a draft and display safety, D03b stable anchor|
 |D04|`fix/replay-identity`|D02|Isolate live updates from replay|ACP adapter and reducer|
 |D05|`fix/control-receipts`|D03, D04|Acknowledge queue and steering|Control intents and delivery receipts|
 
