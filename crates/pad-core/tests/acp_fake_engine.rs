@@ -135,11 +135,13 @@ fn lifecycle_new_prompt_close() {
     let (handle, rx) = SessionHandle::start_with_options(dir.clone(), None, Vec::new(), opts).unwrap();
     let ready = recv_until(&rx, Duration::from_secs(5), |e| matches!(e, AcpEvent::SessionReady { .. }));
     assert!(matches!(ready[0], AcpEvent::Connected { .. }));
+    assert!(!ready.iter().any(|e| matches!(e, AcpEvent::PromptAccepted)));
     assert!(handle.prompt(vec![json!({"type": "text", "text": "Hi"})]));
 
     let turn = recv_until(&rx, Duration::from_secs(5), |e| {
         matches!(e, AcpEvent::TurnEnded { stop_reason: StopReason::EndTurn })
     });
+    assert!(turn.iter().any(|e| matches!(e, AcpEvent::PromptAccepted)));
     assert!(turn.iter().any(|e| matches!(e, AcpEvent::Text { text, .. } if text == "Hello")));
 
     let t0 = Instant::now();

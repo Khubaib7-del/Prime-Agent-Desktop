@@ -147,6 +147,8 @@ pub struct Tool {
 #[derive(Serialize, Deserialize, Default)]
 pub struct Thought {
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
     #[serde(default)]
     pub expanded: bool,
     #[serde(default)]
@@ -158,41 +160,216 @@ pub struct Thought {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ThoughtDisplay {
     Empty,
-    EncryptedOnly,
+    HiddenOpaque,
     Readable(String),
 }
 
-/// Separates readable Markdown reasoning from encrypted `#1.0.<base64>` reasoning blocks.
-pub fn classify_thought(text: &str) -> ThoughtDisplay {
+/// Safe UI/accessibility view model for a `Step::Thought` row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThoughtRowPresentation {
+    pub label: String,
+    pub accessible_name: String,
+    pub expandable: bool,
+    pub expanded_markdown: Option<String>,
+}
+
+fn is_opaque_prefix_fragment(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "#" | "#1" | "#1." | "#1.0" | "#1.0." | "r" | "rt" | "rt1" | "rt1."
+    )
+}
+
+fn contains_opaque_json_marker(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("#1.0.")
+        || lower.contains("rt1.")
+        || lower.contains("redacted_thinking")
+        || lower.contains("encrypted_content")
+        || lower.contains("encrypted_reasoning")
+        || lower.contains("thought_signature")
+        || lower.contains("\"ciphertext\"")
+}
+
+fn is_b64url_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_')
+}
+
+fn strip_token_punctuation(token: &str) -> &str {
+    token.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';'))
+}
+
+fn is_opaque_token(raw: &str) -> bool {
+    let token = strip_token_punctuation(raw);
+    if token.is_empty() {
+        return false;
+    }
+    let lower = token.to_ascii_lowercase();
+    if lower.contains("#1.0.")
+        || lower.contains("rt1.")
+        || matches!(lower.as_str(), "#1" | "#1." | "#1.0" | "rt1")
+    {
+        return true;
+    }
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return false;
+    }
+    // Fernet or encrypted reasoning handle tokens.
+    if (token.starts_with("gAAAAA") && token.len() >= 18)
+        || (token.starts_with("rs_") && token.len() >= 15 && token[3..].bytes().all(is_b64url_byte))
+    {
+        return true;
+    }
+    // JWT/JWE-style multi-segment base64url blobs.
+    if token.len() >= 24 && token.contains('.') {
+        let long_segs = token
+            .split('.')
+            .filter(|seg| seg.len() >= 8 && seg.bytes().all(is_b64url_byte))
+            .count();
+        if long_segs >= 2 {
+            return true;
+        }
+    }
+    // Long pure hex blobs (>= 32 chars).
+    if token.len() >= 32 && token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return true;
+    }
+    // Long whitespace-free base64/base64url blobs (>= 40 chars, skipping simple lowercase paths).
+    if token.len() >= 40 && token.bytes().all(is_b64url_byte) {
+        let has_upper = token.bytes().any(|b| b.is_ascii_uppercase());
+        let has_digit = token.bytes().any(|b| b.is_ascii_digit());
+        let has_b64_sym = token.bytes().any(|b| matches!(b, b'+' | b'/' | b'='));
+        if (has_upper && has_digit) || has_b64_sym {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_probably_b64_continuation(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.len() >= 8 && !trimmed.contains(char::is_whitespace) && trimmed.bytes().all(|b| is_b64url_byte(b) || b == b'.')
+}
+
+fn has_safe_prose_word(text: &str) -> bool {
+    text.split(|c: char| !c.is_alphabetic())
+        .any(|w| w.chars().count() >= 2)
+}
+
+/// Fail-closed classifier separating explicitly safe readable reasoning summaries from
+/// legacy `#1.0.`, synthetic `rt1.`, fragmented prefixes, JSON envelopes, and opaque blobs.
+pub fn classify_thought_streaming(text: &str, live: bool) -> ThoughtDisplay {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return ThoughtDisplay::Empty;
     }
-    if !trimmed.contains("#1.0.") {
-        return ThoughtDisplay::Readable(trimmed.to_owned());
+    if is_opaque_prefix_fragment(trimmed) {
+        return ThoughtDisplay::HiddenOpaque;
     }
-    let mut stripped = String::with_capacity(trimmed.len());
-    let mut rest = trimmed;
-    let mut saw_encrypted = false;
-    while let Some(idx) = rest.find("#1.0.") {
-        stripped.push_str(&rest[..idx]);
-        let after = &rest[idx + "#1.0.".len()..];
-        let b64_len = after
-            .bytes()
-            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
-            .count();
-        if b64_len >= 12 {
-            saw_encrypted = true;
-            rest = &after[b64_len..];
+    // Whole-payload JSON envelope containing reasoning/opaque markers.
+    if (trimmed.starts_with('{') || trimmed.starts_with('[')) && contains_opaque_json_marker(trimmed) {
+        return ThoughtDisplay::HiddenOpaque;
+    }
+
+    // First pass: drop entire fenced code blocks that carry opaque envelopes or markers so
+    // no stray code fences or copyable opaque payloads ever reach thought_markdown.
+    let mut after_fences = Vec::<String>::new();
+    let mut fence_buf = Vec::<String>::new();
+    let mut in_fence = false;
+    let mut saw_opaque = false;
+    for line in trimmed.lines() {
+        let lt = line.trim_start();
+        if lt.starts_with("```") {
+            if !in_fence {
+                in_fence = true;
+                fence_buf.clear();
+                fence_buf.push(line.to_owned());
+            } else {
+                fence_buf.push(line.to_owned());
+                in_fence = false;
+                let block = fence_buf.join("\n");
+                let opaque_block = contains_opaque_json_marker(&block)
+                    || block.split_whitespace().any(is_opaque_token);
+                if opaque_block {
+                    saw_opaque = true;
+                } else {
+                    after_fences.extend(fence_buf.drain(..));
+                }
+                fence_buf.clear();
+            }
+        } else if in_fence {
+            fence_buf.push(line.to_owned());
         } else {
-            stripped.push_str("#1.0.");
-            rest = after;
+            after_fences.push(line.to_owned());
         }
     }
-    stripped.push_str(rest);
+    if in_fence {
+        let block = fence_buf.join("\n");
+        if contains_opaque_json_marker(&block) || block.split_whitespace().any(is_opaque_token) {
+            saw_opaque = true;
+        } else {
+            after_fences.extend(fence_buf);
+        }
+    }
+
+    // Second pass: drop opaque JSON lines, envelope tokens, and immediate continuation lines.
+    let mut cleaned_lines = Vec::<String>::new();
+    let mut drop_next_continuation = false;
+    for line in after_fences {
+        let lt = line.trim();
+        if lt.is_empty() {
+            drop_next_continuation = false;
+            cleaned_lines.push(String::new());
+            continue;
+        }
+        if drop_next_continuation && is_probably_b64_continuation(lt) {
+            saw_opaque = true;
+            drop_next_continuation = true;
+            continue;
+        }
+        drop_next_continuation = false;
+        if (lt.starts_with('{') || lt.starts_with('[')) && contains_opaque_json_marker(lt) {
+            saw_opaque = true;
+            continue;
+        }
+        let lower_lt = lt.to_ascii_lowercase();
+        let line_ends_with_marker = lower_lt.ends_with("#1.0.") || lower_lt.ends_with("rt1.");
+        let mut kept_tokens = Vec::new();
+        let mut line_had_opaque = false;
+        for tok in lt.split_whitespace() {
+            if is_opaque_token(tok) {
+                saw_opaque = true;
+                line_had_opaque = true;
+            } else {
+                kept_tokens.push(tok);
+            }
+        }
+        if line_ends_with_marker && line_had_opaque {
+            drop_next_continuation = true;
+        }
+        if !kept_tokens.is_empty() {
+            cleaned_lines.push(kept_tokens.join(" "));
+        } else if line_had_opaque {
+            cleaned_lines.push(String::new());
+        }
+    }
+
+    // Third pass: if live streaming ends on a bare fragment like "r" / "rt" / "#", suppress it
+    // from the displayable tail while keeping any preceding safe line.
+    if live
+        && let Some(last) = cleaned_lines.last_mut()
+    {
+        let lt = last.trim();
+        if is_opaque_prefix_fragment(lt) {
+            saw_opaque = true;
+            last.clear();
+        }
+    }
+
     let mut cleaned = String::new();
     let mut blank_run = 0usize;
-    for line in stripped.lines() {
+    for line in cleaned_lines {
         if line.trim().is_empty() {
             if !cleaned.is_empty() {
                 blank_run += 1;
@@ -205,14 +382,59 @@ pub fn classify_thought(text: &str) -> ThoughtDisplay {
             cleaned.push_str(line.trim_end());
         }
     }
-    if cleaned.is_empty() {
-        if saw_encrypted {
-            ThoughtDisplay::EncryptedOnly
+
+    if cleaned.is_empty() || !has_safe_prose_word(&cleaned) {
+        if saw_opaque || !trimmed.is_empty() {
+            ThoughtDisplay::HiddenOpaque
         } else {
             ThoughtDisplay::Empty
         }
     } else {
         ThoughtDisplay::Readable(cleaned)
+    }
+}
+
+/// Separates readable Markdown reasoning summaries from opaque/encrypted payloads.
+pub fn classify_thought(text: &str) -> ThoughtDisplay {
+    classify_thought_streaming(text, false)
+}
+
+/// Returns the displayable classification for a `Thought`, preferring an explicitly provided
+/// safe `summary` when present and never exposing unvalidated opaque content.
+pub fn thought_display(thought: &Thought, live: bool) -> ThoughtDisplay {
+    if let Some(summary) = thought.summary.as_deref() {
+        match classify_thought_streaming(summary, false) {
+            ThoughtDisplay::Readable(safe) => return ThoughtDisplay::Readable(safe),
+            ThoughtDisplay::HiddenOpaque => return ThoughtDisplay::HiddenOpaque,
+            ThoughtDisplay::Empty => {}
+        }
+    }
+    classify_thought_streaming(&thought.text, live)
+}
+
+/// Pure UI/accessibility model for rendering a `Step::Thought` row without leaking opaque text
+/// or showing dead expanders (including legacy histories saved with `expanded: true`).
+pub fn thought_row_presentation(thought: &Thought, live: bool) -> ThoughtRowPresentation {
+    let thinking = live && thought.seconds.is_none();
+    let label = match thought.seconds {
+        Some(s) => format!("Thought for {s}s"),
+        None if thinking => "Thinking".into(),
+        None => "Thought".into(),
+    };
+    let accessible_name = label.clone();
+    match thought_display(thought, thinking) {
+        ThoughtDisplay::Readable(md) => ThoughtRowPresentation {
+            label,
+            accessible_name,
+            expandable: true,
+            expanded_markdown: thought.expanded.then_some(md),
+        },
+        ThoughtDisplay::HiddenOpaque | ThoughtDisplay::Empty => ThoughtRowPresentation {
+            label,
+            accessible_name,
+            expandable: false,
+            expanded_markdown: None,
+        },
     }
 }
 
@@ -1110,7 +1332,7 @@ mod tests {
         assert_eq!(classify_thought("   \n "), ThoughtDisplay::Empty);
         assert_eq!(
             classify_thought("#1.0.QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=="),
-            ThoughtDisplay::EncryptedOnly
+            ThoughtDisplay::HiddenOpaque
         );
         assert_eq!(
             classify_thought("## Checking files\n#1.0.QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo==\nLooks good."),
@@ -1136,5 +1358,173 @@ mod tests {
         assert_eq!(tool.stderr, "error[E0425]: missing");
         assert_eq!(tool.exit_code, Some(101));
         assert_eq!(tool_row_label(tool), "cargo check");
+    }
+
+    #[test]
+    fn opaque_thinking_safety_covers_envelopes_fragments_mixed_replay_and_preservation() {
+        // rt1. single- and multi-segment envelopes are hidden.
+        for payload in [
+            "rt1.eyJhbGciOiJkaXIifQ.QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo.sig123456",
+            "rt1.QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo==",
+            "  \n RT1.eyJ0eXAiOiJKV1QifQ.payload \n ",
+            "#1.0.QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo.c2Vjb25kX3NlZ21lbnQ=",
+            "gAAAAA_SUPER_LONG_FERNET_TOKEN_1234567890",
+            "rs_0123456789abcdef0123456789",
+            "0123456789abcdef0123456789abcdef01234567",
+            "```\nrt1.eyJhbGciOiJkaXIifQ.SECRET\n```",
+            r#"{"type":"redacted_thinking","data":"rt1.abc123"}"#,
+            r#"{"encrypted_content":"QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo="}"#,
+            "rt1.",
+            "rt1.???",
+            "#1.0.",
+            "#1.0.abc",
+            "#1.0.\nQUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo==",
+        ] {
+            assert_eq!(
+                classify_thought(payload),
+                ThoughtDisplay::HiddenOpaque,
+                "expected HiddenOpaque for {payload:?}"
+            );
+        }
+
+        // Mixed readable summary + rt1. + #1.0. keeps only safe summary with zero envelope bytes.
+        let mixed = classify_thought(
+            "Checking cache locks.\nrt1.eyJ0eXAiOiJKV1QifQ.SECRET\n#1.0.QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo==\nRunning tests.",
+        );
+        assert_eq!(
+            mixed,
+            ThoughtDisplay::Readable("Checking cache locks.\n\nRunning tests.".into())
+        );
+
+        // Fragmented streaming prefixes never expose partial envelope bytes.
+        let mut acc = String::new();
+        for chunk in ["r", "t", "1", ".", "eyJhbGciOiJkaXIifQ", ".sig"] {
+            acc.push_str(chunk);
+            assert!(
+                !matches!(classify_thought_streaming(&acc, true), ThoughtDisplay::Readable(_)),
+                "fragmented rt1. leaked {acc:?}"
+            );
+        }
+        let mut acc_legacy = String::new();
+        for chunk in ["#", "1", ".", "0", ".", "QUJD", "REVGR0hJSktM"] {
+            acc_legacy.push_str(chunk);
+            assert!(
+                !matches!(classify_thought_streaming(&acc_legacy, true), ThoughtDisplay::Readable(_)),
+                "fragmented #1.0. leaked {acc_legacy:?}"
+            );
+        }
+
+        // Reopened legacy JSON with expanded: true stays non-expandable with no body or secret label.
+        let legacy: Thought = serde_json::from_value(json!({
+            "text": "rt1.SECRET_PAYLOAD_987",
+            "expanded": true,
+            "seconds": 3
+        }))
+        .unwrap();
+        let pres = thought_row_presentation(&legacy, false);
+        assert_eq!(pres.label, "Thought for 3s");
+        assert_eq!(pres.accessible_name, "Thought for 3s");
+        assert!(!pres.expandable);
+        assert_eq!(pres.expanded_markdown, None);
+
+        // Explicitly safe typed summary works when valid, ignored when unsafe.
+        let with_safe_summary = Thought {
+            text: "rt1.SECRET".into(),
+            summary: Some("Surveyed callers".into()),
+            expanded: true,
+            seconds: Some(2),
+            started_at: None,
+        };
+        let safe_pres = thought_row_presentation(&with_safe_summary, false);
+        assert!(safe_pres.expandable);
+        assert_eq!(safe_pres.expanded_markdown.as_deref(), Some("Surveyed callers"));
+
+        // Replay + edit prior_steps preserve hidden state.
+        let mut conv = Conversation::default();
+        conv.apply_replay(AcpEvent::UserChunk {
+            message_id: None,
+            text: "Q".into(),
+        });
+        conv.apply_replay(AcpEvent::Thought {
+            message_id: None,
+            text: "rt1.REPLAY_SECRET".into(),
+        });
+        conv.apply_replay(AcpEvent::Text {
+            message_id: None,
+            text: "Normal answer with `rt1.example` and `#1.0.example`.".into(),
+        });
+        // Copy / export markdown excludes thought payloads while preserving answer text.
+        let exported = crate::threads::transcript_markdown("Opaque test", &conv.turns);
+        assert!(exported.contains("Normal answer with `rt1.example` and `#1.0.example`."));
+        assert!(!exported.contains("REPLAY_SECRET"));
+        assert!(!exported.contains("rt1.REPLAY_SECRET"));
+
+        conv.begin_edit_turn(0, "Q2".into(), false);
+        let Step::Thought(prior_thought) = &conv.turns[0].prior_steps[0] else {
+            panic!("expected prior thought");
+        };
+        assert!(!thought_row_presentation(prior_thought, false).expandable);
+
+        // Ordinary Step::Text answer & code blocks are never altered by thought safety.
+        assert!(matches!(
+            &conv.turns[0].prior_steps[1],
+            Step::Text(ans) if ans.text == "Normal answer with `rt1.example` and `#1.0.example`."
+        ));
+
+        // Legitimate human-readable summaries remain readable.
+        assert_eq!(
+            classify_thought("Read Cache::get first, then fix the lock order and run the tests."),
+            ThoughtDisplay::Readable(
+                "Read Cache::get first, then fix the lock order and run the tests.".into()
+            )
+        );
+    }
+
+    #[test]
+    fn repro_opaque_thinking_leaks_currently_fail() {
+        // rt1. single- and multi-segment envelopes must not classify as Readable.
+        assert_ne!(
+            classify_thought("rt1.eyJhbGciOiJkaXIifQ.QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo.sig123456"),
+            ThoughtDisplay::Readable("rt1.eyJhbGciOiJkaXIifQ.QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo.sig123456".into())
+        );
+        // Dotted legacy #1.0.<p1>.<p2> must not leak trailing segment.
+        assert!(
+            !matches!(
+                classify_thought("#1.0.QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo.c2Vjb25kX3NlZ21lbnQ="),
+                ThoughtDisplay::Readable(ref s) if s.contains("c2Vjb25kX3NlZ21lbnQ")
+            ),
+            "legacy dotted envelope leaked second segment"
+        );
+        // Fragmented streaming prefixes must never expose partial markers.
+        let mut acc = String::new();
+        for chunk in ["r", "t", "1", ".", "eyJhbGciOiJkaXIifQ", ".sig"] {
+            acc.push_str(chunk);
+            assert!(
+                !matches!(classify_thought(&acc), ThoughtDisplay::Readable(_)),
+                "fragmented rt1. leaked intermediate chunk: {acc:?}"
+            );
+        }
+        let mut acc_legacy = String::new();
+        for chunk in ["#", "1", ".", "0", ".", "QUJD", "REVGR0hJSktM"] {
+            acc_legacy.push_str(chunk);
+            assert!(
+                !matches!(classify_thought(&acc_legacy), ThoughtDisplay::Readable(_)),
+                "fragmented #1.0. leaked intermediate chunk: {acc_legacy:?}"
+            );
+        }
+        // Malformed/truncated envelopes must not leak.
+        for bad in [
+            "rt1.",
+            "rt1.???",
+            "#1.0.",
+            "#1.0.abc",
+            "#1.0.\nQUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo==",
+            r#"{"type":"redacted_thinking","data":"rt1.abc123"}"#,
+        ] {
+            assert!(
+                !matches!(classify_thought(bad), ThoughtDisplay::Readable(_)),
+                "malformed/structured opaque payload leaked: {bad:?}"
+            );
+        }
     }
 }

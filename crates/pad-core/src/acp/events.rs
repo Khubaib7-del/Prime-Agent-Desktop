@@ -2,6 +2,8 @@
 //! Every variant maps to a real ACP frame or measured transport recovery state; nothing here
 //! fabricates agent activity, diffs, or token counts.
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -133,7 +135,7 @@ impl From<crate::agent::ToolPatch> for ToolPatch {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum AcpEvent {
     Connected {
         agent: AgentInfo,
@@ -168,6 +170,7 @@ pub enum AcpEvent {
     Compaction(context_info::Compaction),
     Usage(context_info::Usage),
     PermissionRequest(approval::Approval),
+    PromptAccepted,
     SteerAccepted {
         message_id: String,
     },
@@ -198,6 +201,102 @@ pub enum AcpEvent {
         message: String,
         stderr_tail: Option<String>,
     },
+}
+
+impl fmt::Debug for AcpEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Connected { agent, caps } => f
+                .debug_struct("Connected")
+                .field("agent", agent)
+                .field("caps", caps)
+                .finish(),
+            Self::SessionReady {
+                session_id,
+                config,
+                replaying,
+            } => f
+                .debug_struct("SessionReady")
+                .field("session_id", session_id)
+                .field("config", config)
+                .field("replaying", replaying)
+                .finish(),
+            Self::ReplayDone => f.write_str("ReplayDone"),
+            Self::UserChunk { message_id, text } => f
+                .debug_struct("UserChunk")
+                .field("message_id", message_id)
+                .field("text", text)
+                .finish(),
+            Self::Thought { message_id, text } => f
+                .debug_struct("Thought")
+                .field("message_id", message_id)
+                .field("text", &format!("<redacted: {} bytes>", text.len()))
+                .finish(),
+            Self::Text { message_id, text } => f
+                .debug_struct("Text")
+                .field("message_id", message_id)
+                .field("text", text)
+                .finish(),
+            Self::Tool(patch) => f.debug_tuple("Tool").field(patch).finish(),
+            Self::Plan(items) => f.debug_tuple("Plan").field(items).finish(),
+            Self::Config(options) => f.debug_tuple("Config").field(options).finish(),
+            Self::ConfigError { config_id, message } => f
+                .debug_struct("ConfigError")
+                .field("config_id", config_id)
+                .field("message", message)
+                .finish(),
+            Self::Subagents(items) => f.debug_tuple("Subagents").field(items).finish(),
+            Self::Compaction(c) => f.debug_tuple("Compaction").field(c).finish(),
+            Self::Usage(u) => f.debug_tuple("Usage").field(u).finish(),
+            Self::PermissionRequest(a) => f.debug_tuple("PermissionRequest").field(a).finish(),
+            Self::PromptAccepted => f.write_str("PromptAccepted"),
+            Self::SteerAccepted { message_id } => f
+                .debug_struct("SteerAccepted")
+                .field("message_id", message_id)
+                .finish(),
+            Self::SteerPromptRequired { message_id, text } => f
+                .debug_struct("SteerPromptRequired")
+                .field("message_id", message_id)
+                .field("text", text)
+                .finish(),
+            Self::SteerRejected { message_id, reason } => f
+                .debug_struct("SteerRejected")
+                .field("message_id", message_id)
+                .field("reason", reason)
+                .finish(),
+            Self::Paused => f.write_str("Paused"),
+            Self::Resumed => f.write_str("Resumed"),
+            Self::Reconnecting {
+                attempt,
+                max_attempts,
+                retry_in_ms,
+                reason,
+            } => f
+                .debug_struct("Reconnecting")
+                .field("attempt", attempt)
+                .field("max_attempts", max_attempts)
+                .field("retry_in_ms", retry_in_ms)
+                .field("reason", reason)
+                .finish(),
+            Self::Reconnected => f.write_str("Reconnected"),
+            Self::TurnEnded { stop_reason } => f
+                .debug_struct("TurnEnded")
+                .field("stop_reason", stop_reason)
+                .finish(),
+            Self::TurnFailed { message } => f
+                .debug_struct("TurnFailed")
+                .field("message", message)
+                .finish(),
+            Self::Disconnected {
+                message,
+                stderr_tail,
+            } => f
+                .debug_struct("Disconnected")
+                .field("message", message)
+                .field("stderr_tail", stderr_tail)
+                .finish(),
+        }
+    }
 }
 
 /// Coalesces consecutive `Text` chunks (with matching optional `message_id`) and consecutive
@@ -270,5 +369,18 @@ mod tests {
                 stop_reason: StopReason::EndTurn
             }
         ));
+    }
+
+    #[test]
+    fn thought_debug_redacts_payload() {
+        let ev = AcpEvent::Thought {
+            message_id: Some("m1".into()),
+            text: "rt1.SECRET_PAYLOAD_SHOULD_NOT_APPEAR".into(),
+        };
+        let dbg = format!("{ev:?}");
+        assert!(
+            !dbg.contains("SECRET_PAYLOAD_SHOULD_NOT_APPEAR"),
+            "AcpEvent::Thought Debug leaked payload: {dbg}"
+        );
     }
 }

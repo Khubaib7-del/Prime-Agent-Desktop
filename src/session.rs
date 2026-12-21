@@ -1,5 +1,7 @@
 use std::{
-    env, fs, io,
+    env,
+    fs::{self, OpenOptions},
+    io::{self, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
@@ -79,10 +81,9 @@ impl History {
     }
 
     /// True when the session holds user-meaningful state that should survive restarts. Untouched
-    /// empty 0-turn shells never spam disk or the sidebar.
-    pub fn should_persist(&self, turns: &[Turn], draft: &str) -> bool {
+    /// empty 0-turn shells and unsent drafts never create empty session files in `sessions/`.
+    pub fn should_persist(&self, turns: &[Turn], _draft: &str) -> bool {
         !turns.is_empty()
-            || !draft.trim().is_empty()
             || self.meta.title.is_some()
             || self.meta.pinned
             || self.meta.archived
@@ -166,7 +167,8 @@ impl History {
         }
         fs::create_dir_all(dir)?;
         let target = dir.join(format!("{}.json", self.key));
-        let temporary = dir.join(format!("{}.{}.tmp", self.key, std::process::id()));
+        let seq = NEXT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let temporary = dir.join(format!("{}.{}.{seq}.tmp", self.key, std::process::id()));
         let data = serde_json::to_vec(&Stored {
             key: &self.key,
             workspace: &self.workspace,
@@ -182,8 +184,20 @@ impl History {
             project_id: &self.project_id,
             link: &self.link,
         })?;
-        fs::write(&temporary, data)?;
-        fs::rename(temporary, target)
+        let res = (|| -> io::Result<()> {
+            let mut file = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&temporary)?;
+            file.write_all(&data)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&temporary, &target)
+        })();
+        if res.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        res
     }
 }
 
@@ -224,7 +238,7 @@ mod tests {
         assert_ne!(a.key, b.key);
         assert!(!a.should_persist(&[], ""));
         assert!(!a.should_persist(&[], "   \n"));
-        assert!(a.should_persist(&[], "draft note"));
+        assert!(!a.should_persist(&[], "draft note"), "unsent draft must not create an empty 0-turn session");
 
         let mut titled = History::new(PathBuf::from(r"D:\repo"));
         titled.meta.rename("Custom");
