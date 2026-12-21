@@ -2750,8 +2750,8 @@ impl Shell {
             }
             return ok;
         }
-        // Freehand-style pre-turn `tools_gate`: complete the `TurnStart` shadow snapshot BEFORE
-        // sending `session/prompt` so fast initial file writes are always captured cleanly.
+        let read_only = !session.mode.allows_write()
+            || session.permission_mode == PermissionMode::ReadOnly;
         let sid = session.id;
         let conn_gen = session.connection_gen;
         let workspace = session.history.workspace.clone();
@@ -2759,6 +2759,100 @@ impl Shell {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         session.pending_turn_cp = Some((turn_index, rx));
         session.status = None;
+
+        // Read-only modes dispatch immediately (0ms wait) while the TurnStart snapshot runs
+        // in the background so casual queries never block on workspace scanning.
+        if read_only {
+            let ok = session
+                .agent
+                .as_ref()
+                .is_some_and(|agent| agent.prompt(content));
+            if !ok {
+                session.pending_turn_cp = None;
+                self.agent_event(
+                    index,
+                    AcpEvent::Disconnected {
+                        message: "Prime Agent disconnected.".into(),
+                        stderr_tail: None,
+                    },
+                    cx,
+                );
+                return false;
+            }
+            cx.background_executor()
+                .spawn(async move {
+                    let store = ShadowStore::open(workspace);
+                    let cp = store
+                        .snapshot(CheckpointLabel {
+                            session_id,
+                            turn: turn_index as u32,
+                            phase: CpPhase::TurnStart,
+                        })
+                        .ok();
+                    let _ = tx.send(cp);
+                })
+                .detach();
+            return true;
+        }
+
+        // Editing modes give the incremental TurnStart snapshot a short 250ms head start so
+        // fast workspaces preserve pre-turn capture ordering while large workspaces never stall.
+        let dispatched = Rc::new(Cell::new(false));
+        let pending_content = Rc::new(RefCell::new(Some(content)));
+        let dispatch_once = {
+            let dispatched = dispatched.clone();
+            let pending_content = pending_content.clone();
+            move |shell: &mut Shell, cx: &mut Context<Shell>| {
+                if dispatched.get() {
+                    return;
+                }
+                let Some(idx) = shell.index_of(sid) else {
+                    dispatched.set(true);
+                    return;
+                };
+                if shell.sessions[idx].connection_gen != conn_gen
+                    || !shell.sessions[idx].conversation.busy
+                    || shell.sessions[idx].conversation.turns.len() <= turn_index
+                {
+                    dispatched.set(true);
+                    shell.sessions[idx].pending_turn_cp = None;
+                    shell.sessions[idx].pending_send_draft = None;
+                    return;
+                }
+                dispatched.set(true);
+                if shell.sessions[idx].conversation.stopping {
+                    shell.sessions[idx].pending_turn_cp = None;
+                    shell.sessions[idx].pending_send_draft = None;
+                    shell.agent_event(
+                        idx,
+                        AcpEvent::TurnEnded {
+                            stop_reason: StopReason::Cancelled,
+                        },
+                        cx,
+                    );
+                    return;
+                }
+                let Some(content) = pending_content.borrow_mut().take() else {
+                    return;
+                };
+                let ok = shell.sessions[idx]
+                    .agent
+                    .as_ref()
+                    .is_some_and(|agent| agent.prompt(content));
+                if !ok {
+                    shell.sessions[idx].pending_send_draft = None;
+                    shell.agent_event(
+                        idx,
+                        AcpEvent::Disconnected {
+                            message: "Prime Agent disconnected.".into(),
+                            stderr_tail: None,
+                        },
+                        cx,
+                    );
+                }
+            }
+        };
+        let dispatch_on_cp = dispatch_once.clone();
         cx.spawn(async move |shell, cx| {
             let cp = cx
                 .background_executor()
@@ -2775,44 +2869,16 @@ impl Shell {
                 .await;
             let _ = tx.send(cp);
             let _ = shell.update(cx, |shell, cx| {
-                let Some(idx) = shell.index_of(sid) else {
-                    return;
-                };
-                if shell.sessions[idx].connection_gen != conn_gen
-                    || !shell.sessions[idx].conversation.busy
-                    || shell.sessions[idx].conversation.turns.len() <= turn_index
-                {
-                    shell.sessions[idx].pending_turn_cp = None;
-                    shell.sessions[idx].pending_send_draft = None;
-                    return;
-                }
-                if shell.sessions[idx].conversation.stopping {
-                    shell.sessions[idx].pending_turn_cp = None;
-                    shell.sessions[idx].pending_send_draft = None;
-                    shell.agent_event(
-                        idx,
-                        AcpEvent::TurnEnded {
-                            stop_reason: StopReason::Cancelled,
-                        },
-                        cx,
-                    );
-                    return;
-                }
-                let ok = shell.sessions[idx]
-                    .agent
-                    .as_ref()
-                    .is_some_and(|agent| agent.prompt(content));
-                if !ok {
-                    shell.sessions[idx].pending_send_draft = None;
-                    shell.agent_event(
-                        idx,
-                        AcpEvent::Disconnected {
-                            message: "Prime Agent disconnected.".into(),
-                            stderr_tail: None,
-                        },
-                        cx,
-                    );
-                }
+                dispatch_on_cp(shell, cx);
+            });
+        })
+        .detach();
+        cx.spawn(async move |shell, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(250))
+                .await;
+            let _ = shell.update(cx, |shell, cx| {
+                dispatch_once(shell, cx);
             });
         })
         .detach();
