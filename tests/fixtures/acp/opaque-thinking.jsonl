@@ -1,0 +1,7 @@
+// prompt: Verify opaque thinking envelopes remain hidden while normal code stays intact
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"opaque-fixture-1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"r"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"opaque-fixture-1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"t1.eyJhbGciOiJkaXIifQ."}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"opaque-fixture-1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"SYNTHETIC_OPAQUE_SECRET_PAYLOAD.sig123456"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"opaque-fixture-1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"\n#1.0.QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo.c2Vjb25k"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"opaque-fixture-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Answer preserved normally.\n\n```text\nrt1.example.literal\n#1.0.example.literal\n```\n"}}}}
+{"jsonrpc":"2.0","id":1,"result":{"stopReason":"end_turn"}}

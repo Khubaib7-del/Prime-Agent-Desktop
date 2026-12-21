@@ -1241,6 +1241,8 @@ fn sanitize_stderr_line(line: &str) -> String {
             || lower.contains("api_key=")
             || lower.contains("token=")
             || lower.contains("secret=")
+            || lower.contains("#1.0.")
+            || lower.contains("rt1.")
         {
             out.push_str("[redacted]");
         } else {
@@ -1658,5 +1660,17 @@ mod tests {
         let events: Vec<Event> = fixture_frames(&models).iter().flat_map(replay_events).collect();
         assert!(matches!(events.first(), Some(Event::Config(options)) if options.len() == 2));
         assert!(matches!(events.last(), Some(Event::Finished(reason)) if reason == "end_turn"));
+    }
+
+    #[test]
+    fn sanitize_stderr_redacts_opaque_thought_envelopes() {
+        let line = "debug rt1.eyJhbGciOiJkaXIifQ.SECRET_BODY and #1.0.QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo== ok";
+        let safe = sanitize_stderr_line(line);
+        assert!(!safe.contains("SECRET_BODY"), "rt1. leaked in stderr: {safe}");
+        assert!(
+            !safe.contains("QUJDREVGR0hJSktM"),
+            "#1.0. leaked in stderr: {safe}"
+        );
+        assert!(safe.contains("[redacted]"));
     }
 }

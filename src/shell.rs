@@ -46,8 +46,8 @@ use crate::{
     config::{Pickers, split_provider},
     context_info::{self, Ledger},
     conversation::{
-        Conversation, Step, ThoughtDisplay, Tool, TurnChangesRecord, classify_thought, groups,
-        summary, tool_error_summary,
+        Conversation, Step, Tool, TurnChangesRecord, groups,
+        summary, thought_row_presentation, tool_error_summary,
     },
     input::{PopupKey, PromptEvent, PromptInput},
     flight::{Flight, Pose},
@@ -10096,14 +10096,10 @@ impl Shell {
         let is_prior = id_prefix == "prior";
         match step {
             Step::Thought(thought) => {
-                let thinking = live && thought.seconds.is_none();
-                let classified = classify_thought(&thought.text);
-                let encrypted_only = matches!(classified, ThoughtDisplay::EncryptedOnly);
-                let label = match thought.seconds {
-                    Some(s) => format!("Thought for {s}s"),
-                    None if thinking => "Thinking".into(),
-                    None => "Thought".into(),
-                };
+                let pres = thought_row_presentation(thought, live);
+                let expandable = pres.expandable;
+                let expanded_markdown = pres.expanded_markdown;
+                let label = pres.label;
                 div()
                     .flex()
                     .flex_col()
@@ -10116,33 +10112,19 @@ impl Shell {
                             .gap(px(8.))
                             .text_size(px(text::UI))
                             .text_color(p.muted)
-                            .when(!encrypted_only, |row| row.hover(|r| r.text_color(p.fg)).cursor_pointer())
+                            .when(expandable, |row| row.hover(|r| r.text_color(p.fg)).cursor_pointer())
                             .child(icon("brain", 15., p.subtle))
                             .child(label)
-                            .when(encrypted_only, |row| {
-                                row.child(
-                                    div()
-                                        .px(px(6.))
-                                        .py(px(1.))
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(4.))
-                                        .rounded(px(radius::CHIP))
-                                        .bg(p.raised)
-                                        .text_size(px(11.))
-                                        .text_color(p.subtle)
-                                        .child(icon("lock", 11., p.subtle))
-                                        .child("Encrypted"),
-                                )
-                            })
-                            .when(!encrypted_only && matches!(classified, ThoughtDisplay::Readable(_)), |row| {
+                            .when(expandable, |row| {
                                 row.child(icon(if thought.expanded { "chevron-down" } else { "chevron-right" }, 13., p.subtle))
                                     .on_click(self.on(move |shell, _: &ClickEvent, _, cx| {
                                         let session = &mut shell.sessions[shell.active];
                                         session.list.pause_following_tail();
                                         if let Some(t_obj) = session.conversation.turns.get_mut(turn) {
                                             let list = if is_prior { &mut t_obj.prior_steps } else { &mut t_obj.steps };
-                                            if let Some(Step::Thought(t)) = list.get_mut(index) {
+                                            if let Some(Step::Thought(t)) = list.get_mut(index)
+                                                && thought_row_presentation(t, live).expandable
+                                            {
                                                 t.expanded = !t.expanded;
                                             }
                                         }
@@ -10151,8 +10133,8 @@ impl Shell {
                                     }))
                             }),
                     )
-                    .when(thought.expanded, |c| match classified {
-                        ThoughtDisplay::Readable(md) => c.child(
+                    .when_some(expanded_markdown, |c, md| {
+                        c.child(
                             div()
                                 .ml(px(7.))
                                 .pl(px(15.))
@@ -10166,20 +10148,7 @@ impl Shell {
                                     &md,
                                     p,
                                 )),
-                        ),
-                        ThoughtDisplay::EncryptedOnly => c.child(
-                            div()
-                                .ml(px(23.))
-                                .py(px(2.))
-                                .flex()
-                                .items_center()
-                                .gap(px(5.))
-                                .text_size(px(text::FOOTNOTE))
-                                .text_color(p.subtle)
-                                .child(icon("lock", 12., p.subtle))
-                                .child("Encrypted reasoning summary hidden by model provider."),
-                        ),
-                        ThoughtDisplay::Empty => c,
+                        )
                     })
                     .into_any_element()
             }
