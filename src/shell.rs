@@ -21,6 +21,9 @@ use gpui::{
 };
 use crate::popover::{Popovers, Triggers};
 use pad_core::draft_store::{DraftStore, DraftTarget, SaveOutcome, normalize_selection};
+use pad_core::viewport_store::{
+    InspectorViewState, ViewportAnchor, ViewportSaveOutcome, ViewportStore,
+};
 use prime_ui_core::{
     AgentState, ClockMs,
     composer::parts::{Trigger, active_token},
@@ -367,10 +370,7 @@ pub struct Shell {
     collapsed_projects: BTreeSet<PathBuf>,
     /// Long activity groups the user unfolded completely.
     full_groups: BTreeSet<(String, usize, usize)>,
-    /// Subagent rows whose trail is open, by (session key, subagent id). With
-    /// `subagents_expand_all` (`PRIME_DESKTOP_OPEN=pane:subagents+expand`) membership means
-    /// folded instead.
-    expanded_subagents: HashSet<(String, String)>,
+    /// Subagent rows whose trail is open when `subagents_expand_all` is false (folded when true).
     subagents_expand_all: bool,
     /// The tool call "Show in transcript" last jumped to: (session key, turn, tool call id).
     focused_tool: Option<(String, usize, String)>,
@@ -409,7 +409,6 @@ pub struct Shell {
     pending_settings_apply: bool,
     gear: Reveal,
     sidebar_scroll: ScrollHandle,
-    context_scroll: ScrollHandle,
     /// The gliding highlights (src/glide.rs): composer `+` menu, model picker, mode/permission menus, sidebar,
     /// context menu and its submenu.
     glide_plus: Glide,
@@ -448,6 +447,8 @@ pub struct Shell {
     projects: ProjectStore,
     /// Atomic, revision-aware persistent draft store (unsent text, caret, selection).
     draft_store: DraftStore,
+    /// Atomic per-conversation reading-position, inspector, and expansion store.
+    viewport_store: ViewportStore,
     /// Stable writer identifier for this window instance (recorded in `DraftRecord`).
     window_writer_id: String,
     /// Session created by a one-launch `PRIME_DESKTOP_NEW=1` override; cleared once the user
@@ -566,6 +567,18 @@ struct Session {
     cp_request: u64,
     /// True while a background Undo/Redo/Revert restore is running.
     cp_busy: bool,
+    /// Last known on-disk `ViewportStore` revision for optimistic concurrency control.
+    viewport_base_revision: u64,
+    /// Subagent row IDs expanded (or folded when `Shell::subagents_expand_all` is true).
+    expanded_subagents: HashSet<String>,
+    /// Per-conversation Context tab scroll handle.
+    context_scroll: ScrollHandle,
+    /// Last selected file path in Review > Working tree so refreshes keep selection.
+    saved_review_file: Option<String>,
+    /// Last validated workspace-relative file preview path, line, and markdown raw flag.
+    saved_preview_rel: Option<String>,
+    saved_preview_line: Option<usize>,
+    saved_preview_raw: bool,
     /// Deleted from the sidebar: hidden, never saved again.
     deleted: bool,
 }
@@ -711,18 +724,32 @@ impl Session {
         mut history: History,
         palette: Palette,
         draft_store: Option<&DraftStore>,
+        viewport_store: Option<&ViewportStore>,
         window_ui: &mut Window,
         cx: &mut Context<Shell>,
     ) -> Self {
+        history.pane.sanitize();
         let turns = std::mem::take(&mut history.turns);
         let sent = turns.iter().map(|turn| turn.prompt.clone()).collect();
         let pickers = history.pickers.clone();
         let ledger = history.ledger.clone();
-        let draft_target = if history.should_persist(&turns, "") {
+        let is_persisted = history.should_persist(&turns, "");
+        let draft_target = if is_persisted {
             DraftTarget::Conversation(history.key.clone())
         } else {
             DraftTarget::NewChat
         };
+        let loaded_viewport = if is_persisted {
+            viewport_store
+                .and_then(|store| store.load(&history.workspace, &history.key).ok().flatten())
+        } else {
+            None
+        };
+        let viewport_base_revision = loaded_viewport.as_ref().map_or(0, |r| r.revision);
+        let initial_inspector = loaded_viewport
+            .as_ref()
+            .map(|r| r.inspector.clone())
+            .unwrap_or_default();
         let (initial_draft, initial_sel, initial_rev, draft_base_revision) =
             if let Some(store) = draft_store
                 && let Ok(Some(rec)) = store.load(&history.workspace, &draft_target)
@@ -760,10 +787,14 @@ impl Session {
             }
         })
         .detach();
+        let initial_files_query = initial_inspector.files_query.clone();
         let files_filter_input = cx.new(|cx| {
             let mut input = ImeInput::new(cx, "Filter files…");
             input.set_bare(true);
             input.set_theme(palette.theme, cx);
+            if !initial_files_query.is_empty() {
+                input.set_text(&initial_files_query, cx);
+            }
             input
         });
         cx.subscribe_in(&files_filter_input, window_ui, move |shell, entity, event: &ImeEvent, _, cx| {
@@ -771,6 +802,7 @@ impl Session {
                 let query = entity.read(cx).text().to_owned();
                 if let Some(idx) = shell.index_of(id) {
                     shell.sessions[idx].files_query = query;
+                    shell.persist_viewport_state(idx, None, cx);
                     cx.notify();
                 }
             }
@@ -800,6 +832,24 @@ impl Session {
             .or_else(|| pickers.permission_mode().map(|o| o.current.as_str()))
             .and_then(PermissionMode::parse)
             .unwrap_or_default();
+        let initial_review_mode = if initial_inspector.review_mode == "turn_changes" {
+            let max_turn = turns.len().saturating_sub(1);
+            ReviewMode::TurnChanges(initial_inspector.selected_turn_cp.unwrap_or(0).min(max_turn))
+        } else {
+            ReviewMode::WorkingTree
+        };
+        let context_scroll = ScrollHandle::new();
+        if initial_inspector.context_scroll_px.is_finite()
+            && initial_inspector.context_scroll_px > 0.0
+        {
+            context_scroll.set_offset(gpui::point(px(0.), px(-initial_inspector.context_scroll_px)));
+        }
+        let expanded_subagents: HashSet<String> =
+            initial_inspector.expanded_subagents.into_iter().collect();
+        let saved_review_file = initial_inspector.selected_review_file;
+        let saved_preview_rel = initial_inspector.preview_rel_path;
+        let saved_preview_line = initial_inspector.preview_line;
+        let saved_preview_raw = initial_inspector.preview_raw;
         Self {
             id,
             history,
@@ -837,7 +887,7 @@ impl Session {
             edit_input,
             pending_edit_submit: None,
             effort_pending: None,
-            files_query: String::new(),
+            files_query: initial_files_query,
             files_filter_input,
             files_scroll: UniformListScrollHandle::new(),
             preview: None,
@@ -870,11 +920,18 @@ impl Session {
             pending_turn_cp: None,
             confirm_undo_turn: None,
             undo_conflicts: None,
-            review_mode: ReviewMode::WorkingTree,
+            review_mode: initial_review_mode,
             cp_selected: None,
             cp_patch: None,
             cp_request: 0,
             cp_busy: false,
+            viewport_base_revision,
+            expanded_subagents,
+            context_scroll,
+            saved_review_file,
+            saved_preview_rel,
+            saved_preview_line,
+            saved_preview_raw,
             deleted: false,
         }
     }
@@ -964,6 +1021,11 @@ impl Shell {
         let draft_store = DraftStore::open_default().unwrap_or_else(|_| {
             DraftStore::new(std::env::temp_dir().join(format!("pad-drafts-{}", std::process::id())))
         });
+        let viewport_store = ViewportStore::open_default().unwrap_or_else(|_| {
+            ViewportStore::new(
+                std::env::temp_dir().join(format!("pad-viewport-{}", std::process::id())),
+            )
+        });
         let window_writer_id = format!("win-{}-{}", std::process::id(), clock::now_ms());
         let mut next_session_id = 1_u64;
         let sessions: Vec<Session> = history
@@ -976,6 +1038,7 @@ impl Shell {
                     h,
                     palette,
                     replay.is_none().then_some(&draft_store),
+                    replay.is_none().then_some(&viewport_store),
                     window,
                     cx,
                 )
@@ -1012,13 +1075,21 @@ impl Shell {
             }
         };
         let explicit_new_session_id = (explicit_new && replay.is_none()).then(|| sessions[active].id);
+        let active_pane = &sessions[active].history.pane;
+        let initial_details_wide = active_pane.wide;
+        let initial_details_open = active_pane.shown && active_pane.active.is_some();
+        let initial_details_width = if initial_details_wide {
+            pane_tabs::wide_width(1280., if sidebar_open { SIDEBAR_WIDTH } else { 0. })
+        } else {
+            pane_tabs::NORMAL_MIN
+        };
         let mut shell = Self {
             weak: cx.weak_entity(),
             focus: cx.focus_handle(),
             palette,
             sidebar: Pane::new(SIDEBAR_WIDTH, sidebar_open),
-            details: Pane::new(pane_tabs::NORMAL_MIN, false),
-            details_wide: false,
+            details: Pane::new(initial_details_width, initial_details_open),
+            details_wide: initial_details_wide,
             pins: Pins::load(),
             pins_editing: false,
             sessions,
@@ -1034,7 +1105,6 @@ impl Shell {
             toggled_groups: BTreeSet::new(),
             collapsed_projects,
             full_groups: BTreeSet::new(),
-            expanded_subagents: HashSet::new(),
             subagents_expand_all: false,
             focused_tool: None,
             last_tick_s: 0,
@@ -1057,7 +1127,6 @@ impl Shell {
             pending_settings_apply: false,
             gear: Reveal::with_durations(motion::reduced(), GEAR_IN, GEAR_OUT),
             sidebar_scroll: ScrollHandle::new(),
-            context_scroll: ScrollHandle::new(),
             glide_plus: Glide::new(),
             glide_model: Glide::new(),
             glide_perm: Glide::new(),
@@ -1087,6 +1156,7 @@ impl Shell {
             archived_open,
             projects: ProjectStore::load_default(),
             draft_store,
+            viewport_store,
             window_writer_id,
             explicit_new_session_id,
         };
@@ -1164,13 +1234,16 @@ impl Shell {
         let draft_store = DraftStore::new(
             std::env::temp_dir().join(format!("pad-scroll-test-drafts-{}", std::process::id())),
         );
+        let viewport_store = ViewportStore::new(
+            std::env::temp_dir().join(format!("pad-scroll-test-viewport-{}", std::process::id())),
+        );
         let mut next_session_id = 1_u64;
         let sessions: Vec<Session> = histories
             .into_iter()
             .map(|h| {
                 let id = SessionId(next_session_id);
                 next_session_id += 1;
-                let mut s = Session::new(id, h, palette, None, window, cx);
+                let mut s = Session::new(id, h, palette, None, None, window, cx);
                 s.replay = Some("scroll-test.jsonl".into());
                 s.origin = SessionOrigin::LocalOnly;
                 s
@@ -1198,7 +1271,6 @@ impl Shell {
             toggled_groups: BTreeSet::new(),
             collapsed_projects: BTreeSet::new(),
             full_groups: BTreeSet::new(),
-            expanded_subagents: HashSet::new(),
             subagents_expand_all: false,
             focused_tool: None,
             last_tick_s: 0,
@@ -1221,7 +1293,6 @@ impl Shell {
             pending_settings_apply: false,
             gear: Reveal::with_durations(true, GEAR_IN, GEAR_OUT),
             sidebar_scroll: ScrollHandle::new(),
-            context_scroll: ScrollHandle::new(),
             glide_plus: Glide::new(),
             glide_model: Glide::new(),
             glide_perm: Glide::new(),
@@ -1247,6 +1318,7 @@ impl Shell {
             archived_open: false,
             projects: ProjectStore::default(),
             draft_store,
+            viewport_store,
             window_writer_id: format!("scroll-test-{}", std::process::id()),
             explicit_new_session_id: None,
         };
@@ -2228,7 +2300,7 @@ impl Shell {
             history.permission_mode = Some(pm.as_str().to_owned());
         }
         self.sessions
-            .push(Session::new(id, history, self.palette, Some(&self.draft_store), window, cx));
+            .push(Session::new(id, history, self.palette, Some(&self.draft_store), Some(&self.viewport_store), window, cx));
         self.select(index, window, cx);
     }
 
@@ -2492,7 +2564,7 @@ impl Shell {
         self.next_session_id += 1;
         let idx = self.sessions.len();
         self.sessions
-            .push(Session::new(id, history, self.palette, Some(&self.draft_store), window, cx));
+            .push(Session::new(id, history, self.palette, Some(&self.draft_store), Some(&self.viewport_store), window, cx));
         self.select(idx, window, cx);
         self.save_session(idx, cx);
     }
@@ -4341,10 +4413,10 @@ impl Shell {
         let workspace = self.session().history.workspace.clone();
         let key = normalize_workspace_key(&workspace);
         let visible = self.visible_tab() == Some(TabKind::Review);
+        let preferred_file = self.session().saved_review_file.clone();
         let entry = self.workspace_changes.entry(key.clone()).or_default();
         entry.request += 1;
         entry.changes = None;
-        entry.selected = None;
         entry.patch = None;
         if !visible {
             return;
@@ -4357,16 +4429,42 @@ impl Shell {
             let changes = result.await;
             let _ = shell.update(cx, |shell, cx| {
                 let count = changes.as_ref().ok().map(|c| c.files.len());
+                let restored_idx = preferred_file.as_deref().and_then(|wanted| {
+                    changes
+                        .as_ref()
+                        .ok()
+                        .and_then(|c| {
+                            c.files
+                                .iter()
+                                .position(|f| f.path.to_string_lossy().replace('\\', "/") == wanted)
+                        })
+                });
+                let mut reselect = None;
                 if let Some(entry) = shell.workspace_changes.get_mut(&key)
                     && entry.request == request
                 {
+                    let keep_idx = restored_idx.or_else(|| {
+                        entry
+                            .selected
+                            .filter(|&i| changes.as_ref().ok().is_some_and(|c| i < c.files.len()))
+                    });
                     entry.changes = Some(changes);
+                    entry.selected = keep_idx;
+                    if shell.visible_tab() == Some(TabKind::Review)
+                        && normalize_workspace_key(&shell.session().history.workspace) == key
+                    {
+                        reselect = keep_idx;
+                    }
                     for s in &mut shell.sessions {
                         if normalize_workspace_key(&s.history.workspace) == key {
                             s.git_change_count = count;
                         }
                     }
-                    cx.notify();
+                    if let Some(idx) = reselect {
+                        shell.select_change(idx, cx);
+                    } else {
+                        cx.notify();
+                    }
                 }
             });
         })
@@ -4505,15 +4603,29 @@ impl Shell {
             let outcome = task.await;
             let _ = shell.update(cx, |shell, cx| {
                 let Some(idx) = shell.index_of(sid) else { return };
+                let saved_rel_before = shell.sessions[idx].saved_preview_rel.clone();
+                let saved_raw_before = shell.sessions[idx].saved_preview_raw;
                 let Some(prev) = shell.sessions[idx].preview.as_mut() else { return };
                 if prev.request != req {
                     return;
                 }
                 match outcome {
-                    Ok((rel, full, state)) => {
-                        prev.rel_path = rel;
+                    Ok((rel, full, mut state)) => {
+                        let restore_raw =
+                            saved_rel_before.as_deref() == Some(rel.as_str()) && saved_raw_before;
+                        if restore_raw
+                            && let PreviewState::Markdown { raw, .. } = &mut state
+                        {
+                            *raw = true;
+                        }
+                        prev.rel_path = rel.clone();
                         prev.full_path = full;
                         prev.state = state;
+                        let is_raw = matches!(prev.state, PreviewState::Markdown { raw: true, .. });
+                        shell.sessions[idx].saved_preview_rel = Some(rel);
+                        shell.sessions[idx].saved_preview_line = line;
+                        shell.sessions[idx].saved_preview_raw = is_raw;
+                        shell.persist_viewport_state(idx, None, cx);
                     }
                     Err((msg, full)) => {
                         prev.full_path = full;
@@ -4542,6 +4654,10 @@ impl Shell {
             entry.patch = None;
             (entry.request, changes, change)
         };
+        let active_idx = self.active;
+        self.sessions[active_idx].saved_review_file =
+            Some(change.path.to_string_lossy().replace('\\', "/"));
+        self.persist_viewport_state(active_idx, None, cx);
         let task = cx
             .background_executor()
             .spawn(async move { changes.diff(&change) });
@@ -4600,13 +4716,23 @@ impl Shell {
         }
     }
 
-    /// Reads what the shown tab displays: the git changes, or the folder's file index.
+    /// Reads what the shown tab displays: the git changes, the folder's file index, or a
+    /// re-validated file preview restored from disk.
     fn load_tab(&mut self, cx: &mut Context<Self>) {
         match self.visible_tab() {
             Some(TabKind::Review) => self.refresh_changes(cx),
             Some(TabKind::Files) => {
                 let root = self.session().history.workspace.clone();
                 self.mention_index(&root, cx);
+            }
+            Some(TabKind::Preview) => {
+                let active = self.active;
+                if self.sessions[active].preview.is_none()
+                    && let Some(rel) = self.sessions[active].saved_preview_rel.clone()
+                {
+                    let line = self.sessions[active].saved_preview_line;
+                    self.open_file_preview(rel, line, cx);
+                }
             }
             _ => {}
         }
@@ -4665,6 +4791,79 @@ impl Shell {
         }
     }
 
+    fn snapshot_inspector_state(&self, index: usize) -> InspectorViewState {
+        let session = &self.sessions[index];
+        let (review_mode, selected_turn_cp) = match session.review_mode {
+            ReviewMode::WorkingTree => ("working_tree".to_owned(), None),
+            ReviewMode::TurnChanges(t) => ("turn_changes".to_owned(), Some(t)),
+        };
+        let mut expanded_subagents: Vec<String> = session.expanded_subagents.iter().cloned().collect();
+        expanded_subagents.sort();
+        let raw_ctx_y = -f32::from(session.context_scroll.offset().y);
+        let context_scroll_px = if raw_ctx_y.is_finite() && raw_ctx_y > 0.0 {
+            raw_ctx_y
+        } else {
+            0.0
+        };
+        InspectorViewState {
+            files_query: session.files_query.clone(),
+            review_mode,
+            selected_review_file: session.saved_review_file.clone(),
+            selected_turn_cp,
+            preview_rel_path: session.saved_preview_rel.clone(),
+            preview_line: session.saved_preview_line,
+            preview_raw: session.saved_preview_raw,
+            expanded_subagents,
+            context_scroll_px,
+        }
+    }
+
+    fn persist_viewport_state(
+        &mut self,
+        index: usize,
+        anchor_override: Option<ViewportAnchor>,
+        _cx: &App,
+    ) {
+        let Some(session) = self.sessions.get(index) else {
+            return;
+        };
+        if session.replay.is_some()
+            || session.deleted
+            || !session
+                .history
+                .should_persist(&session.conversation.turns, &session.history.draft)
+        {
+            return;
+        }
+        let workspace = session.history.workspace.clone();
+        let key = session.history.key.clone();
+        let base_rev = session.viewport_base_revision;
+        let existing = self.viewport_store.load(&workspace, &key).ok().flatten();
+        let anchor = anchor_override.or_else(|| existing.as_ref().and_then(|r| r.anchor.clone()));
+        let expansion = existing
+            .as_ref()
+            .map(|r| r.expansion.clone())
+            .unwrap_or_default();
+        let inspector = self.snapshot_inspector_state(index);
+        match self.viewport_store.save(
+            &workspace,
+            &key,
+            anchor,
+            inspector,
+            expansion,
+            base_rev,
+            &self.window_writer_id,
+        ) {
+            Ok(ViewportSaveOutcome::Saved { revision }) => {
+                self.sessions[index].viewport_base_revision = revision;
+            }
+            Ok(ViewportSaveOutcome::RejectedStale { current_revision }) => {
+                self.sessions[index].viewport_base_revision = current_revision;
+            }
+            Err(_) => {}
+        }
+    }
+
     fn flush_on_close(&mut self, cx: &App) {
         if self.sessions[self.active].replay.is_some() {
             return;
@@ -4672,6 +4871,7 @@ impl Shell {
         if self.sessions[self.active].draft_dirty {
             self.persist_session_draft(self.active, cx);
         }
+        self.persist_viewport_state(self.active, None, cx);
         self.save_session(self.active, cx);
         self.save_prefs();
     }
@@ -5399,7 +5599,9 @@ impl Shell {
         }
         if session.replay.is_none() {
             let _ = self.draft_store.delete_slot(&del_ws, &del_target);
+            let _ = self.viewport_store.delete_slot(&del_ws, &session.history.key);
         }
+        session.expanded_subagents.clear();
         session.deleted = true;
         session.scroll_sync.invalidate();
         session.list.set_scroll_handler(|_, _, _| {});
@@ -11662,10 +11864,17 @@ impl Shell {
                         .cursor_pointer()
                         .child(if md_raw { "Rendered" } else { "Raw" })
                         .on_click(cx.listener(|shell, _, _, cx| {
-                            if let Some(prev) = shell.sessions[shell.active].preview.as_mut()
+                            let active = shell.active;
+                            let mut next_raw = None;
+                            if let Some(prev) = shell.sessions[active].preview.as_mut()
                                 && let PreviewState::Markdown { raw, .. } = &mut prev.state
                             {
                                 *raw = !*raw;
+                                next_raw = Some(*raw);
+                            }
+                            if let Some(raw) = next_raw {
+                                shell.sessions[active].saved_preview_raw = raw;
+                                shell.persist_viewport_state(active, None, cx);
                             }
                             cx.notify();
                         })),
@@ -11856,7 +12065,9 @@ impl Shell {
                     .child(
                         pill("review-mode-wt", "Working tree", !is_cp)
                             .on_click(cx.listener(|shell, _, _, cx| {
-                                shell.sessions[shell.active].review_mode = ReviewMode::WorkingTree;
+                                let active = shell.active;
+                                shell.sessions[active].review_mode = ReviewMode::WorkingTree;
+                                shell.persist_viewport_state(active, None, cx);
                                 shell.refresh_changes(cx);
                             })),
                     )
@@ -12104,7 +12315,7 @@ impl Shell {
             .id("context-view")
             .size_full()
             .overflow_y_scroll()
-            .track_scroll(&self.context_scroll)
+            .track_scroll(&session.context_scroll)
             .child(
                 div()
                     .p(px(14.))
@@ -12202,12 +12413,12 @@ impl Shell {
             .into_any_element()
     }
 
-    fn subagent_row(&self, agent: &Subagent, key: &str, now: u64, cx: &Context<Self>) -> Div {
+    fn subagent_row(&self, agent: &Subagent, _key: &str, now: u64, cx: &Context<Self>) -> Div {
         let p = self.palette;
-        let row_key = (key.to_owned(), agent.id.clone());
-        let expanded = self.expanded_subagents.contains(&row_key) != self.subagents_expand_all;
+        let expanded =
+            self.session().expanded_subagents.contains(&agent.id) != self.subagents_expand_all;
         let elapsed = agent.elapsed_ms(now).filter(|ms| *ms >= 1000);
-        let toggle_key = row_key.clone();
+        let toggle_id = agent.id.clone();
         let head = div()
             .id(ElementId::Name(format!("subagent-{}", agent.id).into()))
             .px(px(8.))
@@ -12289,9 +12500,11 @@ impl Shell {
                     }),
             )
             .on_click(cx.listener(move |shell, _: &ClickEvent, _, cx| {
-                if !shell.expanded_subagents.remove(&toggle_key) {
-                    shell.expanded_subagents.insert(toggle_key.clone());
+                let active = shell.active;
+                if !shell.sessions[active].expanded_subagents.remove(&toggle_id) {
+                    shell.sessions[active].expanded_subagents.insert(toggle_id.clone());
                 }
+                shell.persist_viewport_state(active, None, cx);
                 cx.notify();
             }));
         let mut row = div().flex().flex_col().child(head);
@@ -13149,7 +13362,7 @@ impl Render for Shell {
                 }
                 let id = SessionId(self.next_session_id);
                 self.next_session_id += 1;
-                let mut session = Session::new(id, hist, self.palette, Some(&self.draft_store), window, cx);
+                let mut session = Session::new(id, hist, self.palette, Some(&self.draft_store), Some(&self.viewport_store), window, cx);
                 session.origin = SessionOrigin::Engine;
                 self.sessions.push(session);
             }
@@ -15315,7 +15528,7 @@ mod tests {
                                             );
                                             let id = SessionId(shell.next_session_id);
                                             shell.next_session_id += 1;
-                                            let mut s = Session::new(id, h, shell.palette, None, window, cx);
+                                            let mut s = Session::new(id, h, shell.palette, None, None, window, cx);
                                             s.replay = Some("scroll-test.jsonl".into());
                                             s.origin = SessionOrigin::LocalOnly;
                                             sync_refs.push(Rc::downgrade(&s.scroll_sync));

@@ -196,6 +196,26 @@ impl PaneTabs {
         model.version != before
     }
 
+    /// Ensures persisted tab state is valid on load: drops unavailable kinds and duplicates,
+    /// repairs `active` to a remaining tab when invalid, and hides the pane if empty.
+    pub fn sanitize(&mut self) -> bool {
+        let before = self.clone();
+        let mut clean = Vec::with_capacity(self.tabs.len());
+        for kind in self.tabs.drain(..) {
+            if kind.available() && !clean.contains(&kind) {
+                clean.push(kind);
+            }
+        }
+        self.tabs = clean;
+        if self.tabs.is_empty() {
+            self.active = None;
+            self.shown = false;
+        } else if !self.active.is_some_and(|a| self.tabs.contains(&a)) {
+            self.active = Some(self.tabs[0]);
+        }
+        *self != before
+    }
+
     /// The pane width this session wants in a window `viewport_w` px wide with a sidebar
     /// `sidebar_w` px wide.
     pub fn width(&self, viewport_w: f32, sidebar_w: f32) -> f32 {
@@ -446,6 +466,38 @@ mod tests {
         assert_eq!(wide_width(3840., 0.), WIDE_MAX);
         let wide = PaneTabs { wide: true, ..PaneTabs::default() };
         assert_eq!(wide.width(1280., 0.), 768.);
+    }
+
+    #[test]
+    fn sanitize_dedups_strips_unavailable_and_repairs_active() {
+        let mut p = PaneTabs {
+            tabs: vec![
+                TabKind::Terminal,
+                TabKind::Files,
+                TabKind::Browser,
+                TabKind::Files,
+                TabKind::Review,
+            ],
+            active: Some(TabKind::Terminal),
+            shown: true,
+            wide: true,
+        };
+        assert!(p.sanitize());
+        assert_eq!(p.tabs, vec![TabKind::Files, TabKind::Review]);
+        assert_eq!(p.active, Some(TabKind::Files));
+        assert!(p.shown);
+        assert!(p.wide);
+
+        let mut empty = PaneTabs {
+            tabs: vec![TabKind::Terminal, TabKind::Browser],
+            active: Some(TabKind::Browser),
+            shown: true,
+            wide: false,
+        };
+        assert!(empty.sanitize());
+        assert!(empty.tabs.is_empty());
+        assert_eq!(empty.active, None);
+        assert!(!empty.shown);
     }
 
     #[test]
