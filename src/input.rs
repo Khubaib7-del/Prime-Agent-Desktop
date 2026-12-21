@@ -222,6 +222,32 @@ impl PromptInput {
         self.buf.cursor()
     }
 
+    /// Current UTF-8 byte selection range and whether the caret sits at `start` (`reversed`).
+    pub fn selection(&self) -> (Range<usize>, bool) {
+        (self.buf.selected.clone(), self.buf.reversed)
+    }
+
+    /// Restores text, caret, and selection safely without emitting `PromptEvent::Changed` or
+    /// `PromptEvent::Submit`. Out-of-bounds or mid-codepoint offsets are clamped cleanly.
+    pub fn restore_state(
+        &mut self,
+        text: &str,
+        selected: Range<usize>,
+        reversed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let (norm_sel, norm_rev) =
+            pad_core::draft_store::normalize_selection(text, selected, reversed);
+        self.buf = TextBuffer::new(text);
+        self.buf.selected = norm_sel;
+        self.buf.reversed = norm_rev;
+        self.buf.marked = None;
+        self.goal_x = None;
+        self.scroll_line = 0;
+        self.scroll_follow = true;
+        cx.notify();
+    }
+
     /// An IME composition is in progress.
     pub fn is_composing(&self) -> bool {
         self.composing()

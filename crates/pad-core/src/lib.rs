@@ -13,6 +13,7 @@ pub mod config;
 pub mod context_info;
 pub mod crash;
 pub mod doctor;
+pub mod draft_store;
 pub mod export;
 pub mod mention;
 pub mod model_catalog;

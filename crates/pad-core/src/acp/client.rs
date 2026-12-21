@@ -1546,6 +1546,9 @@ fn run_connection(
                         deadline: None,
                     },
                 );
+                if let Err(exit) = emit(AcpEvent::PromptAccepted) {
+                    return exit;
+                }
             }
         }
     }

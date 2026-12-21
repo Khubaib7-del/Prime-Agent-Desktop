@@ -170,6 +170,7 @@ pub enum AcpEvent {
     Compaction(context_info::Compaction),
     Usage(context_info::Usage),
     PermissionRequest(approval::Approval),
+    PromptAccepted,
     SteerAccepted {
         message_id: String,
     },
@@ -248,6 +249,7 @@ impl fmt::Debug for AcpEvent {
             Self::Compaction(c) => f.debug_tuple("Compaction").field(c).finish(),
             Self::Usage(u) => f.debug_tuple("Usage").field(u).finish(),
             Self::PermissionRequest(a) => f.debug_tuple("PermissionRequest").field(a).finish(),
+            Self::PromptAccepted => f.write_str("PromptAccepted"),
             Self::SteerAccepted { message_id } => f
                 .debug_struct("SteerAccepted")
                 .field("message_id", message_id)

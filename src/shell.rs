@@ -20,6 +20,7 @@ use gpui::{
     uniform_list,
 };
 use crate::popover::{Popovers, Triggers};
+use pad_core::draft_store::{DraftStore, DraftTarget, SaveOutcome, normalize_selection};
 use prime_ui_core::{
     AgentState, ClockMs,
     composer::parts::{Trigger, active_token},
@@ -434,6 +435,10 @@ pub struct Shell {
     archived_open: bool,
     /// Per-project reusable defaults (`projects.json`).
     projects: ProjectStore,
+    /// Atomic, revision-aware persistent draft store (unsent text, caret, selection).
+    draft_store: DraftStore,
+    /// Stable writer identifier for this window instance (recorded in `DraftRecord`).
+    window_writer_id: String,
     /// Session created by a one-launch `PRIME_DESKTOP_NEW=1` override; cleared once the user
     /// modifies it, switches away, or deliberately clicks New session.
     explicit_new_session_id: Option<SessionId>,
@@ -459,6 +464,20 @@ struct Session {
     scroll_sync: Rc<ScrollSync>,
     /// Per-session composer field preserving cursor, selection, IME and undo stack across switches.
     draft_input: Entity<PromptInput>,
+    /// Persistent draft slot (`NewChat` for transient 0-turn composer, `Conversation(key)` otherwise).
+    draft_target: DraftTarget,
+    /// Monotonic local revision incremented on every text edit or accepted clear.
+    draft_revision: u64,
+    /// Last known on-disk `DraftStore` revision for optimistic concurrency control.
+    draft_base_revision: u64,
+    /// True when the composer text, caret, or selection differs from the last persisted snapshot.
+    draft_dirty: bool,
+    /// Last persisted `(text, selection, reversed)` snapshot used to avoid redundant disk writes.
+    draft_last_saved: (String, std::ops::Range<usize>, bool),
+    /// In-flight `session/prompt` draft revision waiting for `AcpEvent::PromptAccepted`.
+    pending_send_draft: Option<(u64, DraftTarget)>,
+    /// In-flight mid-turn steering message ID and draft revision waiting for acknowledgment.
+    pending_steer_draft: Option<(String, u64)>,
     sent: Vec<String>,
     recall: Option<usize>,
     recall_draft: Option<String>,
@@ -680,6 +699,7 @@ impl Session {
         id: SessionId,
         mut history: History,
         palette: Palette,
+        draft_store: Option<&DraftStore>,
         window_ui: &mut Window,
         cx: &mut Context<Shell>,
     ) -> Self {
@@ -687,12 +707,29 @@ impl Session {
         let sent = turns.iter().map(|turn| turn.prompt.clone()).collect();
         let pickers = history.pickers.clone();
         let ledger = history.ledger.clone();
-        let initial_draft = history.draft.clone();
+        let draft_target = if history.should_persist(&turns, "") {
+            DraftTarget::Conversation(history.key.clone())
+        } else {
+            DraftTarget::NewChat
+        };
+        let (initial_draft, initial_sel, initial_rev, draft_base_revision) =
+            if let Some(store) = draft_store
+                && let Ok(Some(rec)) = store.load(&history.workspace, &draft_target)
+            {
+                let (sel, rev) = rec.normalized_selection();
+                (rec.text, sel, rev, rec.revision)
+            } else if !history.draft.is_empty() {
+                let len = history.draft.len();
+                (history.draft.clone(), len..len, false, 0)
+            } else {
+                (String::new(), 0..0, false, 0)
+            };
+        let draft_last_saved = (initial_draft.clone(), initial_sel.clone(), initial_rev);
         let placeholder = if turns.is_empty() { PLACEHOLDER_NEW } else { PLACEHOLDER_FOLLOW };
         let draft_input = cx.new(|cx| {
             let mut input = PromptInput::new(cx, placeholder, palette);
             if !initial_draft.is_empty() {
-                input.set_text(&initial_draft, cx);
+                input.restore_state(&initial_draft, initial_sel.clone(), initial_rev, cx);
             }
             input
         });
@@ -769,6 +806,13 @@ impl Session {
             list,
             scroll_sync,
             draft_input,
+            draft_target,
+            draft_revision: 0,
+            draft_base_revision,
+            draft_dirty: false,
+            draft_last_saved,
+            pending_send_draft: None,
+            pending_steer_draft: None,
             sent,
             recall: None,
             recall_draft: None,
@@ -906,13 +950,24 @@ impl Shell {
         let sidebar_open = prefs.sidebar_open;
         let collapsed_projects: BTreeSet<PathBuf> = prefs.collapsed_projects.iter().cloned().collect();
         let archived_open = prefs.archived_open;
+        let draft_store = DraftStore::open_default().unwrap_or_else(|_| {
+            DraftStore::new(std::env::temp_dir().join(format!("pad-drafts-{}", std::process::id())))
+        });
+        let window_writer_id = format!("win-{}-{}", std::process::id(), clock::now_ms());
         let mut next_session_id = 1_u64;
         let sessions: Vec<Session> = history
             .into_iter()
             .map(|h| {
                 let id = SessionId(next_session_id);
                 next_session_id += 1;
-                Session::new(id, h, palette, window, cx)
+                Session::new(
+                    id,
+                    h,
+                    palette,
+                    replay.is_none().then_some(&draft_store),
+                    window,
+                    cx,
+                )
             })
             .collect();
         let handle = sessions[active].draft_input.read(cx).focus_handle().clone();
@@ -1020,6 +1075,8 @@ impl Shell {
             turn_menu_closed: None,
             archived_open,
             projects: ProjectStore::load_default(),
+            draft_store,
+            window_writer_id,
             explicit_new_session_id,
         };
         if let Some(problem) = providers::sync_at_launch(secret::store())
@@ -1093,13 +1150,16 @@ impl Shell {
             input.set_theme(palette.theme, cx);
             input
         });
+        let draft_store = DraftStore::new(
+            std::env::temp_dir().join(format!("pad-scroll-test-drafts-{}", std::process::id())),
+        );
         let mut next_session_id = 1_u64;
         let sessions: Vec<Session> = histories
             .into_iter()
             .map(|h| {
                 let id = SessionId(next_session_id);
                 next_session_id += 1;
-                let mut s = Session::new(id, h, palette, window, cx);
+                let mut s = Session::new(id, h, palette, None, window, cx);
                 s.replay = Some("scroll-test.jsonl".into());
                 s.origin = SessionOrigin::LocalOnly;
                 s
@@ -1175,6 +1235,8 @@ impl Shell {
             turn_menu_closed: None,
             archived_open: false,
             projects: ProjectStore::default(),
+            draft_store,
+            window_writer_id: format!("scroll-test-{}", std::process::id()),
             explicit_new_session_id: None,
         };
         shell.sync_pane(false, cx);
@@ -1752,19 +1814,92 @@ impl Shell {
                 cx.notify();
                 return;
             }
-            AcpEvent::SteerAccepted { .. } => {
+            AcpEvent::PromptAccepted => {
+                if let Some((submitted_rev, submitted_target)) = session.pending_send_draft.take() {
+                    let current_rev = session.draft_revision;
+                    let current_target = session.draft_target.clone();
+                    let workspace = session.history.workspace.clone();
+                    let clear_editor = should_clear_draft_on_ack(current_rev, submitted_rev);
+                    if clear_editor {
+                        let draft_input = session.draft_input.clone();
+                        session.attachments.clear();
+                        session.pasted.clear();
+                        session.recall_draft = None;
+                        session.mentions.clear();
+                        session.mention_dismissed = None;
+                        session.reply_to = None;
+                        session.draft_revision = session.draft_revision.saturating_add(1);
+                        session.draft_last_saved = (String::new(), 0..0, false);
+                        session.draft_dirty = false;
+                        self.mention_popup = None;
+                        draft_input.update(cx, |draft, cx| {
+                            draft.set_popup(false);
+                            draft.set_chips(Vec::new(), cx);
+                            draft.restore_state("", 0..0, false, cx);
+                            draft.set_placeholder(PLACEHOLDER_FOLLOW, cx);
+                        });
+                        if session.replay.is_none() {
+                            if submitted_target == current_target {
+                                let base = session.draft_base_revision;
+                                if let Ok(SaveOutcome::Cleared { revision }) =
+                                    self.draft_store.clear(&workspace, &submitted_target, base, &self.window_writer_id)
+                                {
+                                    self.sessions[index].draft_base_revision = revision;
+                                }
+                            } else if submitted_target == DraftTarget::NewChat {
+                                let base = self
+                                    .draft_store
+                                    .load(&workspace, &submitted_target)
+                                    .ok()
+                                    .flatten()
+                                    .map_or(0, |r| r.revision);
+                                let _ = self.draft_store.clear(
+                                    &workspace,
+                                    &submitted_target,
+                                    base,
+                                    &self.window_writer_id,
+                                );
+                            }
+                        }
+                    } else if session.replay.is_none()
+                        && submitted_target == DraftTarget::NewChat
+                        && current_target != DraftTarget::NewChat
+                    {
+                        let base = self
+                            .draft_store
+                            .load(&workspace, &submitted_target)
+                            .ok()
+                            .flatten()
+                            .map_or(0, |r| r.revision);
+                        let _ = self.draft_store.clear(
+                            &workspace,
+                            &submitted_target,
+                            base,
+                            &self.window_writer_id,
+                        );
+                    }
+                    self.save_session(index, cx);
+                }
+                cx.notify();
+                return;
+            }
+            AcpEvent::SteerAccepted { message_id } => {
                 session.steer_picked_up_at = Some(Instant::now());
                 session.status = None;
+                self.finish_steer_draft_ack(index, &message_id, true, cx);
                 cx.notify();
                 return;
             }
-            AcpEvent::SteerPromptRequired { text, .. } => {
+            AcpEvent::SteerPromptRequired { message_id, text } => {
                 session.queued_prompts.insert(0, text);
+                self.finish_steer_draft_ack(index, &message_id, true, cx);
                 cx.notify();
                 return;
             }
-            AcpEvent::SteerRejected { reason, .. } => {
-                session.status = Some(format!("Steer note queued fallback ({reason})"));
+            AcpEvent::SteerRejected { message_id, reason } => {
+                self.finish_steer_draft_ack(index, &message_id, false, cx);
+                self.sessions[index].status =
+                    Some(format!("Steer rejected — draft preserved ({reason})"));
                 cx.notify();
                 return;
             }
@@ -1956,6 +2091,9 @@ impl Shell {
             }
             event => event,
         };
+        if matches!(event, AcpEvent::TurnFailed { .. } | AcpEvent::Disconnected { .. }) {
+            session.pending_send_draft = None;
+        }
         if let AcpEvent::Disconnected { message, .. } = &event {
             session.connection_gen += 1;
             session.agent = None;
@@ -2017,6 +2155,9 @@ impl Shell {
         self.sessions[prev].scroll_sync.invalidate();
         self.sessions[index].scroll_sync.invalidate();
         self.save_session(prev, cx);
+        if self.sessions[prev].draft_dirty {
+            self.persist_session_draft(prev, cx);
+        }
         self.active = index;
         self.sessions[index].last_active_at = Instant::now();
         self.menu.close();
@@ -2082,7 +2223,7 @@ impl Shell {
             history.permission_mode = Some(pm.as_str().to_owned());
         }
         self.sessions
-            .push(Session::new(id, history, self.palette, window, cx));
+            .push(Session::new(id, history, self.palette, Some(&self.draft_store), window, cx));
         self.select(index, window, cx);
     }
 
@@ -2110,17 +2251,20 @@ impl Shell {
         if raw.is_empty() {
             return;
         }
-        let draft_input = session.draft_input.clone();
-        draft_input.update(cx, |input, cx| input.set_text("", cx));
+        let submitted_rev = session.draft_revision;
+        let msg_id = format!("steer-{}", clock::now_ms());
         let sent_steer = if self.sessions[index].caps.steering
             && let Some(agent) = &self.sessions[index].agent
         {
-            agent.steer(format!("steer-{}", clock::now_ms()), raw.clone())
+            agent.steer(msg_id.clone(), raw.clone())
         } else {
             false
         };
-        if !sent_steer {
+        if sent_steer {
+            self.sessions[index].pending_steer_draft = Some((msg_id, submitted_rev));
+        } else {
             self.sessions[index].queued_prompts.push(raw);
+            self.clear_session_draft_if_rev(index, submitted_rev, cx);
         }
         self.save_session(index, cx);
         cx.notify();
@@ -2343,7 +2487,7 @@ impl Shell {
         self.next_session_id += 1;
         let idx = self.sessions.len();
         self.sessions
-            .push(Session::new(id, history, self.palette, window, cx));
+            .push(Session::new(id, history, self.palette, Some(&self.draft_store), window, cx));
         self.select(idx, window, cx);
         self.save_session(idx, cx);
     }
@@ -2364,12 +2508,15 @@ impl Shell {
             PromptEvent::QueueSubmit if index == self.active => self.queue_or_send(window, cx),
             PromptEvent::Submit | PromptEvent::QueueSubmit => {}
             PromptEvent::Changed | PromptEvent::Moved => {
+                let (caret, text, sel, rev) = {
+                    let read = input.read(cx);
+                    let (sel, rev) = read.selection();
+                    (read.caret(), read.text().to_owned(), sel, rev)
+                };
                 if *event == PromptEvent::Changed {
-                    let (caret, text) = {
-                        let read = input.read(cx);
-                        (read.caret(), read.text().to_owned())
-                    };
                     let session = &mut self.sessions[index];
+                    session.draft_revision = session.draft_revision.saturating_add(1);
+                    session.draft_dirty = true;
                     // Prune mentions whose word-boundary chip token was removed or altered.
                     let before_len = session.mentions.len();
                     let tokens: Vec<String> = session.mentions.iter().map(Mention::token).collect();
@@ -2390,6 +2537,14 @@ impl Shell {
                     {
                         session.mention_dismissed = None;
                     }
+                } else {
+                    let session = &mut self.sessions[index];
+                    if (text, sel, rev) != session.draft_last_saved {
+                        session.draft_dirty = true;
+                    }
+                }
+                if self.sessions[index].draft_dirty {
+                    self.persist_session_draft(index, cx);
                 }
                 if index == self.active {
                     self.refresh_mentions(cx);
@@ -2539,6 +2694,10 @@ impl Shell {
         let connecting = session.connection != Connection::Ready;
         let turns = session.conversation.turns.len();
         session.conversation.submit(prompt.clone(), names, connecting);
+        if session.draft_target == DraftTarget::NewChat {
+            session.draft_target = DraftTarget::Conversation(session.history.key.clone());
+            session.draft_base_revision = 0;
+        }
         session.list.splice(turns..turns, 1);
         // Sending jumps back to the latest turn and follows it again.
         session.list.set_follow_mode(FollowMode::Tail);
@@ -2624,10 +2783,12 @@ impl Shell {
                     || shell.sessions[idx].conversation.turns.len() <= turn_index
                 {
                     shell.sessions[idx].pending_turn_cp = None;
+                    shell.sessions[idx].pending_send_draft = None;
                     return;
                 }
                 if shell.sessions[idx].conversation.stopping {
                     shell.sessions[idx].pending_turn_cp = None;
+                    shell.sessions[idx].pending_send_draft = None;
                     shell.agent_event(
                         idx,
                         AcpEvent::TurnEnded {
@@ -2642,6 +2803,7 @@ impl Shell {
                     .as_ref()
                     .is_some_and(|agent| agent.prompt(content));
                 if !ok {
+                    shell.sessions[idx].pending_send_draft = None;
                     shell.agent_event(
                         idx,
                         AcpEvent::Disconnected {
@@ -2722,30 +2884,21 @@ impl Shell {
             .iter()
             .map(|attachment| attachment.name.clone())
             .collect();
+        let submitted_rev = self.sessions[index].draft_revision;
+        let submitted_target = self.sessions[index].draft_target.clone();
         if self.dispatch_prompt(index, prompt, names, content, cx) {
             let draft_input = {
                 let session = &mut self.sessions[index];
                 if let Some(last_turn) = session.conversation.turns.last_mut() {
                     last_turn.reply_to = reply;
                 }
-                session.attachments.clear();
-                session.pasted.clear();
-                session.recall_draft = None;
-                session.mentions.clear();
-                session.mention_dismissed = None;
+                session.pending_send_draft = Some((submitted_rev, submitted_target));
                 session.draft_input.clone()
             };
-            self.mention_popup = None;
-            draft_input.update(cx, |draft, cx| {
-                draft.set_popup(false);
-                draft.set_chips(Vec::new(), cx);
-                draft.set_text("", cx);
-                draft.set_placeholder(PLACEHOLDER_FOLLOW, cx);
-            });
-            self.save_session(index, cx);
             let handle = draft_input.read(cx).focus_handle().clone();
             window.focus(&handle, cx);
         } else {
+            self.sessions[index].pending_send_draft = None;
             self.sessions[index].reply_to = reply;
         }
         cx.notify();
@@ -4390,8 +4543,10 @@ impl Shell {
                 && !s.history.meta.archived
                 && s.history.should_persist(&s.conversation.turns, &s.history.draft)
         });
-        let on_untouched_launch_override =
-            self.explicit_new_session_id == Some(active.id) && active_transient_blank;
+        let on_untouched_launch_override = self.explicit_new_session_id == Some(active.id)
+            && active_transient_blank
+            && active.draft_revision == 0
+            && active.draft_last_saved.0.trim().is_empty();
         if !on_untouched_launch_override {
             self.explicit_new_session_id = None;
         }
@@ -4417,8 +4572,113 @@ impl Shell {
         if self.sessions[self.active].replay.is_some() {
             return;
         }
+        if self.sessions[self.active].draft_dirty {
+            self.persist_session_draft(self.active, cx);
+        }
         self.save_session(self.active, cx);
         self.save_prefs();
+    }
+
+    fn persist_session_draft(&mut self, index: usize, cx: &App) {
+        let Some(session) = self.sessions.get(index) else {
+            return;
+        };
+        if session.replay.is_some() || session.deleted || !session.draft_dirty {
+            return;
+        }
+        let (text, sel, rev) = {
+            let read = session.draft_input.read(cx);
+            let (sel, rev) = read.selection();
+            (read.text().to_owned(), sel, rev)
+        };
+        let (norm_sel, norm_rev) = normalize_selection(&text, sel, rev);
+        if (text.as_str(), norm_sel.clone(), norm_rev)
+            == (
+                session.draft_last_saved.0.as_str(),
+                session.draft_last_saved.1.clone(),
+                session.draft_last_saved.2,
+            )
+        {
+            self.sessions[index].draft_dirty = false;
+            return;
+        }
+        let workspace = session.history.workspace.clone();
+        let target = session.draft_target.clone();
+        let base_rev = session.draft_base_revision;
+        let outcome = self.draft_store.save(
+            &workspace,
+            &target,
+            &text,
+            norm_sel.clone(),
+            norm_rev,
+            base_rev,
+            &self.window_writer_id,
+        );
+        let session = &mut self.sessions[index];
+        match outcome {
+            Ok(SaveOutcome::Saved { revision } | SaveOutcome::Cleared { revision }) => {
+                session.draft_base_revision = revision;
+                session.draft_last_saved = (text, norm_sel, norm_rev);
+                session.draft_dirty = false;
+                if self.storage_error.as_deref().is_some_and(|e| e.starts_with("Draft · ")) {
+                    self.storage_error = None;
+                }
+            }
+            Ok(SaveOutcome::RejectedStale { current_revision }) => {
+                session.draft_dirty = false;
+                session.status = Some(format!(
+                    "Draft changed in another window (rev {current_revision}); local edits kept."
+                ));
+            }
+            Err(error) => {
+                self.storage_error = Some(format!("Draft · {error}"));
+            }
+        }
+    }
+
+    fn clear_session_draft_if_rev(&mut self, index: usize, submitted_rev: u64, cx: &mut Context<Self>) {
+        let Some(session) = self.sessions.get_mut(index) else {
+            return;
+        };
+        if !should_clear_draft_on_ack(session.draft_revision, submitted_rev) {
+            return;
+        }
+        let workspace = session.history.workspace.clone();
+        let target = session.draft_target.clone();
+        let base = session.draft_base_revision;
+        let draft_input = session.draft_input.clone();
+        session.draft_revision = session.draft_revision.saturating_add(1);
+        session.draft_last_saved = (String::new(), 0..0, false);
+        session.draft_dirty = false;
+        draft_input.update(cx, |input, cx| input.restore_state("", 0..0, false, cx));
+        if session.replay.is_none()
+            && let Ok(SaveOutcome::Cleared { revision }) =
+                self.draft_store.clear(&workspace, &target, base, &self.window_writer_id)
+        {
+            self.sessions[index].draft_base_revision = revision;
+        }
+    }
+
+    fn finish_steer_draft_ack(
+        &mut self,
+        index: usize,
+        message_id: &str,
+        accepted: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let matched = self.sessions[index]
+            .pending_steer_draft
+            .as_ref()
+            .is_some_and(|(id, _)| id == message_id);
+        if !matched {
+            return;
+        }
+        let Some((_, submitted_rev)) = self.sessions[index].pending_steer_draft.take() else {
+            return;
+        };
+        if accepted {
+            self.clear_session_draft_if_rev(index, submitted_rev, cx);
+        }
     }
 
     /// Writes a session when it holds turns, a non-empty draft, or user metadata (name/pin/archive).
@@ -5002,12 +5262,17 @@ impl Shell {
     /// (the slot stays, hidden, so session indexes in flight stay valid).
     fn delete_thread(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let session = &mut self.sessions[index];
+        let del_ws = session.history.workspace.clone();
+        let del_target = session.draft_target.clone();
         if session.replay.is_none()
             && let Err(error) = session.history.delete()
         {
             self.storage_error = Some(format!("History · {error}"));
             cx.notify();
             return;
+        }
+        if session.replay.is_none() {
+            let _ = self.draft_store.delete_slot(&del_ws, &del_target);
         }
         session.deleted = true;
         session.scroll_sync.invalidate();
@@ -12758,7 +13023,7 @@ impl Render for Shell {
                 }
                 let id = SessionId(self.next_session_id);
                 self.next_session_id += 1;
-                let mut session = Session::new(id, hist, self.palette, window, cx);
+                let mut session = Session::new(id, hist, self.palette, Some(&self.draft_store), window, cx);
                 session.origin = SessionOrigin::Engine;
                 self.sessions.push(session);
             }
@@ -13625,6 +13890,12 @@ struct StartupPlan {
     fallback: StartupFallback,
 }
 
+/// True only when an async send/steer acknowledgment matches the user's current draft revision,
+/// preventing delayed acknowledgments from wiping newer follow-up edits.
+fn should_clear_draft_on_ack(current_revision: u64, submitted_revision: u64) -> bool {
+    current_revision == submitted_revision
+}
+
 /// Computes `(last_active_session, prefer_new_on_launch)` for `Prefs` without mutating disk.
 fn compute_saved_selection(
     active_restorable_key: Option<&str>,
@@ -14170,6 +14441,13 @@ mod tests {
         assert_eq!(prefs.last_active_session, None);
         assert!(prefs.prefer_new_on_launch);
         assert_eq!(prefs.last_workspace.as_deref(), Some(prior_ws.as_path()));
+    }
+
+    #[test]
+    fn draft_ack_clears_only_matching_submitted_revision() {
+        assert!(should_clear_draft_on_ack(3, 3));
+        assert!(!should_clear_draft_on_ack(4, 3));
+        assert!(!should_clear_draft_on_ack(0, 1));
     }
 
     #[test]
@@ -14898,7 +15176,7 @@ mod tests {
                                             );
                                             let id = SessionId(shell.next_session_id);
                                             shell.next_session_id += 1;
-                                            let mut s = Session::new(id, h, shell.palette, window, cx);
+                                            let mut s = Session::new(id, h, shell.palette, None, window, cx);
                                             s.replay = Some("scroll-test.jsonl".into());
                                             s.origin = SessionOrigin::LocalOnly;
                                             sync_refs.push(Rc::downgrade(&s.scroll_sync));
