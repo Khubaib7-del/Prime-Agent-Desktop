@@ -62,6 +62,7 @@ use crate::{
     motion::{self, Curve, Reveal, Tween},
     palette::{self, CommandPalette},
     pane_tabs::{self, PaneTabs, Pins, TabKind},
+    placeholder::{self, GhostTypewriter},
     model_catalog::Catalog,
     prefs::{Accent, Prefs, ThemeChoice},
     project::{self, ProjectPreset, ProjectStore},
@@ -169,13 +170,6 @@ const MENTION_ROWS: usize = 40;
 
 const PLACEHOLDER_NEW: &str = "Ask Prime Agent to work on this folder";
 const PLACEHOLDER_FOLLOW: &str = "Ask a follow-up";
-const ROTATING_PLACEHOLDERS: &[&str] = &[
-    "Ask Prime Agent to work on this folder",
-    "Trace a bug or failing test across files",
-    "Refactor a module and verify changes locally",
-    "Explain how this architecture fits together",
-    "Plan a new feature step by step",
-];
 const MAX_PREVIEW_BYTES: u64 = 512 * 1024;
 const TOOL_CMD_INLINE_LINES: usize = 20;
 const TOOL_OUT_INLINE_LINES: usize = 24;
@@ -413,7 +407,9 @@ pub struct Shell {
     glide_sidebar: Glide,
     glide_ctx: Glide,
     glide_sub: Glide,
-    placeholder_ix: usize,
+    placeholder_tw: GhostTypewriter,
+    placeholder_ws_key: Option<PathBuf>,
+    placeholder_dirty_count: usize,
     /// First-party loopback App MCP server & active setting Undo toast.
     app_mcp: Option<AppMcpServer>,
     setting_toast: Option<(AppliedSetting, Instant)>,
@@ -1120,6 +1116,11 @@ impl Shell {
             }
         };
         let explicit_new_session_id = (explicit_new && replay.is_none()).then(|| sessions[active].id);
+        let initial_ws = sessions[active].history.workspace.clone();
+        let initial_hints = placeholder::inspect_workspace(&initial_ws, &[]);
+        let initial_prompts = placeholder::build_prompts(&initial_hints);
+        let placeholder_tw = GhostTypewriter::new(initial_prompts);
+        let placeholder_ws_key = Some(normalize_workspace_key(&initial_ws));
         let active_pane = &sessions[active].history.pane;
         let initial_details_wide = active_pane.wide;
         let initial_details_open = active_pane.shown && active_pane.active.is_some();
@@ -1176,7 +1177,9 @@ impl Shell {
             glide_sidebar: Glide::new(),
             glide_ctx: Glide::new(),
             glide_sub: Glide::new(),
-            placeholder_ix: 0,
+            placeholder_tw,
+            placeholder_ws_key,
+            placeholder_dirty_count: 0,
             app_mcp,
             setting_toast: None,
             last_system_dark,
@@ -1340,7 +1343,9 @@ impl Shell {
             glide_sidebar: Glide::new(),
             glide_ctx: Glide::new(),
             glide_sub: Glide::new(),
-            placeholder_ix: 0,
+            placeholder_tw: GhostTypewriter::new(vec![PLACEHOLDER_NEW.to_owned()]),
+            placeholder_ws_key: None,
+            placeholder_dirty_count: 0,
             app_mcp: None,
             setting_toast: None,
             last_system_dark: true,
@@ -1591,21 +1596,70 @@ impl Shell {
         .detach();
     }
 
+    fn refresh_placeholder_prompts(&mut self, cx: &mut Context<Self>) {
+        let workspace = self.session().history.workspace.clone();
+        let ws_key = normalize_workspace_key(&workspace);
+        let dirty_files: Vec<String> = self
+            .workspace_review()
+            .and_then(|r| r.changes.as_ref())
+            .and_then(|c| c.as_ref().ok())
+            .map(|c| {
+                c.files
+                    .iter()
+                    .take(12)
+                    .map(|f| f.path.to_string_lossy().replace('\\', "/"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let dirty_count = dirty_files.len();
+        if self.placeholder_ws_key.as_ref() == Some(&ws_key)
+            && self.placeholder_dirty_count == dirty_count
+        {
+            return;
+        }
+        self.placeholder_ws_key = Some(ws_key);
+        self.placeholder_dirty_count = dirty_count;
+        let hints = placeholder::inspect_workspace(&workspace, &dirty_files);
+        let prompts = placeholder::build_prompts(&hints);
+        if self.placeholder_tw.set_prompts(prompts)
+            && self.sessions[self.active].conversation.turns.is_empty()
+        {
+            let next = self.placeholder_tw.visible_text();
+            let draft = self.sessions[self.active].draft_input.clone();
+            if draft.read(cx).text().is_empty() {
+                draft.update(cx, |input, cx| input.set_placeholder(&next, cx));
+            }
+        }
+    }
+
     fn start_placeholder_rotator(cx: &mut Context<Self>) {
         cx.spawn(async move |shell, cx| {
+            let mut last = Instant::now();
             loop {
+                let wait_ms = shell
+                    .update(cx, |shell, _| {
+                        shell.placeholder_tw.next_tick_ms(motion::reduced())
+                    })
+                    .unwrap_or(1000);
                 cx.background_executor()
-                    .timer(Duration::from_millis(5500))
+                    .timer(Duration::from_millis(wait_ms))
                     .await;
+                let now = Instant::now();
+                let delta_ms = now.saturating_duration_since(last).as_millis() as u64;
+                last = now;
                 let alive = shell.update(cx, |shell, cx| {
-                    shell.placeholder_ix = (shell.placeholder_ix + 1) % ROTATING_PLACEHOLDERS.len();
-                    let next = ROTATING_PLACEHOLDERS[shell.placeholder_ix];
-                    if shell.sessions[shell.active].conversation.turns.is_empty() {
-                        let draft = shell.sessions[shell.active].draft_input.clone();
-                        let empty_text = draft.read(cx).text().is_empty();
-                        if empty_text {
-                            draft.update(cx, |input, cx| input.set_placeholder(next, cx));
-                        }
+                    shell.refresh_placeholder_prompts(cx);
+                    if !shell.sessions[shell.active].conversation.turns.is_empty() {
+                        return;
+                    }
+                    let draft = shell.sessions[shell.active].draft_input.clone();
+                    if !draft.read(cx).text().is_empty() {
+                        return;
+                    }
+                    let reduced = motion::reduced();
+                    if shell.placeholder_tw.advance(delta_ms, reduced) {
+                        let next = shell.placeholder_tw.visible_text();
+                        draft.update(cx, |input, cx| input.set_placeholder(&next, cx));
                     }
                 });
                 if alive.is_err() {
@@ -2320,6 +2374,7 @@ impl Shell {
         }
         // The pane follows the session: its tabs, open or closed, normal or wide.
         self.sync_pane(true, cx);
+        self.refresh_placeholder_prompts(cx);
         self.probe_change_count(index, cx);
         self.sync_app_mcp();
         self.save_prefs();
@@ -4649,6 +4704,9 @@ impl Shell {
                         if normalize_workspace_key(&s.history.workspace) == key {
                             s.git_change_count = count;
                         }
+                    }
+                    if normalize_workspace_key(&shell.session().history.workspace) == key {
+                        shell.refresh_placeholder_prompts(cx);
                     }
                     if let Some(idx) = reselect {
                         shell.select_change(idx, cx);
