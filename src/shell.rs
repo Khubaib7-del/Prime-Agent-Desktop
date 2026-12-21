@@ -5,7 +5,7 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
@@ -22,7 +22,7 @@ use gpui::{
 use crate::popover::{Popovers, Triggers};
 use pad_core::draft_store::{DraftStore, DraftTarget, SaveOutcome, normalize_selection};
 use pad_core::viewport_store::{
-    InspectorViewState, ViewportAnchor, ViewportSaveOutcome, ViewportStore,
+    ExpansionState, InspectorViewState, ViewportAnchor, ViewportSaveOutcome, ViewportStore,
 };
 use prime_ui_core::{
     AgentState, ClockMs,
@@ -365,11 +365,7 @@ pub struct Shell {
     /// Engine sessions discovered by `session/list` queued until `render` has a `&mut Window`.
     pending_engine_sessions: Vec<History>,
     storage_error: Option<String>,
-    /// Activity groups the user opened or closed, by (session key, turn, first step).
-    toggled_groups: BTreeSet<(String, usize, usize)>,
     collapsed_projects: BTreeSet<PathBuf>,
-    /// Long activity groups the user unfolded completely.
-    full_groups: BTreeSet<(String, usize, usize)>,
     /// Subagent rows whose trail is open when `subagents_expand_all` is false (folded when true).
     subagents_expand_all: bool,
     /// The tool call "Show in transcript" last jumped to: (session key, turn, tool call id).
@@ -519,7 +515,12 @@ struct Session {
     /// Lightweight workspace git change count probe (also updated while Review tab is closed).
     git_change_count: Option<usize>,
     git_probe_req: u64,
-    /// Expanded full-output tool drawer keys (`{id_prefix}-{turn}-{index}`) & expanded fenced code blocks.
+    /// Explicit open/closed overrides for activity groups, keyed by `"{turn}:{first_step}"`
+    /// (or `"{turn}:prior:{first_step}"`). Prevents live→settled polarity flips.
+    group_overrides: BTreeMap<String, bool>,
+    /// Long activity groups the user unfolded completely.
+    full_groups: BTreeSet<String>,
+    /// Expanded full-output tool drawer keys (`{turn}:{id_prefix}:{index}`) & session-relative code blocks.
     expanded_full_tools: HashSet<String>,
     expanded_code_blocks: HashSet<String>,
     shimmer: Shimmer,
@@ -750,6 +751,10 @@ impl Session {
             .as_ref()
             .map(|r| r.inspector.clone())
             .unwrap_or_default();
+        let initial_expansion = loaded_viewport
+            .as_ref()
+            .map(|r| r.expansion.clone())
+            .unwrap_or_default();
         let (initial_draft, initial_sel, initial_rev, draft_base_revision) =
             if let Some(store) = draft_store
                 && let Ok(Some(rec)) = store.load(&history.workspace, &draft_target)
@@ -850,6 +855,14 @@ impl Session {
         let saved_preview_rel = initial_inspector.preview_rel_path;
         let saved_preview_line = initial_inspector.preview_line;
         let saved_preview_raw = initial_inspector.preview_raw;
+        let group_overrides = initial_expansion.group_overrides;
+        let full_groups: BTreeSet<String> = initial_expansion.full_groups.into_iter().collect();
+        let expanded_full_tools: HashSet<String> =
+            initial_expansion.expanded_tools.into_iter().collect();
+        let expanded_code_blocks: HashSet<String> =
+            initial_expansion.expanded_code_blocks.into_iter().collect();
+        let plan_collapsed = initial_expansion.plan_collapsed;
+        let plan_minimized = initial_expansion.plan_minimized;
         Self {
             id,
             history,
@@ -895,8 +908,10 @@ impl Session {
             preview_scroll: ScrollHandle::new(),
             git_change_count: None,
             git_probe_req: 0,
-            expanded_full_tools: HashSet::new(),
-            expanded_code_blocks: HashSet::new(),
+            group_overrides,
+            full_groups,
+            expanded_full_tools,
+            expanded_code_blocks,
             shimmer: Shimmer::new(ShimmerVariant::default()),
             status: None,
             caps: AgentCaps::default(),
@@ -905,8 +920,8 @@ impl Session {
             mode: ModeEnvelope::Code,
             permission_mode,
             plan: initial_plan,
-            plan_collapsed: false,
-            plan_minimized: false,
+            plan_collapsed,
+            plan_minimized,
             todo_input,
             queued_prompts: Vec::new(),
             steer_picked_up_at: None,
@@ -1102,9 +1117,7 @@ impl Shell {
             synced_workspaces: HashSet::new(),
             pending_engine_sessions: Vec::new(),
             storage_error: storage_error.take(),
-            toggled_groups: BTreeSet::new(),
             collapsed_projects,
-            full_groups: BTreeSet::new(),
             subagents_expand_all: false,
             focused_tool: None,
             last_tick_s: 0,
@@ -1268,9 +1281,7 @@ impl Shell {
             synced_workspaces: HashSet::new(),
             pending_engine_sessions: Vec::new(),
             storage_error: None,
-            toggled_groups: BTreeSet::new(),
             collapsed_projects: BTreeSet::new(),
-            full_groups: BTreeSet::new(),
             subagents_expand_all: false,
             focused_tool: None,
             last_tick_s: 0,
@@ -2744,13 +2755,19 @@ impl Shell {
     }
 
     fn toggle_tool_expanded(&mut self, is_prior: bool, turn: usize, index: usize, cx: &mut Context<Self>) {
-        let session = &mut self.sessions[self.active];
+        let active = self.active;
+        let mut changed = false;
+        let session = &mut self.sessions[active];
         session.list.pause_following_tail();
         if let Some(t) = session.conversation.turns.get_mut(turn) {
             let steps = if is_prior { &mut t.prior_steps } else { &mut t.steps };
             if let Some(Step::Tool(tool)) = steps.get_mut(index) {
                 tool.expanded = !tool.expanded;
+                changed = true;
             }
+        }
+        if changed {
+            self.save_session(active, cx);
         }
         self.remeasure(turn);
         cx.notify();
@@ -3257,6 +3274,7 @@ impl Shell {
         {
             return false;
         }
+        session.prune_expansions_from_turn(turn_index);
         session.scroll_sync.invalidate();
         session.list.reset(session.conversation.turns.len());
         session.list.set_follow_mode(FollowMode::Tail);
@@ -3264,6 +3282,7 @@ impl Shell {
         session.recall = None;
         let content = vec![serde_json::json!({"type":"text","text":wire_prompt})];
         let ok = self.dispatch_after_checkpoint(index, turn_index, content, cx);
+        self.persist_viewport_state(index, None, cx);
         self.save_session(index, cx);
         self.save_prefs();
         cx.notify();
@@ -4818,6 +4837,25 @@ impl Shell {
         }
     }
 
+    fn snapshot_expansion_state(&self, index: usize) -> ExpansionState {
+        let session = &self.sessions[index];
+        let mut full_groups: Vec<String> = session.full_groups.iter().cloned().collect();
+        full_groups.sort();
+        let mut expanded_tools: Vec<String> = session.expanded_full_tools.iter().cloned().collect();
+        expanded_tools.sort();
+        let mut expanded_code_blocks: Vec<String> =
+            session.expanded_code_blocks.iter().cloned().collect();
+        expanded_code_blocks.sort();
+        ExpansionState {
+            group_overrides: session.group_overrides.clone(),
+            full_groups,
+            expanded_tools,
+            expanded_code_blocks,
+            plan_collapsed: session.plan_collapsed,
+            plan_minimized: session.plan_minimized,
+        }
+    }
+
     fn persist_viewport_state(
         &mut self,
         index: usize,
@@ -4840,10 +4878,7 @@ impl Shell {
         let base_rev = session.viewport_base_revision;
         let existing = self.viewport_store.load(&workspace, &key).ok().flatten();
         let anchor = anchor_override.or_else(|| existing.as_ref().and_then(|r| r.anchor.clone()));
-        let expansion = existing
-            .as_ref()
-            .map(|r| r.expansion.clone())
-            .unwrap_or_default();
+        let expansion = self.snapshot_expansion_state(index);
         let inspector = self.snapshot_inspector_state(index);
         match self.viewport_store.save(
             &workspace,
@@ -5623,6 +5658,8 @@ impl Shell {
         session.queued_prompts.clear();
         session.permissions.clear();
         session.pager = Pager::default();
+        session.group_overrides.clear();
+        session.full_groups.clear();
         session.expanded_full_tools.clear();
         session.expanded_code_blocks.clear();
         session.preview = None;
@@ -8677,7 +8714,9 @@ impl Shell {
                             .child(icon("list-checks", 12., p.subtle))
                             .child(format!("Tasks · {done}/{total}"))
                             .on_click(cx.listener(|shell, _, _, cx| {
-                                shell.sessions[shell.active].plan_minimized = false;
+                                let active = shell.active;
+                                shell.sessions[active].plan_minimized = false;
+                                shell.persist_viewport_state(active, None, cx);
                                 cx.notify();
                             })),
                     ),
@@ -8738,7 +8777,9 @@ impl Shell {
                                         .child(icon("minimize-2", 12., p.subtle))
                                         .on_click(cx.listener(|shell, _, _, cx| {
                                             cx.stop_propagation();
-                                            shell.sessions[shell.active].plan_minimized = true;
+                                            let active = shell.active;
+                                            shell.sessions[active].plan_minimized = true;
+                                            shell.persist_viewport_state(active, None, cx);
                                             cx.notify();
                                         })),
                                 )
@@ -8748,8 +8789,10 @@ impl Shell {
                                     p.subtle,
                                 ))
                                 .on_click(cx.listener(|shell, _, _, cx| {
-                                    let s = &mut shell.sessions[shell.active];
+                                    let active = shell.active;
+                                    let s = &mut shell.sessions[active];
                                     s.plan_collapsed = !s.plan_collapsed;
+                                    shell.persist_viewport_state(active, None, cx);
                                     cx.notify();
                                 })),
                         )
@@ -9564,31 +9607,26 @@ impl Shell {
                     }
                 }
                 Err(group) => {
-                    let toggle_key = (
-                        format!("{id_prefix}:{key}"),
-                        turn_index,
-                        group.range.start,
-                    );
-                    let default_key = (key.to_owned(), turn_index, group.range.start);
                     let lookup_key = if id_prefix == "md" {
-                        default_key
+                        ExpansionState::group_key(turn_index, group.range.start)
                     } else {
-                        toggle_key
+                        format!("{turn_index}:{id_prefix}:{}", group.range.start)
                     };
-                    let toggled = self.toggled_groups.contains(&lookup_key);
+                    let explicit = self
+                        .session()
+                        .group_overrides
+                        .get(&lookup_key)
+                        .copied();
                     let slice = &steps[group.range.clone()];
                     let has_failed = slice
                         .iter()
                         .any(|step| matches!(step, Step::Tool(tool) if tool.failed()));
-                    // Live groups, single-step groups, and groups with a failed tool start open.
-                    let open = if live || slice.len() == 1 || has_failed {
-                        !toggled
-                    } else {
-                        toggled
-                    };
+                    // Explicit user overrides persist stably across live → settled transitions.
+                    let open = resolve_group_open(explicit, live, slice.len() == 1 || has_failed);
                     let mut trail = div().flex().flex_col().gap(px(2.));
                     if slice.len() > 1 {
                         let k = lookup_key.clone();
+                        let next_open = !open;
                         trail = trail.child(
                             div()
                                 .id(ElementId::Name(
@@ -9610,17 +9648,19 @@ impl Shell {
                                     p.subtle,
                                 ))
                                 .on_click(self.on(move |shell, _: &ClickEvent, _, cx| {
-                                    shell.sessions[shell.active].list.pause_following_tail();
-                                    if !shell.toggled_groups.remove(&k) {
-                                        shell.toggled_groups.insert(k.clone());
-                                    }
+                                    let active = shell.active;
+                                    shell.sessions[active].list.pause_following_tail();
+                                    shell.sessions[active]
+                                        .group_overrides
+                                        .insert(k.clone(), next_open);
+                                    shell.persist_viewport_state(active, None, cx);
                                     shell.remeasure(turn_index);
                                     cx.notify();
                                 })),
                         );
                     }
                     if open {
-                        let full = self.full_groups.contains(&lookup_key);
+                        let full = self.session().full_groups.contains(&lookup_key);
                         let hidden = if full {
                             0
                         } else {
@@ -9650,8 +9690,10 @@ impl Shell {
                                         if hidden == 1 { "step" } else { "steps" }
                                     ))
                                     .on_click(self.on(move |shell, _: &ClickEvent, _, cx| {
-                                        shell.sessions[shell.active].list.pause_following_tail();
-                                        shell.full_groups.insert(k.clone());
+                                        let active = shell.active;
+                                        shell.sessions[active].list.pause_following_tail();
+                                        shell.sessions[active].full_groups.insert(k.clone());
+                                        shell.persist_viewport_state(active, None, cx);
                                         shell.remeasure(turn_index);
                                         cx.notify();
                                     })),
@@ -9700,6 +9742,8 @@ impl Shell {
         let code_actions = {
             let map = Rc::clone(&feedback_map);
             let expanded_codes = session.expanded_code_blocks.clone();
+            let code_session_key = key.to_owned();
+            let code_session_key_toggle = key.to_owned();
             let weak_copy = self.weak.clone();
             let weak_export = self.weak.clone();
             let weak_fold = self.weak.clone();
@@ -9717,15 +9761,20 @@ impl Shell {
                         shell.export_markdown_file(fb_key, name, text, window, cx);
                     });
                 }),
-                is_code_expanded: Some(Rc::new(move |k| expanded_codes.contains(k))),
+                is_code_expanded: Some(Rc::new(move |k| {
+                    let rel = relative_code_block_key(turn_index, &code_session_key, k);
+                    expanded_codes.contains(&rel)
+                })),
                 on_toggle_code_fold: Some(Rc::new(move |k, _, cx| {
+                    let rel = relative_code_block_key(turn_index, &code_session_key_toggle, &k);
                     let _ = weak_fold.update(cx, |shell, cx| {
                         let active = shell.active;
                         shell.sessions[active].list.pause_following_tail();
                         let set = &mut shell.sessions[active].expanded_code_blocks;
-                        if !set.remove(&k) {
-                            set.insert(k);
+                        if !set.remove(&rel) {
+                            set.insert(rel);
                         }
+                        shell.persist_viewport_state(active, None, cx);
                         shell.remeasure(turn_index);
                         cx.notify();
                     });
@@ -10711,7 +10760,9 @@ impl Shell {
                             .when(expandable, |row| {
                                 row.child(icon(if thought.expanded { "chevron-down" } else { "chevron-right" }, 13., p.subtle))
                                     .on_click(self.on(move |shell, _: &ClickEvent, _, cx| {
-                                        let session = &mut shell.sessions[shell.active];
+                                        let active = shell.active;
+                                        let mut changed = false;
+                                        let session = &mut shell.sessions[active];
                                         session.list.pause_following_tail();
                                         if let Some(t_obj) = session.conversation.turns.get_mut(turn) {
                                             let list = if is_prior { &mut t_obj.prior_steps } else { &mut t_obj.steps };
@@ -10719,7 +10770,11 @@ impl Shell {
                                                 && thought_row_presentation(t, live).expandable
                                             {
                                                 t.expanded = !t.expanded;
+                                                changed = true;
                                             }
+                                        }
+                                        if changed {
+                                            shell.save_session(active, cx);
                                         }
                                         shell.remeasure(turn);
                                         cx.notify();
@@ -10855,7 +10910,7 @@ impl Shell {
                         let out_copy = tool.output.clone();
                         let cmd_fb_key = format!("tool-cmd-{id_prefix}-{key_id}");
                         let out_fb_key = format!("tool-out-{id_prefix}-{key_id}");
-                        let full_key = format!("{id_prefix}-{turn}-{index}");
+                        let full_key = format!("{turn}:{id_prefix}:{index}");
                         let show_all = self.session().expanded_full_tools.contains(&full_key);
                         let cmd_fb = self.feedback_label(&cmd_fb_key).map(str::to_owned);
                         let out_fb = self.feedback_label(&out_fb_key).map(str::to_owned);
@@ -11110,11 +11165,13 @@ impl Shell {
                                                 format!("Show all {total_lines} lines")
                                             })
                                             .on_click(self.on(move |shell, _: &ClickEvent, _, cx| {
-                                                let s = &mut shell.sessions[shell.active];
+                                                let active = shell.active;
+                                                let s = &mut shell.sessions[active];
                                                 s.list.pause_following_tail();
                                                 if !s.expanded_full_tools.remove(&toggle_k) {
                                                     s.expanded_full_tools.insert(toggle_k.clone());
                                                 }
+                                                shell.persist_viewport_state(active, None, cx);
                                                 shell.remeasure(turn);
                                                 cx.notify();
                                             })),
@@ -12613,37 +12670,28 @@ impl Shell {
         };
         let key = session.history.key.clone();
         let steps = &session.conversation.turns[turn].steps;
-        let live = session.conversation.busy && turn + 1 == session.conversation.turns.len();
         if let Some(group) = groups(steps)
             .into_iter()
             .filter_map(Result::err)
             .find(|group| group.range.contains(&index))
         {
-            let k = (key.clone(), turn, group.range.start);
-            let has_failed = steps[group.range.clone()]
-                .iter()
-                .any(|step| matches!(step, Step::Tool(tool) if tool.failed()));
-            let opens_by_default = live || group.range.len() == 1 || has_failed;
-            let open = opens_by_default != self.toggled_groups.contains(&k);
-            if !open {
-                if opens_by_default {
-                    self.toggled_groups.remove(&k);
-                } else {
-                    self.toggled_groups.insert(k.clone());
-                }
-            }
-            self.full_groups.insert(k);
+            let k = ExpansionState::group_key(turn, group.range.start);
+            self.sessions[self.active].group_overrides.insert(k.clone(), true);
+            self.sessions[self.active].full_groups.insert(k);
         }
-        let session = &mut self.sessions[self.active];
+        let active = self.active;
+        let session = &mut self.sessions[active];
         if let Some(Step::Tool(tool)) = session.conversation.turns[turn].steps.get_mut(index) {
             tool.expanded = true;
         }
-        session.list.set_follow_mode(FollowMode::Normal);
+        session.list.set_follow_mode(FollowMode::Tail);
         session.list.scroll_to(ListOffset {
             item_ix: turn,
             offset_in_item: px(0.),
         });
         self.focused_tool = Some((key, turn, id.to_owned()));
+        self.persist_viewport_state(active, None, cx);
+        self.save_session(active, cx);
         self.remeasure(turn);
         cx.notify();
     }
@@ -14229,6 +14277,39 @@ struct StartupPlan {
     fallback: StartupFallback,
 }
 
+/// Resolves whether a tool/thought activity group is expanded using an explicit user override
+/// when present, so collapsing a live group stays collapsed once it settles.
+fn resolve_group_open(explicit: Option<bool>, live: bool, single_or_failed: bool) -> bool {
+    explicit.unwrap_or(live || single_or_failed)
+}
+
+/// Converts a markdown code-block fold key into a session-relative `"{turn}:{suffix}"` key.
+fn relative_code_block_key(turn_index: usize, session_key: &str, raw_key: &str) -> String {
+    let needle = format!("-{session_key}-");
+    if let Some((_, rest)) = raw_key.split_once(&needle) {
+        format!("{turn_index}:{rest}")
+    } else {
+        format!("{turn_index}:{raw_key}")
+    }
+}
+
+fn leading_turn_from_key(key: &str) -> Option<usize> {
+    key.split(':').next()?.parse().ok()
+}
+
+impl Session {
+    fn prune_expansions_from_turn(&mut self, turn_index: usize) {
+        self.group_overrides
+            .retain(|k, _| leading_turn_from_key(k).is_none_or(|t| t < turn_index));
+        self.full_groups
+            .retain(|k| leading_turn_from_key(k).is_none_or(|t| t < turn_index));
+        self.expanded_full_tools
+            .retain(|k| leading_turn_from_key(k).is_none_or(|t| t < turn_index));
+        self.expanded_code_blocks
+            .retain(|k| leading_turn_from_key(k).is_none_or(|t| t < turn_index));
+    }
+}
+
 /// True only when an async send/steer acknowledgment matches the user's current draft revision,
 /// preventing delayed acknowledgments from wiping newer follow-up edits.
 fn should_clear_draft_on_ack(current_revision: u64, submitted_revision: u64) -> bool {
@@ -14800,6 +14881,45 @@ mod tests {
         assert!(should_restore_rejected_draft(5, 5));
         assert!(!should_restore_rejected_draft(6, 5));
         assert!(!should_restore_rejected_draft(0, 1));
+    }
+
+    #[test]
+    fn group_override_stays_closed_across_live_to_settled() {
+        // Default: live multi-step opens; settled multi-step closes.
+        assert!(resolve_group_open(None, true, false));
+        assert!(!resolve_group_open(None, false, false));
+        // User explicitly collapsed while live -> stays closed once settled!
+        assert!(!resolve_group_open(Some(false), true, false));
+        assert!(!resolve_group_open(Some(false), false, false));
+        // User explicitly opened settled group -> stays open.
+        assert!(resolve_group_open(Some(true), false, false));
+    }
+
+    #[test]
+    fn relative_code_block_key_strips_session_key_and_prunes_by_turn() {
+        let k = relative_code_block_key(2, "sess-abc", "md-sess-abc-2-0-0-code-fold");
+        assert_eq!(k, "2:2-0-0-code-fold");
+        assert_eq!(leading_turn_from_key(&k), Some(2));
+        assert_eq!(leading_turn_from_key("0:md:3"), Some(0));
+    }
+
+    #[test]
+    fn persisted_opaque_thought_with_expanded_true_never_expands() {
+        use crate::conversation::Thought;
+        for opaque in [
+            "rt1.deadbeefcafebabe",
+            "#1.0.opaque-envelope",
+            "gAAAAABlXyZ1234567890abcdef1234567890abcdef",
+        ] {
+            let th = Thought {
+                text: opaque.to_owned(),
+                expanded: true,
+                ..Thought::default()
+            };
+            let pres = thought_row_presentation(&th, false);
+            assert!(!pres.expandable, "opaque payload must not be expandable: {opaque}");
+            assert!(pres.expanded_markdown.is_none(), "opaque payload must not render markdown: {opaque}");
+        }
     }
 
     #[test]
