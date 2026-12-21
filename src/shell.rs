@@ -299,6 +299,17 @@ impl Render for TabDrag {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct SessionId(u64);
 
+/// In-flight `session/prompt` draft saved for delayed `PromptAccepted` disk clearing or
+/// rollback if the send fails before the engine accepts it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingSendDraft {
+    post_clear_rev: u64,
+    submitted_text: String,
+    submitted_sel: std::ops::Range<usize>,
+    submitted_reversed: bool,
+    submitted_target: DraftTarget,
+}
+
 #[derive(Default)]
 struct WorkspaceChanges {
     request: u64,
@@ -474,8 +485,8 @@ struct Session {
     draft_dirty: bool,
     /// Last persisted `(text, selection, reversed)` snapshot used to avoid redundant disk writes.
     draft_last_saved: (String, std::ops::Range<usize>, bool),
-    /// In-flight `session/prompt` draft revision waiting for `AcpEvent::PromptAccepted`.
-    pending_send_draft: Option<(u64, DraftTarget)>,
+    /// In-flight `session/prompt` draft waiting for `AcpEvent::PromptAccepted`.
+    pending_send_draft: Option<PendingSendDraft>,
     /// In-flight mid-turn steering message ID and draft revision waiting for acknowledgment.
     pending_steer_draft: Option<(String, u64)>,
     sent: Vec<String>,
@@ -1815,65 +1826,56 @@ impl Shell {
                 return;
             }
             AcpEvent::PromptAccepted => {
-                if let Some((submitted_rev, submitted_target)) = session.pending_send_draft.take() {
+                if let Some(pending) = session.pending_send_draft.take() {
                     let current_rev = session.draft_revision;
                     let current_target = session.draft_target.clone();
                     let workspace = session.history.workspace.clone();
-                    let clear_editor = should_clear_draft_on_ack(current_rev, submitted_rev);
-                    if clear_editor {
-                        let draft_input = session.draft_input.clone();
-                        session.attachments.clear();
-                        session.pasted.clear();
-                        session.recall_draft = None;
-                        session.mentions.clear();
-                        session.mention_dismissed = None;
-                        session.reply_to = None;
-                        session.draft_revision = session.draft_revision.saturating_add(1);
+                    let should_clear_store =
+                        should_clear_draft_on_ack(current_rev, pending.post_clear_rev);
+                    if should_clear_store {
                         session.draft_last_saved = (String::new(), 0..0, false);
                         session.draft_dirty = false;
-                        self.mention_popup = None;
-                        draft_input.update(cx, |draft, cx| {
-                            draft.set_popup(false);
-                            draft.set_chips(Vec::new(), cx);
-                            draft.restore_state("", 0..0, false, cx);
-                            draft.set_placeholder(PLACEHOLDER_FOLLOW, cx);
-                        });
                         if session.replay.is_none() {
-                            if submitted_target == current_target {
+                            if pending.submitted_target == current_target {
                                 let base = session.draft_base_revision;
                                 if let Ok(SaveOutcome::Cleared { revision }) =
-                                    self.draft_store.clear(&workspace, &submitted_target, base, &self.window_writer_id)
+                                    self.draft_store.clear(
+                                        &workspace,
+                                        &pending.submitted_target,
+                                        base,
+                                        &self.window_writer_id,
+                                    )
                                 {
                                     self.sessions[index].draft_base_revision = revision;
                                 }
-                            } else if submitted_target == DraftTarget::NewChat {
+                            } else if pending.submitted_target == DraftTarget::NewChat {
                                 let base = self
                                     .draft_store
-                                    .load(&workspace, &submitted_target)
+                                    .load(&workspace, &pending.submitted_target)
                                     .ok()
                                     .flatten()
                                     .map_or(0, |r| r.revision);
                                 let _ = self.draft_store.clear(
                                     &workspace,
-                                    &submitted_target,
+                                    &pending.submitted_target,
                                     base,
                                     &self.window_writer_id,
                                 );
                             }
                         }
                     } else if session.replay.is_none()
-                        && submitted_target == DraftTarget::NewChat
+                        && pending.submitted_target == DraftTarget::NewChat
                         && current_target != DraftTarget::NewChat
                     {
                         let base = self
                             .draft_store
-                            .load(&workspace, &submitted_target)
+                            .load(&workspace, &pending.submitted_target)
                             .ok()
                             .flatten()
                             .map_or(0, |r| r.revision);
                         let _ = self.draft_store.clear(
                             &workspace,
-                            &submitted_target,
+                            &pending.submitted_target,
                             base,
                             &self.window_writer_id,
                         );
@@ -2092,8 +2094,11 @@ impl Shell {
             event => event,
         };
         if matches!(event, AcpEvent::TurnFailed { .. } | AcpEvent::Disconnected { .. }) {
-            session.pending_send_draft = None;
+            self.restore_rejected_send_draft(index, cx);
+        } else if matches!(event, AcpEvent::TurnEnded { .. }) {
+            self.sessions[index].pending_send_draft = None;
         }
+        let session = &mut self.sessions[index];
         if let AcpEvent::Disconnected { message, .. } = &event {
             session.connection_gen += 1;
             session.agent = None;
@@ -2822,7 +2827,7 @@ impl Shell {
                 dispatched.set(true);
                 if shell.sessions[idx].conversation.stopping {
                     shell.sessions[idx].pending_turn_cp = None;
-                    shell.sessions[idx].pending_send_draft = None;
+                    shell.restore_rejected_send_draft(idx, cx);
                     shell.agent_event(
                         idx,
                         AcpEvent::TurnEnded {
@@ -2840,7 +2845,7 @@ impl Shell {
                     .as_ref()
                     .is_some_and(|agent| agent.prompt(content));
                 if !ok {
-                    shell.sessions[idx].pending_send_draft = None;
+                    shell.restore_rejected_send_draft(idx, cx);
                     shell.agent_event(
                         idx,
                         AcpEvent::Disconnected {
@@ -2895,13 +2900,17 @@ impl Shell {
         {
             return;
         }
-        let raw_prompt = self.sessions[index].draft_input.read(cx).text().to_owned();
+        let (raw_prompt, raw_sel, raw_rev) = {
+            let read = self.sessions[index].draft_input.read(cx);
+            let (sel, rev) = read.selection();
+            (read.text().to_owned(), sel, rev)
+        };
         let session = &self.sessions[index];
         if raw_prompt.trim().is_empty() && session.attachments.is_empty() && session.pasted.is_empty() {
             return;
         }
         let prompt = if session.pasted.is_empty() {
-            raw_prompt
+            raw_prompt.clone()
         } else {
             let mut blocks = Vec::new();
             for item in &session.pasted {
@@ -2950,7 +2959,6 @@ impl Shell {
             .iter()
             .map(|attachment| attachment.name.clone())
             .collect();
-        let submitted_rev = self.sessions[index].draft_revision;
         let submitted_target = self.sessions[index].draft_target.clone();
         if self.dispatch_prompt(index, prompt, names, content, cx) {
             let draft_input = {
@@ -2958,9 +2966,32 @@ impl Shell {
                 if let Some(last_turn) = session.conversation.turns.last_mut() {
                     last_turn.reply_to = reply;
                 }
-                session.pending_send_draft = Some((submitted_rev, submitted_target));
+                session.attachments.clear();
+                session.pasted.clear();
+                session.recall_draft = None;
+                session.mentions.clear();
+                session.mention_dismissed = None;
+                session.reply_to = None;
+                session.draft_revision = session.draft_revision.saturating_add(1);
+                session.draft_dirty = false;
                 session.draft_input.clone()
             };
+            self.mention_popup = None;
+            draft_input.update(cx, |draft, cx| {
+                draft.set_popup(false);
+                draft.set_chips(Vec::new(), cx);
+                draft.restore_state("", 0..0, false, cx);
+                draft.set_placeholder(PLACEHOLDER_FOLLOW, cx);
+            });
+            let post_clear_rev = self.sessions[index].draft_revision;
+            self.sessions[index].draft_dirty = false;
+            self.sessions[index].pending_send_draft = Some(PendingSendDraft {
+                post_clear_rev,
+                submitted_text: raw_prompt,
+                submitted_sel: raw_sel,
+                submitted_reversed: raw_rev,
+                submitted_target,
+            });
             let handle = draft_input.read(cx).focus_handle().clone();
             window.focus(&handle, cx);
         } else {
@@ -4700,6 +4731,35 @@ impl Shell {
                 self.storage_error = Some(format!("Draft · {error}"));
             }
         }
+    }
+
+    fn restore_rejected_send_draft(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(session) = self.sessions.get_mut(index) else {
+            return;
+        };
+        let Some(pending) = session.pending_send_draft.take() else {
+            return;
+        };
+        if !should_restore_rejected_draft(session.draft_revision, pending.post_clear_rev) {
+            return;
+        }
+        let (norm_sel, norm_rev) = normalize_selection(
+            &pending.submitted_text,
+            pending.submitted_sel,
+            pending.submitted_reversed,
+        );
+        let placeholder = if session.conversation.turns.is_empty() {
+            PLACEHOLDER_NEW
+        } else {
+            PLACEHOLDER_FOLLOW
+        };
+        let draft_input = session.draft_input.clone();
+        session.draft_revision = session.draft_revision.saturating_add(1);
+        session.draft_dirty = true;
+        draft_input.update(cx, |draft, cx| {
+            draft.restore_state(&pending.submitted_text, norm_sel, norm_rev, cx);
+            draft.set_placeholder(placeholder, cx);
+        });
     }
 
     fn clear_session_draft_if_rev(&mut self, index: usize, submitted_rev: u64, cx: &mut Context<Self>) {
@@ -13962,6 +14022,12 @@ fn should_clear_draft_on_ack(current_revision: u64, submitted_revision: u64) -> 
     current_revision == submitted_revision
 }
 
+/// True only when an async send failed before acceptance and the user has not typed a newer
+/// follow-up draft since the composer was cleared on send.
+fn should_restore_rejected_draft(current_revision: u64, post_clear_revision: u64) -> bool {
+    current_revision == post_clear_revision
+}
+
 /// Computes `(last_active_session, prefer_new_on_launch)` for `Prefs` without mutating disk.
 fn compute_saved_selection(
     active_restorable_key: Option<&str>,
@@ -14514,6 +14580,13 @@ mod tests {
         assert!(should_clear_draft_on_ack(3, 3));
         assert!(!should_clear_draft_on_ack(4, 3));
         assert!(!should_clear_draft_on_ack(0, 1));
+    }
+
+    #[test]
+    fn rejected_send_restores_only_if_composer_untouched_since_clear() {
+        assert!(should_restore_rejected_draft(5, 5));
+        assert!(!should_restore_rejected_draft(6, 5));
+        assert!(!should_restore_rejected_draft(0, 1));
     }
 
     #[test]
