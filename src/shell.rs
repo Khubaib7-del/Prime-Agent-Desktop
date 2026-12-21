@@ -580,6 +580,14 @@ struct Session {
     saved_preview_rel: Option<String>,
     saved_preview_line: Option<usize>,
     saved_preview_raw: bool,
+    /// Anchor waiting to be clamped/reconciled after GPUI finishes laying out the transcript.
+    pending_restore_anchor: Option<ViewportAnchor>,
+    /// Monotonic generation counter for debounced scroll-position disk flushes.
+    viewport_flush_gen: u64,
+    /// Last laid-out transcript viewport `(width, height)` captured by the post-layout probe.
+    last_layout_size: Rc<Cell<(f32, f32)>>,
+    /// Guard preventing duplicate deferred post-layout reconciliations in the same frame.
+    layout_reconcile_pending: Rc<Cell<bool>>,
     /// Deleted from the sidebar: hidden, never saved again.
     deleted: bool,
 }
@@ -816,7 +824,25 @@ impl Session {
         let context_window = model_window(&pickers);
         let list = ListState::new(turns.len(), ListAlignment::Top, px(800.));
         list.set_follow_mode(FollowMode::Tail);
-        let scroll_sync = ScrollSync::new(turns.len().saturating_sub(1));
+        let initial_anchor = loaded_viewport
+            .as_ref()
+            .and_then(|r| r.anchor.as_ref())
+            .and_then(|a| a.clamped_for_turns(turns.len()));
+        let mut pending_restore_anchor = None;
+        if let Some(ref anchor) = initial_anchor
+            && !anchor.follow_tail
+        {
+            list.scroll_to(ListOffset {
+                item_ix: anchor.turn_index,
+                offset_in_item: px(anchor.offset_in_item_px),
+            });
+            pending_restore_anchor = Some(anchor.clone());
+        }
+        let scroll_sync = ScrollSync::new(
+            initial_anchor
+                .as_ref()
+                .map_or_else(|| turns.len().saturating_sub(1), |a| a.turn_index),
+        );
         attach_transcript_scroll_handler(&list, id, Rc::clone(&scroll_sync), cx.weak_entity());
         let todo_input = cx.new(|cx| {
             let mut input = ImeInput::new(cx, "Add task…");
@@ -947,6 +973,10 @@ impl Session {
             saved_preview_rel,
             saved_preview_line,
             saved_preview_raw,
+            pending_restore_anchor,
+            viewport_flush_gen: 0,
+            last_layout_size: Rc::new(Cell::new((0., 0.))),
+            layout_reconcile_pending: Rc::new(Cell::new(false)),
             deleted: false,
         }
     }
@@ -2083,6 +2113,23 @@ impl Shell {
             AcpEvent::ReplayDone => {
                 session.replaying = false;
                 session.skip_replay = false;
+                let turn_count = session.conversation.turns.len();
+                if let Some(anchor) = session
+                    .pending_restore_anchor
+                    .clone()
+                    .and_then(|a| a.clamped_for_turns(turn_count))
+                {
+                    if !anchor.follow_tail {
+                        session.list.set_follow_mode(FollowMode::Tail);
+                        session.list.scroll_to(ListOffset {
+                            item_ix: anchor.turn_index,
+                            offset_in_item: px(anchor.offset_in_item_px),
+                        });
+                        session.pending_restore_anchor = Some(anchor);
+                    } else {
+                        session.pending_restore_anchor = None;
+                    }
+                }
                 if session.history.should_persist(&session.conversation.turns, &draft_now) {
                     self.save_session(index, cx);
                 }
@@ -2241,7 +2288,15 @@ impl Shell {
         }
         let prev = self.active;
         self.sessions[prev].scroll_sync.invalidate();
+        self.sessions[prev].viewport_flush_gen =
+            self.sessions[prev].viewport_flush_gen.wrapping_add(1);
+        let prev_anchor = self.capture_viewport_anchor(&self.sessions[prev]);
+        self.persist_viewport_state(prev, prev_anchor, cx);
         self.sessions[index].scroll_sync.invalidate();
+        if self.sessions[index].pending_restore_anchor.is_none() {
+            // Re-run post-layout check on cold switch so Jump-to-latest matches the pane size.
+            self.sessions[index].last_layout_size.set((0., 0.));
+        }
         self.save_session(prev, cx);
         if self.sessions[prev].draft_dirty {
             self.persist_session_draft(prev, cx);
@@ -3761,6 +3816,120 @@ impl Shell {
         }
     }
 
+    fn capture_viewport_anchor(&self, session: &Session) -> Option<ViewportAnchor> {
+        let count = session.conversation.turns.len();
+        if count == 0 {
+            return None;
+        }
+        if session.list.is_following_tail() {
+            return Some(ViewportAnchor {
+                turn_index: count - 1,
+                offset_in_item_px: 0.0,
+                follow_tail: true,
+            });
+        }
+        let top = session.list.logical_scroll_top();
+        ViewportAnchor {
+            turn_index: top.item_ix,
+            offset_in_item_px: f32::from(top.offset_in_item).max(0.0),
+            follow_tail: false,
+        }
+        .clamped_for_turns(count)
+    }
+
+    fn flush_viewport_anchor_now(&mut self, index: usize, cx: &App) {
+        if let Some(s) = self.sessions.get_mut(index) {
+            s.viewport_flush_gen = s.viewport_flush_gen.wrapping_add(1);
+        }
+        let anchor = self
+            .sessions
+            .get(index)
+            .and_then(|s| self.capture_viewport_anchor(s));
+        self.persist_viewport_state(index, anchor, cx);
+    }
+
+    fn schedule_viewport_anchor_flush(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(session) = self.sessions.get_mut(index) else {
+            return;
+        };
+        if session.replay.is_some()
+            || session.deleted
+            || !session
+                .history
+                .should_persist(&session.conversation.turns, &session.history.draft)
+        {
+            return;
+        }
+        session.viewport_flush_gen = session.viewport_flush_gen.wrapping_add(1);
+        let expected_flush_gen = session.viewport_flush_gen;
+        let sid = session.id;
+        cx.spawn(async move |shell, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(180))
+                .await;
+            let _ = shell.update(cx, |shell, cx| {
+                let Some(idx) = shell.index_of(sid) else {
+                    return;
+                };
+                if shell.sessions[idx].viewport_flush_gen != expected_flush_gen {
+                    return;
+                }
+                let anchor = shell.capture_viewport_anchor(&shell.sessions[idx]);
+                shell.persist_viewport_state(idx, anchor, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn reconcile_viewport_after_layout(
+        &mut self,
+        session_id: SessionId,
+        width: f32,
+        height: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(active) = self.sessions.get_mut(self.active) else {
+            return;
+        };
+        if active.id != session_id || active.deleted {
+            return;
+        }
+        active.last_layout_size.set((width, height));
+        let mut need_refresh = false;
+        if let Some(anchor) = active.pending_restore_anchor.take() {
+            let count = active.conversation.turns.len();
+            if let Some(clamped) = anchor.clamped_for_turns(count)
+                && !clamped.follow_tail
+            {
+                let max_y = f32::from(active.list.max_offset_for_scrollbar().y);
+                let cur_y = -f32::from(active.list.scroll_px_offset_for_scrollbar().y);
+                if max_y > 0. && cur_y > max_y + 0.5 {
+                    active.list.scroll_to_end();
+                } else {
+                    active.list.set_follow_mode(FollowMode::Tail);
+                    active.list.scroll_to(ListOffset {
+                        item_ix: clamped.turn_index,
+                        offset_in_item: px(clamped.offset_in_item_px),
+                    });
+                }
+                need_refresh = true;
+            }
+        }
+        let observed = self.measure_scroll_state(&self.sessions[self.active]);
+        if self.sessions[self.active].scroll_sync.last_observed.get() != Some(observed) {
+            self.sessions[self.active]
+                .scroll_sync
+                .last_observed
+                .set(Some(observed));
+            need_refresh = true;
+        }
+        if need_refresh {
+            window.refresh();
+            cx.notify();
+        }
+    }
+
     fn finish_transcript_scroll(
         &mut self,
         session_id: SessionId,
@@ -3768,7 +3937,8 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(active) = self.sessions.get(self.active) else {
+        let active_idx = self.active;
+        let Some(active) = self.sessions.get(active_idx) else {
             return;
         };
         if active.id != session_id
@@ -3783,6 +3953,7 @@ impl Shell {
             window.refresh();
             cx.notify();
         }
+        self.schedule_viewport_anchor_flush(active_idx, cx);
     }
 
     #[cfg(test)]
@@ -4900,14 +5071,18 @@ impl Shell {
     }
 
     fn flush_on_close(&mut self, cx: &App) {
-        if self.sessions[self.active].replay.is_some() {
+        let active = self.active;
+        if self.sessions[active].replay.is_some() {
             return;
         }
-        if self.sessions[self.active].draft_dirty {
-            self.persist_session_draft(self.active, cx);
+        self.sessions[active].viewport_flush_gen =
+            self.sessions[active].viewport_flush_gen.wrapping_add(1);
+        if self.sessions[active].draft_dirty {
+            self.persist_session_draft(active, cx);
         }
-        self.persist_viewport_state(self.active, None, cx);
-        self.save_session(self.active, cx);
+        let anchor = self.capture_viewport_anchor(&self.sessions[active]);
+        self.persist_viewport_state(active, anchor, cx);
+        self.save_session(active, cx);
         self.save_prefs();
     }
 
@@ -9795,7 +9970,7 @@ impl Shell {
             .gap(px(18.))
             .px(px(24.))
             .pt(px(if turn_index == 0 { 20. } else { 10. }))
-            .pb(px(if turn_index + 1 == turns_len { 56. } else { 10. }));
+            .pb(px(if turn_index + 1 == turns_len { 88. } else { 10. }));
 
         let user_group: SharedString = format!("user-turn-{turn_index}").into();
         let user_copy_key = format!("user-copy-{key}-{turn_index}");
@@ -9895,13 +10070,16 @@ impl Shell {
                             .hover(|b| b.bg(p.hover))
                             .cursor_pointer()
                             .on_click(self.on(move |shell, _: &ClickEvent, _, cx| {
-                                let session = &shell.sessions[shell.active];
+                                let active = shell.active;
+                                let session = &shell.sessions[active];
                                 if target_turn < session.conversation.turns.len() {
-                                    session.list.set_follow_mode(FollowMode::Normal);
+                                    session.scroll_sync.invalidate();
+                                    session.list.set_follow_mode(FollowMode::Tail);
                                     session.list.scroll_to(ListOffset {
                                         item_ix: target_turn,
                                         offset_in_item: px(0.),
                                     });
+                                    shell.flush_viewport_anchor_now(active, cx);
                                     cx.notify();
                                 }
                             }))
@@ -13363,7 +13541,8 @@ impl Shell {
                                 .child(bar)
                                 .tooltip(tooltip(p, preview))
                                 .on_click(cx.listener(move |shell, _, _, cx| {
-                                    let session = &shell.sessions[shell.active];
+                                    let active = shell.active;
+                                    let session = &shell.sessions[active];
                                     let count = session.conversation.turns.len();
                                     if i + 1 == count {
                                         session.scroll_sync.invalidate();
@@ -13371,12 +13550,13 @@ impl Shell {
                                         session.list.set_follow_mode(FollowMode::Tail);
                                     } else if i < count {
                                         session.scroll_sync.invalidate();
-                                        session.list.set_follow_mode(FollowMode::Normal);
+                                        session.list.set_follow_mode(FollowMode::Tail);
                                         session.list.scroll_to(ListOffset {
                                             item_ix: i,
                                             offset_in_item: px(0.),
                                         });
                                     }
+                                    shell.flush_viewport_anchor_now(active, cx);
                                     cx.notify();
                                 }))
                         })),
@@ -13494,6 +13674,7 @@ impl Render for Shell {
         let observed_scroll = self.measure_scroll_state(self.session());
         self.session().scroll_sync.last_observed.set(Some(observed_scroll));
         let away = !empty && observed_scroll.away;
+        let show_jump_pill = should_show_jump_pill(away, self.session().last_layout_size.get().1);
         let main = div()
             .flex_1()
             .min_w_0()
@@ -13512,18 +13693,49 @@ impl Render for Shell {
                         .unwrap_or_else(|| div().into_any_element())
                 })
                 .size_full();
+                let probe_sid = self.session().id;
+                let probe_size = Rc::clone(&self.session().last_layout_size);
+                let probe_pending = Rc::clone(&self.session().layout_reconcile_pending);
+                let probe_needs_restore = self.session().pending_restore_anchor.is_some();
+                let probe_weak = self.weak.clone();
+                let layout_probe = canvas(
+                    move |bounds, window, cx| {
+                        let w = f32::from(bounds.size.width);
+                        let h = f32::from(bounds.size.height);
+                        let (prev_w, prev_h) = probe_size.get();
+                        let size_changed = (w - prev_w).abs() > 0.5 || (h - prev_h).abs() > 0.5;
+                        if (size_changed || probe_needs_restore) && !probe_pending.get() {
+                            probe_pending.set(true);
+                            let pending_clear = Rc::clone(&probe_pending);
+                            let weak = probe_weak.clone();
+                            window.defer(cx, move |window, cx| {
+                                pending_clear.set(false);
+                                let _ = weak.update(cx, |shell, cx| {
+                                    shell.reconcile_viewport_after_layout(
+                                        probe_sid, w, h, window, cx,
+                                    );
+                                });
+                            });
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0();
                 div()
                     .flex_1()
                     .min_h_0()
                     .relative()
+                    .overflow_hidden()
                     .child(transcript)
+                    .child(layout_probe)
                     .child(
                         div()
                             .absolute()
                             .bottom_0()
                             .left_0()
                             .right_0()
-                            .h(px(28.))
+                            .h(px(48.))
                             .bg(gpui::linear_gradient(
                                 180.,
                                 gpui::linear_color_stop(p.surface.opacity(0.), 0.),
@@ -13531,30 +13743,42 @@ impl Render for Shell {
                             )),
                     )
                     .children(self.turn_rail(cx))
-                    .when(away, |area| {
+                    .when(show_jump_pill, |area| {
                         area.child(
-                            div().absolute().bottom(px(12.)).w_full().flex().justify_center().child(
-                                div()
-                                    .id("jump-latest")
-                                    .size(px(32.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded_full()
-                                    .bg(p.raised)
-                                    .border_1()
-                                    .border_color(p.border)
-                                    .cursor_pointer()
-                                    .child(icon("arrow-down", 16., p.fg))
-                                    .on_click(cx.listener(|shell, _, _, cx| {
-                                        let session = shell.session();
-                                        session.scroll_sync.invalidate();
-                                        let list = &session.list;
-                                        list.scroll_to_end();
-                                        list.set_follow_mode(FollowMode::Tail);
-                                        cx.notify();
-                                    })),
-                            ),
+                            div()
+                                .absolute()
+                                .bottom(px(12.))
+                                .left_0()
+                                .right_0()
+                                .pr(px(36.))
+                                .flex()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .id("jump-latest")
+                                        .size(px(32.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded_full()
+                                        .bg(p.raised)
+                                        .border_1()
+                                        .border_color(p.border)
+                                        .hover(|b| b.bg(p.hover))
+                                        .cursor_pointer()
+                                        .tooltip(tooltip(p, "Jump to latest"))
+                                        .child(icon("arrow-down", 16., p.fg))
+                                        .on_click(cx.listener(|shell, _, _, cx| {
+                                            let active = shell.active;
+                                            let session = &shell.sessions[active];
+                                            session.scroll_sync.invalidate();
+                                            let list = &session.list;
+                                            list.scroll_to_end();
+                                            list.set_follow_mode(FollowMode::Tail);
+                                            shell.flush_viewport_anchor_now(active, cx);
+                                            cx.notify();
+                                        })),
+                                ),
                         )
                     })
             })
@@ -13566,6 +13790,7 @@ impl Render for Shell {
                         .flex()
                         .flex_col()
                         .items_center()
+                        .pt(px(8.))
                         .px(px(24.))
                         .pb(px(10.))
                         .child(div().w_full().max_w(px(COLUMN - 48.)).child(self.composer(window, cx)))
@@ -14275,6 +14500,12 @@ struct StartupPlan {
     sessions: Vec<History>,
     active: usize,
     fallback: StartupFallback,
+}
+
+/// True when the Jump-to-latest overlay pill should render without clipping on ultra-short
+/// transcript viewports. `viewport_h <= 0.0` means layout has not been measured yet.
+fn should_show_jump_pill(away: bool, viewport_h: f32) -> bool {
+    away && (viewport_h <= 0. || viewport_h >= 76.)
 }
 
 /// Resolves whether a tool/thought activity group is expanded using an explicit user override
@@ -15768,5 +15999,52 @@ mod tests {
         if let Some(Err(msg)) = result.lock().unwrap().take() {
             panic!("gpui_scroll_input_path_regression failed: {msg}");
         }
+    }
+
+    #[test]
+    fn viewport_restore_and_jump_latest_clearance_regression() {
+        assert!(!should_show_jump_pill(false, 500.));
+        assert!(!should_show_jump_pill(true, 75.9));
+        assert!(should_show_jump_pill(true, 76.0));
+        assert!(should_show_jump_pill(true, 0.0));
+
+        let dir = std::env::temp_dir().join(format!(
+            "pad-viewport-shell-reg-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = ViewportStore::new(dir.clone());
+        let ws = PathBuf::from(r"D:\synthetic-viewport");
+        let saved = ViewportAnchor {
+            turn_index: 5,
+            offset_in_item_px: 132.0,
+            follow_tail: false,
+        };
+        assert!(matches!(
+            store
+                .save(
+                    &ws,
+                    "sess-vp",
+                    Some(saved.clone()),
+                    InspectorViewState::default(),
+                    ExpansionState::default(),
+                    0,
+                    "win-test",
+                )
+                .unwrap(),
+            ViewportSaveOutcome::Saved { revision: 1 }
+        ));
+        let loaded = store.load(&ws, "sess-vp").unwrap().unwrap();
+        assert_eq!(loaded.anchor, Some(saved));
+        // If transcript shrunk to 3 turns, clamping snaps safely to turn 2, offset 0.
+        assert_eq!(
+            loaded.anchor.unwrap().clamped_for_turns(3),
+            Some(ViewportAnchor {
+                turn_index: 2,
+                offset_in_item_px: 0.0,
+                follow_tail: false,
+            })
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
