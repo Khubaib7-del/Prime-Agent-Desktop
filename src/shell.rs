@@ -5,7 +5,7 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
@@ -21,6 +21,9 @@ use gpui::{
 };
 use crate::popover::{Popovers, Triggers};
 use pad_core::draft_store::{DraftStore, DraftTarget, SaveOutcome, normalize_selection};
+use pad_core::viewport_store::{
+    ExpansionState, InspectorViewState, ViewportAnchor, ViewportSaveOutcome, ViewportStore,
+};
 use prime_ui_core::{
     AgentState, ClockMs,
     composer::parts::{Trigger, active_token},
@@ -59,6 +62,7 @@ use crate::{
     motion::{self, Curve, Reveal, Tween},
     palette::{self, CommandPalette},
     pane_tabs::{self, PaneTabs, Pins, TabKind},
+    placeholder::{self, GhostTypewriter},
     model_catalog::Catalog,
     prefs::{Accent, Prefs, ThemeChoice},
     project::{self, ProjectPreset, ProjectStore},
@@ -166,13 +170,6 @@ const MENTION_ROWS: usize = 40;
 
 const PLACEHOLDER_NEW: &str = "Ask Prime Agent to work on this folder";
 const PLACEHOLDER_FOLLOW: &str = "Ask a follow-up";
-const ROTATING_PLACEHOLDERS: &[&str] = &[
-    "Ask Prime Agent to work on this folder",
-    "Trace a bug or failing test across files",
-    "Refactor a module and verify changes locally",
-    "Explain how this architecture fits together",
-    "Plan a new feature step by step",
-];
 const MAX_PREVIEW_BYTES: u64 = 512 * 1024;
 const TOOL_CMD_INLINE_LINES: usize = 20;
 const TOOL_OUT_INLINE_LINES: usize = 24;
@@ -299,6 +296,17 @@ impl Render for TabDrag {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct SessionId(u64);
 
+/// In-flight `session/prompt` draft saved for delayed `PromptAccepted` disk clearing or
+/// rollback if the send fails before the engine accepts it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingSendDraft {
+    post_clear_rev: u64,
+    submitted_text: String,
+    submitted_sel: std::ops::Range<usize>,
+    submitted_reversed: bool,
+    submitted_target: DraftTarget,
+}
+
 #[derive(Default)]
 struct WorkspaceChanges {
     request: u64,
@@ -351,15 +359,8 @@ pub struct Shell {
     /// Engine sessions discovered by `session/list` queued until `render` has a `&mut Window`.
     pending_engine_sessions: Vec<History>,
     storage_error: Option<String>,
-    /// Activity groups the user opened or closed, by (session key, turn, first step).
-    toggled_groups: BTreeSet<(String, usize, usize)>,
     collapsed_projects: BTreeSet<PathBuf>,
-    /// Long activity groups the user unfolded completely.
-    full_groups: BTreeSet<(String, usize, usize)>,
-    /// Subagent rows whose trail is open, by (session key, subagent id). With
-    /// `subagents_expand_all` (`PRIME_DESKTOP_OPEN=pane:subagents+expand`) membership means
-    /// folded instead.
-    expanded_subagents: HashSet<(String, String)>,
+    /// Subagent rows whose trail is open when `subagents_expand_all` is false (folded when true).
     subagents_expand_all: bool,
     /// The tool call "Show in transcript" last jumped to: (session key, turn, tool call id).
     focused_tool: Option<(String, usize, String)>,
@@ -398,7 +399,6 @@ pub struct Shell {
     pending_settings_apply: bool,
     gear: Reveal,
     sidebar_scroll: ScrollHandle,
-    context_scroll: ScrollHandle,
     /// The gliding highlights (src/glide.rs): composer `+` menu, model picker, mode/permission menus, sidebar,
     /// context menu and its submenu.
     glide_plus: Glide,
@@ -407,7 +407,9 @@ pub struct Shell {
     glide_sidebar: Glide,
     glide_ctx: Glide,
     glide_sub: Glide,
-    placeholder_ix: usize,
+    placeholder_tw: GhostTypewriter,
+    placeholder_ws_key: Option<PathBuf>,
+    placeholder_dirty_count: usize,
     /// First-party loopback App MCP server & active setting Undo toast.
     app_mcp: Option<AppMcpServer>,
     setting_toast: Option<(AppliedSetting, Instant)>,
@@ -437,6 +439,8 @@ pub struct Shell {
     projects: ProjectStore,
     /// Atomic, revision-aware persistent draft store (unsent text, caret, selection).
     draft_store: DraftStore,
+    /// Atomic per-conversation reading-position, inspector, and expansion store.
+    viewport_store: ViewportStore,
     /// Stable writer identifier for this window instance (recorded in `DraftRecord`).
     window_writer_id: String,
     /// Session created by a one-launch `PRIME_DESKTOP_NEW=1` override; cleared once the user
@@ -474,8 +478,8 @@ struct Session {
     draft_dirty: bool,
     /// Last persisted `(text, selection, reversed)` snapshot used to avoid redundant disk writes.
     draft_last_saved: (String, std::ops::Range<usize>, bool),
-    /// In-flight `session/prompt` draft revision waiting for `AcpEvent::PromptAccepted`.
-    pending_send_draft: Option<(u64, DraftTarget)>,
+    /// In-flight `session/prompt` draft waiting for `AcpEvent::PromptAccepted`.
+    pending_send_draft: Option<PendingSendDraft>,
     /// In-flight mid-turn steering message ID and draft revision waiting for acknowledgment.
     pending_steer_draft: Option<(String, u64)>,
     sent: Vec<String>,
@@ -507,7 +511,12 @@ struct Session {
     /// Lightweight workspace git change count probe (also updated while Review tab is closed).
     git_change_count: Option<usize>,
     git_probe_req: u64,
-    /// Expanded full-output tool drawer keys (`{id_prefix}-{turn}-{index}`) & expanded fenced code blocks.
+    /// Explicit open/closed overrides for activity groups, keyed by `"{turn}:{first_step}"`
+    /// (or `"{turn}:prior:{first_step}"`). Prevents live→settled polarity flips.
+    group_overrides: BTreeMap<String, bool>,
+    /// Long activity groups the user unfolded completely.
+    full_groups: BTreeSet<String>,
+    /// Expanded full-output tool drawer keys (`{turn}:{id_prefix}:{index}`) & session-relative code blocks.
     expanded_full_tools: HashSet<String>,
     expanded_code_blocks: HashSet<String>,
     shimmer: Shimmer,
@@ -555,6 +564,26 @@ struct Session {
     cp_request: u64,
     /// True while a background Undo/Redo/Revert restore is running.
     cp_busy: bool,
+    /// Last known on-disk `ViewportStore` revision for optimistic concurrency control.
+    viewport_base_revision: u64,
+    /// Subagent row IDs expanded (or folded when `Shell::subagents_expand_all` is true).
+    expanded_subagents: HashSet<String>,
+    /// Per-conversation Context tab scroll handle.
+    context_scroll: ScrollHandle,
+    /// Last selected file path in Review > Working tree so refreshes keep selection.
+    saved_review_file: Option<String>,
+    /// Last validated workspace-relative file preview path, line, and markdown raw flag.
+    saved_preview_rel: Option<String>,
+    saved_preview_line: Option<usize>,
+    saved_preview_raw: bool,
+    /// Anchor waiting to be clamped/reconciled after GPUI finishes laying out the transcript.
+    pending_restore_anchor: Option<ViewportAnchor>,
+    /// Monotonic generation counter for debounced scroll-position disk flushes.
+    viewport_flush_gen: u64,
+    /// Last laid-out transcript viewport `(width, height)` captured by the post-layout probe.
+    last_layout_size: Rc<Cell<(f32, f32)>>,
+    /// Guard preventing duplicate deferred post-layout reconciliations in the same frame.
+    layout_reconcile_pending: Rc<Cell<bool>>,
     /// Deleted from the sidebar: hidden, never saved again.
     deleted: bool,
 }
@@ -700,18 +729,36 @@ impl Session {
         mut history: History,
         palette: Palette,
         draft_store: Option<&DraftStore>,
+        viewport_store: Option<&ViewportStore>,
         window_ui: &mut Window,
         cx: &mut Context<Shell>,
     ) -> Self {
+        history.pane.sanitize();
         let turns = std::mem::take(&mut history.turns);
         let sent = turns.iter().map(|turn| turn.prompt.clone()).collect();
         let pickers = history.pickers.clone();
         let ledger = history.ledger.clone();
-        let draft_target = if history.should_persist(&turns, "") {
+        let is_persisted = history.should_persist(&turns, "");
+        let draft_target = if is_persisted {
             DraftTarget::Conversation(history.key.clone())
         } else {
             DraftTarget::NewChat
         };
+        let loaded_viewport = if is_persisted {
+            viewport_store
+                .and_then(|store| store.load(&history.workspace, &history.key).ok().flatten())
+        } else {
+            None
+        };
+        let viewport_base_revision = loaded_viewport.as_ref().map_or(0, |r| r.revision);
+        let initial_inspector = loaded_viewport
+            .as_ref()
+            .map(|r| r.inspector.clone())
+            .unwrap_or_default();
+        let initial_expansion = loaded_viewport
+            .as_ref()
+            .map(|r| r.expansion.clone())
+            .unwrap_or_default();
         let (initial_draft, initial_sel, initial_rev, draft_base_revision) =
             if let Some(store) = draft_store
                 && let Ok(Some(rec)) = store.load(&history.workspace, &draft_target)
@@ -749,10 +796,14 @@ impl Session {
             }
         })
         .detach();
+        let initial_files_query = initial_inspector.files_query.clone();
         let files_filter_input = cx.new(|cx| {
             let mut input = ImeInput::new(cx, "Filter files…");
             input.set_bare(true);
             input.set_theme(palette.theme, cx);
+            if !initial_files_query.is_empty() {
+                input.set_text(&initial_files_query, cx);
+            }
             input
         });
         cx.subscribe_in(&files_filter_input, window_ui, move |shell, entity, event: &ImeEvent, _, cx| {
@@ -760,6 +811,7 @@ impl Session {
                 let query = entity.read(cx).text().to_owned();
                 if let Some(idx) = shell.index_of(id) {
                     shell.sessions[idx].files_query = query;
+                    shell.persist_viewport_state(idx, None, cx);
                     cx.notify();
                 }
             }
@@ -768,7 +820,25 @@ impl Session {
         let context_window = model_window(&pickers);
         let list = ListState::new(turns.len(), ListAlignment::Top, px(800.));
         list.set_follow_mode(FollowMode::Tail);
-        let scroll_sync = ScrollSync::new(turns.len().saturating_sub(1));
+        let initial_anchor = loaded_viewport
+            .as_ref()
+            .and_then(|r| r.anchor.as_ref())
+            .and_then(|a| a.clamped_for_turns(turns.len()));
+        let mut pending_restore_anchor = None;
+        if let Some(ref anchor) = initial_anchor
+            && !anchor.follow_tail
+        {
+            list.scroll_to(ListOffset {
+                item_ix: anchor.turn_index,
+                offset_in_item: px(anchor.offset_in_item_px),
+            });
+            pending_restore_anchor = Some(anchor.clone());
+        }
+        let scroll_sync = ScrollSync::new(
+            initial_anchor
+                .as_ref()
+                .map_or_else(|| turns.len().saturating_sub(1), |a| a.turn_index),
+        );
         attach_transcript_scroll_handler(&list, id, Rc::clone(&scroll_sync), cx.weak_entity());
         let todo_input = cx.new(|cx| {
             let mut input = ImeInput::new(cx, "Add task…");
@@ -789,6 +859,32 @@ impl Session {
             .or_else(|| pickers.permission_mode().map(|o| o.current.as_str()))
             .and_then(PermissionMode::parse)
             .unwrap_or_default();
+        let initial_review_mode = if initial_inspector.review_mode == "turn_changes" {
+            let max_turn = turns.len().saturating_sub(1);
+            ReviewMode::TurnChanges(initial_inspector.selected_turn_cp.unwrap_or(0).min(max_turn))
+        } else {
+            ReviewMode::WorkingTree
+        };
+        let context_scroll = ScrollHandle::new();
+        if initial_inspector.context_scroll_px.is_finite()
+            && initial_inspector.context_scroll_px > 0.0
+        {
+            context_scroll.set_offset(gpui::point(px(0.), px(-initial_inspector.context_scroll_px)));
+        }
+        let expanded_subagents: HashSet<String> =
+            initial_inspector.expanded_subagents.into_iter().collect();
+        let saved_review_file = initial_inspector.selected_review_file;
+        let saved_preview_rel = initial_inspector.preview_rel_path;
+        let saved_preview_line = initial_inspector.preview_line;
+        let saved_preview_raw = initial_inspector.preview_raw;
+        let group_overrides = initial_expansion.group_overrides;
+        let full_groups: BTreeSet<String> = initial_expansion.full_groups.into_iter().collect();
+        let expanded_full_tools: HashSet<String> =
+            initial_expansion.expanded_tools.into_iter().collect();
+        let expanded_code_blocks: HashSet<String> =
+            initial_expansion.expanded_code_blocks.into_iter().collect();
+        let plan_collapsed = initial_expansion.plan_collapsed;
+        let plan_minimized = initial_expansion.plan_minimized;
         Self {
             id,
             history,
@@ -826,7 +922,7 @@ impl Session {
             edit_input,
             pending_edit_submit: None,
             effort_pending: None,
-            files_query: String::new(),
+            files_query: initial_files_query,
             files_filter_input,
             files_scroll: UniformListScrollHandle::new(),
             preview: None,
@@ -834,8 +930,10 @@ impl Session {
             preview_scroll: ScrollHandle::new(),
             git_change_count: None,
             git_probe_req: 0,
-            expanded_full_tools: HashSet::new(),
-            expanded_code_blocks: HashSet::new(),
+            group_overrides,
+            full_groups,
+            expanded_full_tools,
+            expanded_code_blocks,
             shimmer: Shimmer::new(ShimmerVariant::default()),
             status: None,
             caps: AgentCaps::default(),
@@ -844,8 +942,8 @@ impl Session {
             mode: ModeEnvelope::Code,
             permission_mode,
             plan: initial_plan,
-            plan_collapsed: false,
-            plan_minimized: false,
+            plan_collapsed,
+            plan_minimized,
             todo_input,
             queued_prompts: Vec::new(),
             steer_picked_up_at: None,
@@ -859,11 +957,22 @@ impl Session {
             pending_turn_cp: None,
             confirm_undo_turn: None,
             undo_conflicts: None,
-            review_mode: ReviewMode::WorkingTree,
+            review_mode: initial_review_mode,
             cp_selected: None,
             cp_patch: None,
             cp_request: 0,
             cp_busy: false,
+            viewport_base_revision,
+            expanded_subagents,
+            context_scroll,
+            saved_review_file,
+            saved_preview_rel,
+            saved_preview_line,
+            saved_preview_raw,
+            pending_restore_anchor,
+            viewport_flush_gen: 0,
+            last_layout_size: Rc::new(Cell::new((0., 0.))),
+            layout_reconcile_pending: Rc::new(Cell::new(false)),
             deleted: false,
         }
     }
@@ -953,6 +1062,11 @@ impl Shell {
         let draft_store = DraftStore::open_default().unwrap_or_else(|_| {
             DraftStore::new(std::env::temp_dir().join(format!("pad-drafts-{}", std::process::id())))
         });
+        let viewport_store = ViewportStore::open_default().unwrap_or_else(|_| {
+            ViewportStore::new(
+                std::env::temp_dir().join(format!("pad-viewport-{}", std::process::id())),
+            )
+        });
         let window_writer_id = format!("win-{}-{}", std::process::id(), clock::now_ms());
         let mut next_session_id = 1_u64;
         let sessions: Vec<Session> = history
@@ -965,6 +1079,7 @@ impl Shell {
                     h,
                     palette,
                     replay.is_none().then_some(&draft_store),
+                    replay.is_none().then_some(&viewport_store),
                     window,
                     cx,
                 )
@@ -1001,13 +1116,26 @@ impl Shell {
             }
         };
         let explicit_new_session_id = (explicit_new && replay.is_none()).then(|| sessions[active].id);
+        let initial_ws = sessions[active].history.workspace.clone();
+        let initial_hints = placeholder::inspect_workspace(&initial_ws, &[]);
+        let initial_prompts = placeholder::build_prompts(&initial_hints);
+        let placeholder_tw = GhostTypewriter::new(initial_prompts);
+        let placeholder_ws_key = Some(normalize_workspace_key(&initial_ws));
+        let active_pane = &sessions[active].history.pane;
+        let initial_details_wide = active_pane.wide;
+        let initial_details_open = active_pane.shown && active_pane.active.is_some();
+        let initial_details_width = if initial_details_wide {
+            pane_tabs::wide_width(1280., if sidebar_open { SIDEBAR_WIDTH } else { 0. })
+        } else {
+            pane_tabs::NORMAL_MIN
+        };
         let mut shell = Self {
             weak: cx.weak_entity(),
             focus: cx.focus_handle(),
             palette,
             sidebar: Pane::new(SIDEBAR_WIDTH, sidebar_open),
-            details: Pane::new(pane_tabs::NORMAL_MIN, false),
-            details_wide: false,
+            details: Pane::new(initial_details_width, initial_details_open),
+            details_wide: initial_details_wide,
             pins: Pins::load(),
             pins_editing: false,
             sessions,
@@ -1020,10 +1148,7 @@ impl Shell {
             synced_workspaces: HashSet::new(),
             pending_engine_sessions: Vec::new(),
             storage_error: storage_error.take(),
-            toggled_groups: BTreeSet::new(),
             collapsed_projects,
-            full_groups: BTreeSet::new(),
-            expanded_subagents: HashSet::new(),
             subagents_expand_all: false,
             focused_tool: None,
             last_tick_s: 0,
@@ -1046,14 +1171,15 @@ impl Shell {
             pending_settings_apply: false,
             gear: Reveal::with_durations(motion::reduced(), GEAR_IN, GEAR_OUT),
             sidebar_scroll: ScrollHandle::new(),
-            context_scroll: ScrollHandle::new(),
             glide_plus: Glide::new(),
             glide_model: Glide::new(),
             glide_perm: Glide::new(),
             glide_sidebar: Glide::new(),
             glide_ctx: Glide::new(),
             glide_sub: Glide::new(),
-            placeholder_ix: 0,
+            placeholder_tw,
+            placeholder_ws_key,
+            placeholder_dirty_count: 0,
             app_mcp,
             setting_toast: None,
             last_system_dark,
@@ -1076,6 +1202,7 @@ impl Shell {
             archived_open,
             projects: ProjectStore::load_default(),
             draft_store,
+            viewport_store,
             window_writer_id,
             explicit_new_session_id,
         };
@@ -1153,13 +1280,16 @@ impl Shell {
         let draft_store = DraftStore::new(
             std::env::temp_dir().join(format!("pad-scroll-test-drafts-{}", std::process::id())),
         );
+        let viewport_store = ViewportStore::new(
+            std::env::temp_dir().join(format!("pad-scroll-test-viewport-{}", std::process::id())),
+        );
         let mut next_session_id = 1_u64;
         let sessions: Vec<Session> = histories
             .into_iter()
             .map(|h| {
                 let id = SessionId(next_session_id);
                 next_session_id += 1;
-                let mut s = Session::new(id, h, palette, None, window, cx);
+                let mut s = Session::new(id, h, palette, None, None, window, cx);
                 s.replay = Some("scroll-test.jsonl".into());
                 s.origin = SessionOrigin::LocalOnly;
                 s
@@ -1184,10 +1314,7 @@ impl Shell {
             synced_workspaces: HashSet::new(),
             pending_engine_sessions: Vec::new(),
             storage_error: None,
-            toggled_groups: BTreeSet::new(),
             collapsed_projects: BTreeSet::new(),
-            full_groups: BTreeSet::new(),
-            expanded_subagents: HashSet::new(),
             subagents_expand_all: false,
             focused_tool: None,
             last_tick_s: 0,
@@ -1210,14 +1337,15 @@ impl Shell {
             pending_settings_apply: false,
             gear: Reveal::with_durations(true, GEAR_IN, GEAR_OUT),
             sidebar_scroll: ScrollHandle::new(),
-            context_scroll: ScrollHandle::new(),
             glide_plus: Glide::new(),
             glide_model: Glide::new(),
             glide_perm: Glide::new(),
             glide_sidebar: Glide::new(),
             glide_ctx: Glide::new(),
             glide_sub: Glide::new(),
-            placeholder_ix: 0,
+            placeholder_tw: GhostTypewriter::new(vec![PLACEHOLDER_NEW.to_owned()]),
+            placeholder_ws_key: None,
+            placeholder_dirty_count: 0,
             app_mcp: None,
             setting_toast: None,
             last_system_dark: true,
@@ -1236,6 +1364,7 @@ impl Shell {
             archived_open: false,
             projects: ProjectStore::default(),
             draft_store,
+            viewport_store,
             window_writer_id: format!("scroll-test-{}", std::process::id()),
             explicit_new_session_id: None,
         };
@@ -1467,21 +1596,70 @@ impl Shell {
         .detach();
     }
 
+    fn refresh_placeholder_prompts(&mut self, cx: &mut Context<Self>) {
+        let workspace = self.session().history.workspace.clone();
+        let ws_key = normalize_workspace_key(&workspace);
+        let dirty_files: Vec<String> = self
+            .workspace_review()
+            .and_then(|r| r.changes.as_ref())
+            .and_then(|c| c.as_ref().ok())
+            .map(|c| {
+                c.files
+                    .iter()
+                    .take(12)
+                    .map(|f| f.path.to_string_lossy().replace('\\', "/"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let dirty_count = dirty_files.len();
+        if self.placeholder_ws_key.as_ref() == Some(&ws_key)
+            && self.placeholder_dirty_count == dirty_count
+        {
+            return;
+        }
+        self.placeholder_ws_key = Some(ws_key);
+        self.placeholder_dirty_count = dirty_count;
+        let hints = placeholder::inspect_workspace(&workspace, &dirty_files);
+        let prompts = placeholder::build_prompts(&hints);
+        if self.placeholder_tw.set_prompts(prompts)
+            && self.sessions[self.active].conversation.turns.is_empty()
+        {
+            let next = self.placeholder_tw.visible_text();
+            let draft = self.sessions[self.active].draft_input.clone();
+            if draft.read(cx).text().is_empty() {
+                draft.update(cx, |input, cx| input.set_placeholder(&next, cx));
+            }
+        }
+    }
+
     fn start_placeholder_rotator(cx: &mut Context<Self>) {
         cx.spawn(async move |shell, cx| {
+            let mut last = Instant::now();
             loop {
+                let wait_ms = shell
+                    .update(cx, |shell, _| {
+                        shell.placeholder_tw.next_tick_ms(motion::reduced())
+                    })
+                    .unwrap_or(1000);
                 cx.background_executor()
-                    .timer(Duration::from_millis(5500))
+                    .timer(Duration::from_millis(wait_ms))
                     .await;
+                let now = Instant::now();
+                let delta_ms = now.saturating_duration_since(last).as_millis() as u64;
+                last = now;
                 let alive = shell.update(cx, |shell, cx| {
-                    shell.placeholder_ix = (shell.placeholder_ix + 1) % ROTATING_PLACEHOLDERS.len();
-                    let next = ROTATING_PLACEHOLDERS[shell.placeholder_ix];
-                    if shell.sessions[shell.active].conversation.turns.is_empty() {
-                        let draft = shell.sessions[shell.active].draft_input.clone();
-                        let empty_text = draft.read(cx).text().is_empty();
-                        if empty_text {
-                            draft.update(cx, |input, cx| input.set_placeholder(next, cx));
-                        }
+                    shell.refresh_placeholder_prompts(cx);
+                    if !shell.sessions[shell.active].conversation.turns.is_empty() {
+                        return;
+                    }
+                    let draft = shell.sessions[shell.active].draft_input.clone();
+                    if !draft.read(cx).text().is_empty() {
+                        return;
+                    }
+                    let reduced = motion::reduced();
+                    if shell.placeholder_tw.advance(delta_ms, reduced) {
+                        let next = shell.placeholder_tw.visible_text();
+                        draft.update(cx, |input, cx| input.set_placeholder(&next, cx));
                     }
                 });
                 if alive.is_err() {
@@ -1815,65 +1993,56 @@ impl Shell {
                 return;
             }
             AcpEvent::PromptAccepted => {
-                if let Some((submitted_rev, submitted_target)) = session.pending_send_draft.take() {
+                if let Some(pending) = session.pending_send_draft.take() {
                     let current_rev = session.draft_revision;
                     let current_target = session.draft_target.clone();
                     let workspace = session.history.workspace.clone();
-                    let clear_editor = should_clear_draft_on_ack(current_rev, submitted_rev);
-                    if clear_editor {
-                        let draft_input = session.draft_input.clone();
-                        session.attachments.clear();
-                        session.pasted.clear();
-                        session.recall_draft = None;
-                        session.mentions.clear();
-                        session.mention_dismissed = None;
-                        session.reply_to = None;
-                        session.draft_revision = session.draft_revision.saturating_add(1);
+                    let should_clear_store =
+                        should_clear_draft_on_ack(current_rev, pending.post_clear_rev);
+                    if should_clear_store {
                         session.draft_last_saved = (String::new(), 0..0, false);
                         session.draft_dirty = false;
-                        self.mention_popup = None;
-                        draft_input.update(cx, |draft, cx| {
-                            draft.set_popup(false);
-                            draft.set_chips(Vec::new(), cx);
-                            draft.restore_state("", 0..0, false, cx);
-                            draft.set_placeholder(PLACEHOLDER_FOLLOW, cx);
-                        });
                         if session.replay.is_none() {
-                            if submitted_target == current_target {
+                            if pending.submitted_target == current_target {
                                 let base = session.draft_base_revision;
                                 if let Ok(SaveOutcome::Cleared { revision }) =
-                                    self.draft_store.clear(&workspace, &submitted_target, base, &self.window_writer_id)
+                                    self.draft_store.clear(
+                                        &workspace,
+                                        &pending.submitted_target,
+                                        base,
+                                        &self.window_writer_id,
+                                    )
                                 {
                                     self.sessions[index].draft_base_revision = revision;
                                 }
-                            } else if submitted_target == DraftTarget::NewChat {
+                            } else if pending.submitted_target == DraftTarget::NewChat {
                                 let base = self
                                     .draft_store
-                                    .load(&workspace, &submitted_target)
+                                    .load(&workspace, &pending.submitted_target)
                                     .ok()
                                     .flatten()
                                     .map_or(0, |r| r.revision);
                                 let _ = self.draft_store.clear(
                                     &workspace,
-                                    &submitted_target,
+                                    &pending.submitted_target,
                                     base,
                                     &self.window_writer_id,
                                 );
                             }
                         }
                     } else if session.replay.is_none()
-                        && submitted_target == DraftTarget::NewChat
+                        && pending.submitted_target == DraftTarget::NewChat
                         && current_target != DraftTarget::NewChat
                     {
                         let base = self
                             .draft_store
-                            .load(&workspace, &submitted_target)
+                            .load(&workspace, &pending.submitted_target)
                             .ok()
                             .flatten()
                             .map_or(0, |r| r.revision);
                         let _ = self.draft_store.clear(
                             &workspace,
-                            &submitted_target,
+                            &pending.submitted_target,
                             base,
                             &self.window_writer_id,
                         );
@@ -1998,6 +2167,23 @@ impl Shell {
             AcpEvent::ReplayDone => {
                 session.replaying = false;
                 session.skip_replay = false;
+                let turn_count = session.conversation.turns.len();
+                if let Some(anchor) = session
+                    .pending_restore_anchor
+                    .clone()
+                    .and_then(|a| a.clamped_for_turns(turn_count))
+                {
+                    if !anchor.follow_tail {
+                        session.list.set_follow_mode(FollowMode::Tail);
+                        session.list.scroll_to(ListOffset {
+                            item_ix: anchor.turn_index,
+                            offset_in_item: px(anchor.offset_in_item_px),
+                        });
+                        session.pending_restore_anchor = Some(anchor);
+                    } else {
+                        session.pending_restore_anchor = None;
+                    }
+                }
                 if session.history.should_persist(&session.conversation.turns, &draft_now) {
                     self.save_session(index, cx);
                 }
@@ -2092,8 +2278,11 @@ impl Shell {
             event => event,
         };
         if matches!(event, AcpEvent::TurnFailed { .. } | AcpEvent::Disconnected { .. }) {
-            session.pending_send_draft = None;
+            self.restore_rejected_send_draft(index, cx);
+        } else if matches!(event, AcpEvent::TurnEnded { .. }) {
+            self.sessions[index].pending_send_draft = None;
         }
+        let session = &mut self.sessions[index];
         if let AcpEvent::Disconnected { message, .. } = &event {
             session.connection_gen += 1;
             session.agent = None;
@@ -2153,7 +2342,15 @@ impl Shell {
         }
         let prev = self.active;
         self.sessions[prev].scroll_sync.invalidate();
+        self.sessions[prev].viewport_flush_gen =
+            self.sessions[prev].viewport_flush_gen.wrapping_add(1);
+        let prev_anchor = self.capture_viewport_anchor(&self.sessions[prev]);
+        self.persist_viewport_state(prev, prev_anchor, cx);
         self.sessions[index].scroll_sync.invalidate();
+        if self.sessions[index].pending_restore_anchor.is_none() {
+            // Re-run post-layout check on cold switch so Jump-to-latest matches the pane size.
+            self.sessions[index].last_layout_size.set((0., 0.));
+        }
         self.save_session(prev, cx);
         if self.sessions[prev].draft_dirty {
             self.persist_session_draft(prev, cx);
@@ -2177,6 +2374,7 @@ impl Shell {
         }
         // The pane follows the session: its tabs, open or closed, normal or wide.
         self.sync_pane(true, cx);
+        self.refresh_placeholder_prompts(cx);
         self.probe_change_count(index, cx);
         self.sync_app_mcp();
         self.save_prefs();
@@ -2223,7 +2421,7 @@ impl Shell {
             history.permission_mode = Some(pm.as_str().to_owned());
         }
         self.sessions
-            .push(Session::new(id, history, self.palette, Some(&self.draft_store), window, cx));
+            .push(Session::new(id, history, self.palette, Some(&self.draft_store), Some(&self.viewport_store), window, cx));
         self.select(index, window, cx);
     }
 
@@ -2487,7 +2685,7 @@ impl Shell {
         self.next_session_id += 1;
         let idx = self.sessions.len();
         self.sessions
-            .push(Session::new(id, history, self.palette, Some(&self.draft_store), window, cx));
+            .push(Session::new(id, history, self.palette, Some(&self.draft_store), Some(&self.viewport_store), window, cx));
         self.select(idx, window, cx);
         self.save_session(idx, cx);
     }
@@ -2667,13 +2865,19 @@ impl Shell {
     }
 
     fn toggle_tool_expanded(&mut self, is_prior: bool, turn: usize, index: usize, cx: &mut Context<Self>) {
-        let session = &mut self.sessions[self.active];
+        let active = self.active;
+        let mut changed = false;
+        let session = &mut self.sessions[active];
         session.list.pause_following_tail();
         if let Some(t) = session.conversation.turns.get_mut(turn) {
             let steps = if is_prior { &mut t.prior_steps } else { &mut t.steps };
             if let Some(Step::Tool(tool)) = steps.get_mut(index) {
                 tool.expanded = !tool.expanded;
+                changed = true;
             }
+        }
+        if changed {
+            self.save_session(active, cx);
         }
         self.remeasure(turn);
         cx.notify();
@@ -2750,8 +2954,8 @@ impl Shell {
             }
             return ok;
         }
-        // Freehand-style pre-turn `tools_gate`: complete the `TurnStart` shadow snapshot BEFORE
-        // sending `session/prompt` so fast initial file writes are always captured cleanly.
+        let read_only = !session.mode.allows_write()
+            || session.permission_mode == PermissionMode::ReadOnly;
         let sid = session.id;
         let conn_gen = session.connection_gen;
         let workspace = session.history.workspace.clone();
@@ -2759,6 +2963,100 @@ impl Shell {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         session.pending_turn_cp = Some((turn_index, rx));
         session.status = None;
+
+        // Read-only modes dispatch immediately (0ms wait) while the TurnStart snapshot runs
+        // in the background so casual queries never block on workspace scanning.
+        if read_only {
+            let ok = session
+                .agent
+                .as_ref()
+                .is_some_and(|agent| agent.prompt(content));
+            if !ok {
+                session.pending_turn_cp = None;
+                self.agent_event(
+                    index,
+                    AcpEvent::Disconnected {
+                        message: "Prime Agent disconnected.".into(),
+                        stderr_tail: None,
+                    },
+                    cx,
+                );
+                return false;
+            }
+            cx.background_executor()
+                .spawn(async move {
+                    let store = ShadowStore::open(workspace);
+                    let cp = store
+                        .snapshot(CheckpointLabel {
+                            session_id,
+                            turn: turn_index as u32,
+                            phase: CpPhase::TurnStart,
+                        })
+                        .ok();
+                    let _ = tx.send(cp);
+                })
+                .detach();
+            return true;
+        }
+
+        // Editing modes give the incremental TurnStart snapshot a short 250ms head start so
+        // fast workspaces preserve pre-turn capture ordering while large workspaces never stall.
+        let dispatched = Rc::new(Cell::new(false));
+        let pending_content = Rc::new(RefCell::new(Some(content)));
+        let dispatch_once = {
+            let dispatched = dispatched.clone();
+            let pending_content = pending_content.clone();
+            move |shell: &mut Shell, cx: &mut Context<Shell>| {
+                if dispatched.get() {
+                    return;
+                }
+                let Some(idx) = shell.index_of(sid) else {
+                    dispatched.set(true);
+                    return;
+                };
+                if shell.sessions[idx].connection_gen != conn_gen
+                    || !shell.sessions[idx].conversation.busy
+                    || shell.sessions[idx].conversation.turns.len() <= turn_index
+                {
+                    dispatched.set(true);
+                    shell.sessions[idx].pending_turn_cp = None;
+                    shell.sessions[idx].pending_send_draft = None;
+                    return;
+                }
+                dispatched.set(true);
+                if shell.sessions[idx].conversation.stopping {
+                    shell.sessions[idx].pending_turn_cp = None;
+                    shell.restore_rejected_send_draft(idx, cx);
+                    shell.agent_event(
+                        idx,
+                        AcpEvent::TurnEnded {
+                            stop_reason: StopReason::Cancelled,
+                        },
+                        cx,
+                    );
+                    return;
+                }
+                let Some(content) = pending_content.borrow_mut().take() else {
+                    return;
+                };
+                let ok = shell.sessions[idx]
+                    .agent
+                    .as_ref()
+                    .is_some_and(|agent| agent.prompt(content));
+                if !ok {
+                    shell.restore_rejected_send_draft(idx, cx);
+                    shell.agent_event(
+                        idx,
+                        AcpEvent::Disconnected {
+                            message: "Prime Agent disconnected.".into(),
+                            stderr_tail: None,
+                        },
+                        cx,
+                    );
+                }
+            }
+        };
+        let dispatch_on_cp = dispatch_once.clone();
         cx.spawn(async move |shell, cx| {
             let cp = cx
                 .background_executor()
@@ -2775,44 +3073,16 @@ impl Shell {
                 .await;
             let _ = tx.send(cp);
             let _ = shell.update(cx, |shell, cx| {
-                let Some(idx) = shell.index_of(sid) else {
-                    return;
-                };
-                if shell.sessions[idx].connection_gen != conn_gen
-                    || !shell.sessions[idx].conversation.busy
-                    || shell.sessions[idx].conversation.turns.len() <= turn_index
-                {
-                    shell.sessions[idx].pending_turn_cp = None;
-                    shell.sessions[idx].pending_send_draft = None;
-                    return;
-                }
-                if shell.sessions[idx].conversation.stopping {
-                    shell.sessions[idx].pending_turn_cp = None;
-                    shell.sessions[idx].pending_send_draft = None;
-                    shell.agent_event(
-                        idx,
-                        AcpEvent::TurnEnded {
-                            stop_reason: StopReason::Cancelled,
-                        },
-                        cx,
-                    );
-                    return;
-                }
-                let ok = shell.sessions[idx]
-                    .agent
-                    .as_ref()
-                    .is_some_and(|agent| agent.prompt(content));
-                if !ok {
-                    shell.sessions[idx].pending_send_draft = None;
-                    shell.agent_event(
-                        idx,
-                        AcpEvent::Disconnected {
-                            message: "Prime Agent disconnected.".into(),
-                            stderr_tail: None,
-                        },
-                        cx,
-                    );
-                }
+                dispatch_on_cp(shell, cx);
+            });
+        })
+        .detach();
+        cx.spawn(async move |shell, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(250))
+                .await;
+            let _ = shell.update(cx, |shell, cx| {
+                dispatch_once(shell, cx);
             });
         })
         .detach();
@@ -2829,13 +3099,17 @@ impl Shell {
         {
             return;
         }
-        let raw_prompt = self.sessions[index].draft_input.read(cx).text().to_owned();
+        let (raw_prompt, raw_sel, raw_rev) = {
+            let read = self.sessions[index].draft_input.read(cx);
+            let (sel, rev) = read.selection();
+            (read.text().to_owned(), sel, rev)
+        };
         let session = &self.sessions[index];
         if raw_prompt.trim().is_empty() && session.attachments.is_empty() && session.pasted.is_empty() {
             return;
         }
         let prompt = if session.pasted.is_empty() {
-            raw_prompt
+            raw_prompt.clone()
         } else {
             let mut blocks = Vec::new();
             for item in &session.pasted {
@@ -2884,7 +3158,6 @@ impl Shell {
             .iter()
             .map(|attachment| attachment.name.clone())
             .collect();
-        let submitted_rev = self.sessions[index].draft_revision;
         let submitted_target = self.sessions[index].draft_target.clone();
         if self.dispatch_prompt(index, prompt, names, content, cx) {
             let draft_input = {
@@ -2892,9 +3165,32 @@ impl Shell {
                 if let Some(last_turn) = session.conversation.turns.last_mut() {
                     last_turn.reply_to = reply;
                 }
-                session.pending_send_draft = Some((submitted_rev, submitted_target));
+                session.attachments.clear();
+                session.pasted.clear();
+                session.recall_draft = None;
+                session.mentions.clear();
+                session.mention_dismissed = None;
+                session.reply_to = None;
+                session.draft_revision = session.draft_revision.saturating_add(1);
+                session.draft_dirty = false;
                 session.draft_input.clone()
             };
+            self.mention_popup = None;
+            draft_input.update(cx, |draft, cx| {
+                draft.set_popup(false);
+                draft.set_chips(Vec::new(), cx);
+                draft.restore_state("", 0..0, false, cx);
+                draft.set_placeholder(PLACEHOLDER_FOLLOW, cx);
+            });
+            let post_clear_rev = self.sessions[index].draft_revision;
+            self.sessions[index].draft_dirty = false;
+            self.sessions[index].pending_send_draft = Some(PendingSendDraft {
+                post_clear_rev,
+                submitted_text: raw_prompt,
+                submitted_sel: raw_sel,
+                submitted_reversed: raw_rev,
+                submitted_target,
+            });
             let handle = draft_input.read(cx).focus_handle().clone();
             window.focus(&handle, cx);
         } else {
@@ -3088,6 +3384,7 @@ impl Shell {
         {
             return false;
         }
+        session.prune_expansions_from_turn(turn_index);
         session.scroll_sync.invalidate();
         session.list.reset(session.conversation.turns.len());
         session.list.set_follow_mode(FollowMode::Tail);
@@ -3095,6 +3392,7 @@ impl Shell {
         session.recall = None;
         let content = vec![serde_json::json!({"type":"text","text":wire_prompt})];
         let ok = self.dispatch_after_checkpoint(index, turn_index, content, cx);
+        self.persist_viewport_state(index, None, cx);
         self.save_session(index, cx);
         self.save_prefs();
         cx.notify();
@@ -3573,6 +3871,120 @@ impl Shell {
         }
     }
 
+    fn capture_viewport_anchor(&self, session: &Session) -> Option<ViewportAnchor> {
+        let count = session.conversation.turns.len();
+        if count == 0 {
+            return None;
+        }
+        if session.list.is_following_tail() {
+            return Some(ViewportAnchor {
+                turn_index: count - 1,
+                offset_in_item_px: 0.0,
+                follow_tail: true,
+            });
+        }
+        let top = session.list.logical_scroll_top();
+        ViewportAnchor {
+            turn_index: top.item_ix,
+            offset_in_item_px: f32::from(top.offset_in_item).max(0.0),
+            follow_tail: false,
+        }
+        .clamped_for_turns(count)
+    }
+
+    fn flush_viewport_anchor_now(&mut self, index: usize, cx: &App) {
+        if let Some(s) = self.sessions.get_mut(index) {
+            s.viewport_flush_gen = s.viewport_flush_gen.wrapping_add(1);
+        }
+        let anchor = self
+            .sessions
+            .get(index)
+            .and_then(|s| self.capture_viewport_anchor(s));
+        self.persist_viewport_state(index, anchor, cx);
+    }
+
+    fn schedule_viewport_anchor_flush(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(session) = self.sessions.get_mut(index) else {
+            return;
+        };
+        if session.replay.is_some()
+            || session.deleted
+            || !session
+                .history
+                .should_persist(&session.conversation.turns, &session.history.draft)
+        {
+            return;
+        }
+        session.viewport_flush_gen = session.viewport_flush_gen.wrapping_add(1);
+        let expected_flush_gen = session.viewport_flush_gen;
+        let sid = session.id;
+        cx.spawn(async move |shell, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(180))
+                .await;
+            let _ = shell.update(cx, |shell, cx| {
+                let Some(idx) = shell.index_of(sid) else {
+                    return;
+                };
+                if shell.sessions[idx].viewport_flush_gen != expected_flush_gen {
+                    return;
+                }
+                let anchor = shell.capture_viewport_anchor(&shell.sessions[idx]);
+                shell.persist_viewport_state(idx, anchor, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn reconcile_viewport_after_layout(
+        &mut self,
+        session_id: SessionId,
+        width: f32,
+        height: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(active) = self.sessions.get_mut(self.active) else {
+            return;
+        };
+        if active.id != session_id || active.deleted {
+            return;
+        }
+        active.last_layout_size.set((width, height));
+        let mut need_refresh = false;
+        if let Some(anchor) = active.pending_restore_anchor.take() {
+            let count = active.conversation.turns.len();
+            if let Some(clamped) = anchor.clamped_for_turns(count)
+                && !clamped.follow_tail
+            {
+                let max_y = f32::from(active.list.max_offset_for_scrollbar().y);
+                let cur_y = -f32::from(active.list.scroll_px_offset_for_scrollbar().y);
+                if max_y > 0. && cur_y > max_y + 0.5 {
+                    active.list.scroll_to_end();
+                } else {
+                    active.list.set_follow_mode(FollowMode::Tail);
+                    active.list.scroll_to(ListOffset {
+                        item_ix: clamped.turn_index,
+                        offset_in_item: px(clamped.offset_in_item_px),
+                    });
+                }
+                need_refresh = true;
+            }
+        }
+        let observed = self.measure_scroll_state(&self.sessions[self.active]);
+        if self.sessions[self.active].scroll_sync.last_observed.get() != Some(observed) {
+            self.sessions[self.active]
+                .scroll_sync
+                .last_observed
+                .set(Some(observed));
+            need_refresh = true;
+        }
+        if need_refresh {
+            window.refresh();
+            cx.notify();
+        }
+    }
+
     fn finish_transcript_scroll(
         &mut self,
         session_id: SessionId,
@@ -3580,7 +3992,8 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(active) = self.sessions.get(self.active) else {
+        let active_idx = self.active;
+        let Some(active) = self.sessions.get(active_idx) else {
             return;
         };
         if active.id != session_id
@@ -3595,6 +4008,7 @@ impl Shell {
             window.refresh();
             cx.notify();
         }
+        self.schedule_viewport_anchor_flush(active_idx, cx);
     }
 
     #[cfg(test)]
@@ -4244,10 +4658,10 @@ impl Shell {
         let workspace = self.session().history.workspace.clone();
         let key = normalize_workspace_key(&workspace);
         let visible = self.visible_tab() == Some(TabKind::Review);
+        let preferred_file = self.session().saved_review_file.clone();
         let entry = self.workspace_changes.entry(key.clone()).or_default();
         entry.request += 1;
         entry.changes = None;
-        entry.selected = None;
         entry.patch = None;
         if !visible {
             return;
@@ -4260,16 +4674,45 @@ impl Shell {
             let changes = result.await;
             let _ = shell.update(cx, |shell, cx| {
                 let count = changes.as_ref().ok().map(|c| c.files.len());
+                let restored_idx = preferred_file.as_deref().and_then(|wanted| {
+                    changes
+                        .as_ref()
+                        .ok()
+                        .and_then(|c| {
+                            c.files
+                                .iter()
+                                .position(|f| f.path.to_string_lossy().replace('\\', "/") == wanted)
+                        })
+                });
+                let mut reselect = None;
                 if let Some(entry) = shell.workspace_changes.get_mut(&key)
                     && entry.request == request
                 {
+                    let keep_idx = restored_idx.or_else(|| {
+                        entry
+                            .selected
+                            .filter(|&i| changes.as_ref().ok().is_some_and(|c| i < c.files.len()))
+                    });
                     entry.changes = Some(changes);
+                    entry.selected = keep_idx;
+                    if shell.visible_tab() == Some(TabKind::Review)
+                        && normalize_workspace_key(&shell.session().history.workspace) == key
+                    {
+                        reselect = keep_idx;
+                    }
                     for s in &mut shell.sessions {
                         if normalize_workspace_key(&s.history.workspace) == key {
                             s.git_change_count = count;
                         }
                     }
-                    cx.notify();
+                    if normalize_workspace_key(&shell.session().history.workspace) == key {
+                        shell.refresh_placeholder_prompts(cx);
+                    }
+                    if let Some(idx) = reselect {
+                        shell.select_change(idx, cx);
+                    } else {
+                        cx.notify();
+                    }
                 }
             });
         })
@@ -4408,15 +4851,29 @@ impl Shell {
             let outcome = task.await;
             let _ = shell.update(cx, |shell, cx| {
                 let Some(idx) = shell.index_of(sid) else { return };
+                let saved_rel_before = shell.sessions[idx].saved_preview_rel.clone();
+                let saved_raw_before = shell.sessions[idx].saved_preview_raw;
                 let Some(prev) = shell.sessions[idx].preview.as_mut() else { return };
                 if prev.request != req {
                     return;
                 }
                 match outcome {
-                    Ok((rel, full, state)) => {
-                        prev.rel_path = rel;
+                    Ok((rel, full, mut state)) => {
+                        let restore_raw =
+                            saved_rel_before.as_deref() == Some(rel.as_str()) && saved_raw_before;
+                        if restore_raw
+                            && let PreviewState::Markdown { raw, .. } = &mut state
+                        {
+                            *raw = true;
+                        }
+                        prev.rel_path = rel.clone();
                         prev.full_path = full;
                         prev.state = state;
+                        let is_raw = matches!(prev.state, PreviewState::Markdown { raw: true, .. });
+                        shell.sessions[idx].saved_preview_rel = Some(rel);
+                        shell.sessions[idx].saved_preview_line = line;
+                        shell.sessions[idx].saved_preview_raw = is_raw;
+                        shell.persist_viewport_state(idx, None, cx);
                     }
                     Err((msg, full)) => {
                         prev.full_path = full;
@@ -4445,6 +4902,10 @@ impl Shell {
             entry.patch = None;
             (entry.request, changes, change)
         };
+        let active_idx = self.active;
+        self.sessions[active_idx].saved_review_file =
+            Some(change.path.to_string_lossy().replace('\\', "/"));
+        self.persist_viewport_state(active_idx, None, cx);
         let task = cx
             .background_executor()
             .spawn(async move { changes.diff(&change) });
@@ -4503,13 +4964,23 @@ impl Shell {
         }
     }
 
-    /// Reads what the shown tab displays: the git changes, or the folder's file index.
+    /// Reads what the shown tab displays: the git changes, the folder's file index, or a
+    /// re-validated file preview restored from disk.
     fn load_tab(&mut self, cx: &mut Context<Self>) {
         match self.visible_tab() {
             Some(TabKind::Review) => self.refresh_changes(cx),
             Some(TabKind::Files) => {
                 let root = self.session().history.workspace.clone();
                 self.mention_index(&root, cx);
+            }
+            Some(TabKind::Preview) => {
+                let active = self.active;
+                if self.sessions[active].preview.is_none()
+                    && let Some(rel) = self.sessions[active].saved_preview_rel.clone()
+                {
+                    let line = self.sessions[active].saved_preview_line;
+                    self.open_file_preview(rel, line, cx);
+                }
             }
             _ => {}
         }
@@ -4568,14 +5039,108 @@ impl Shell {
         }
     }
 
-    fn flush_on_close(&mut self, cx: &App) {
-        if self.sessions[self.active].replay.is_some() {
+    fn snapshot_inspector_state(&self, index: usize) -> InspectorViewState {
+        let session = &self.sessions[index];
+        let (review_mode, selected_turn_cp) = match session.review_mode {
+            ReviewMode::WorkingTree => ("working_tree".to_owned(), None),
+            ReviewMode::TurnChanges(t) => ("turn_changes".to_owned(), Some(t)),
+        };
+        let mut expanded_subagents: Vec<String> = session.expanded_subagents.iter().cloned().collect();
+        expanded_subagents.sort();
+        let raw_ctx_y = -f32::from(session.context_scroll.offset().y);
+        let context_scroll_px = if raw_ctx_y.is_finite() && raw_ctx_y > 0.0 {
+            raw_ctx_y
+        } else {
+            0.0
+        };
+        InspectorViewState {
+            files_query: session.files_query.clone(),
+            review_mode,
+            selected_review_file: session.saved_review_file.clone(),
+            selected_turn_cp,
+            preview_rel_path: session.saved_preview_rel.clone(),
+            preview_line: session.saved_preview_line,
+            preview_raw: session.saved_preview_raw,
+            expanded_subagents,
+            context_scroll_px,
+        }
+    }
+
+    fn snapshot_expansion_state(&self, index: usize) -> ExpansionState {
+        let session = &self.sessions[index];
+        let mut full_groups: Vec<String> = session.full_groups.iter().cloned().collect();
+        full_groups.sort();
+        let mut expanded_tools: Vec<String> = session.expanded_full_tools.iter().cloned().collect();
+        expanded_tools.sort();
+        let mut expanded_code_blocks: Vec<String> =
+            session.expanded_code_blocks.iter().cloned().collect();
+        expanded_code_blocks.sort();
+        ExpansionState {
+            group_overrides: session.group_overrides.clone(),
+            full_groups,
+            expanded_tools,
+            expanded_code_blocks,
+            plan_collapsed: session.plan_collapsed,
+            plan_minimized: session.plan_minimized,
+        }
+    }
+
+    fn persist_viewport_state(
+        &mut self,
+        index: usize,
+        anchor_override: Option<ViewportAnchor>,
+        _cx: &App,
+    ) {
+        let Some(session) = self.sessions.get(index) else {
+            return;
+        };
+        if session.replay.is_some()
+            || session.deleted
+            || !session
+                .history
+                .should_persist(&session.conversation.turns, &session.history.draft)
+        {
             return;
         }
-        if self.sessions[self.active].draft_dirty {
-            self.persist_session_draft(self.active, cx);
+        let workspace = session.history.workspace.clone();
+        let key = session.history.key.clone();
+        let base_rev = session.viewport_base_revision;
+        let existing = self.viewport_store.load(&workspace, &key).ok().flatten();
+        let anchor = anchor_override.or_else(|| existing.as_ref().and_then(|r| r.anchor.clone()));
+        let expansion = self.snapshot_expansion_state(index);
+        let inspector = self.snapshot_inspector_state(index);
+        match self.viewport_store.save(
+            &workspace,
+            &key,
+            anchor,
+            inspector,
+            expansion,
+            base_rev,
+            &self.window_writer_id,
+        ) {
+            Ok(ViewportSaveOutcome::Saved { revision }) => {
+                self.sessions[index].viewport_base_revision = revision;
+            }
+            Ok(ViewportSaveOutcome::RejectedStale { current_revision }) => {
+                self.sessions[index].viewport_base_revision = current_revision;
+            }
+            Err(_) => {}
         }
-        self.save_session(self.active, cx);
+    }
+
+    fn flush_on_close(&mut self, cx: &App) {
+        let active = self.active;
+        if self.sessions[active].replay.is_some() {
+            return;
+        }
+        self.sessions[active].viewport_flush_gen =
+            self.sessions[active].viewport_flush_gen.wrapping_add(1);
+        if self.sessions[active].draft_dirty {
+            self.persist_session_draft(active, cx);
+        }
+        let anchor = self.capture_viewport_anchor(&self.sessions[active]);
+        self.persist_viewport_state(active, anchor, cx);
+        self.save_session(active, cx);
         self.save_prefs();
     }
 
@@ -4634,6 +5199,35 @@ impl Shell {
                 self.storage_error = Some(format!("Draft · {error}"));
             }
         }
+    }
+
+    fn restore_rejected_send_draft(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(session) = self.sessions.get_mut(index) else {
+            return;
+        };
+        let Some(pending) = session.pending_send_draft.take() else {
+            return;
+        };
+        if !should_restore_rejected_draft(session.draft_revision, pending.post_clear_rev) {
+            return;
+        }
+        let (norm_sel, norm_rev) = normalize_selection(
+            &pending.submitted_text,
+            pending.submitted_sel,
+            pending.submitted_reversed,
+        );
+        let placeholder = if session.conversation.turns.is_empty() {
+            PLACEHOLDER_NEW
+        } else {
+            PLACEHOLDER_FOLLOW
+        };
+        let draft_input = session.draft_input.clone();
+        session.draft_revision = session.draft_revision.saturating_add(1);
+        session.draft_dirty = true;
+        draft_input.update(cx, |draft, cx| {
+            draft.restore_state(&pending.submitted_text, norm_sel, norm_rev, cx);
+            draft.set_placeholder(placeholder, cx);
+        });
     }
 
     fn clear_session_draft_if_rev(&mut self, index: usize, submitted_rev: u64, cx: &mut Context<Self>) {
@@ -5273,7 +5867,9 @@ impl Shell {
         }
         if session.replay.is_none() {
             let _ = self.draft_store.delete_slot(&del_ws, &del_target);
+            let _ = self.viewport_store.delete_slot(&del_ws, &session.history.key);
         }
+        session.expanded_subagents.clear();
         session.deleted = true;
         session.scroll_sync.invalidate();
         session.list.set_scroll_handler(|_, _, _| {});
@@ -5295,6 +5891,8 @@ impl Shell {
         session.queued_prompts.clear();
         session.permissions.clear();
         session.pager = Pager::default();
+        session.group_overrides.clear();
+        session.full_groups.clear();
         session.expanded_full_tools.clear();
         session.expanded_code_blocks.clear();
         session.preview = None;
@@ -8349,7 +8947,9 @@ impl Shell {
                             .child(icon("list-checks", 12., p.subtle))
                             .child(format!("Tasks · {done}/{total}"))
                             .on_click(cx.listener(|shell, _, _, cx| {
-                                shell.sessions[shell.active].plan_minimized = false;
+                                let active = shell.active;
+                                shell.sessions[active].plan_minimized = false;
+                                shell.persist_viewport_state(active, None, cx);
                                 cx.notify();
                             })),
                     ),
@@ -8410,7 +9010,9 @@ impl Shell {
                                         .child(icon("minimize-2", 12., p.subtle))
                                         .on_click(cx.listener(|shell, _, _, cx| {
                                             cx.stop_propagation();
-                                            shell.sessions[shell.active].plan_minimized = true;
+                                            let active = shell.active;
+                                            shell.sessions[active].plan_minimized = true;
+                                            shell.persist_viewport_state(active, None, cx);
                                             cx.notify();
                                         })),
                                 )
@@ -8420,8 +9022,10 @@ impl Shell {
                                     p.subtle,
                                 ))
                                 .on_click(cx.listener(|shell, _, _, cx| {
-                                    let s = &mut shell.sessions[shell.active];
+                                    let active = shell.active;
+                                    let s = &mut shell.sessions[active];
                                     s.plan_collapsed = !s.plan_collapsed;
+                                    shell.persist_viewport_state(active, None, cx);
                                     cx.notify();
                                 })),
                         )
@@ -9236,31 +9840,26 @@ impl Shell {
                     }
                 }
                 Err(group) => {
-                    let toggle_key = (
-                        format!("{id_prefix}:{key}"),
-                        turn_index,
-                        group.range.start,
-                    );
-                    let default_key = (key.to_owned(), turn_index, group.range.start);
                     let lookup_key = if id_prefix == "md" {
-                        default_key
+                        ExpansionState::group_key(turn_index, group.range.start)
                     } else {
-                        toggle_key
+                        format!("{turn_index}:{id_prefix}:{}", group.range.start)
                     };
-                    let toggled = self.toggled_groups.contains(&lookup_key);
+                    let explicit = self
+                        .session()
+                        .group_overrides
+                        .get(&lookup_key)
+                        .copied();
                     let slice = &steps[group.range.clone()];
                     let has_failed = slice
                         .iter()
                         .any(|step| matches!(step, Step::Tool(tool) if tool.failed()));
-                    // Live groups, single-step groups, and groups with a failed tool start open.
-                    let open = if live || slice.len() == 1 || has_failed {
-                        !toggled
-                    } else {
-                        toggled
-                    };
+                    // Explicit user overrides persist stably across live → settled transitions.
+                    let open = resolve_group_open(explicit, live, slice.len() == 1 || has_failed);
                     let mut trail = div().flex().flex_col().gap(px(2.));
                     if slice.len() > 1 {
                         let k = lookup_key.clone();
+                        let next_open = !open;
                         trail = trail.child(
                             div()
                                 .id(ElementId::Name(
@@ -9282,17 +9881,19 @@ impl Shell {
                                     p.subtle,
                                 ))
                                 .on_click(self.on(move |shell, _: &ClickEvent, _, cx| {
-                                    shell.sessions[shell.active].list.pause_following_tail();
-                                    if !shell.toggled_groups.remove(&k) {
-                                        shell.toggled_groups.insert(k.clone());
-                                    }
+                                    let active = shell.active;
+                                    shell.sessions[active].list.pause_following_tail();
+                                    shell.sessions[active]
+                                        .group_overrides
+                                        .insert(k.clone(), next_open);
+                                    shell.persist_viewport_state(active, None, cx);
                                     shell.remeasure(turn_index);
                                     cx.notify();
                                 })),
                         );
                     }
                     if open {
-                        let full = self.full_groups.contains(&lookup_key);
+                        let full = self.session().full_groups.contains(&lookup_key);
                         let hidden = if full {
                             0
                         } else {
@@ -9322,8 +9923,10 @@ impl Shell {
                                         if hidden == 1 { "step" } else { "steps" }
                                     ))
                                     .on_click(self.on(move |shell, _: &ClickEvent, _, cx| {
-                                        shell.sessions[shell.active].list.pause_following_tail();
-                                        shell.full_groups.insert(k.clone());
+                                        let active = shell.active;
+                                        shell.sessions[active].list.pause_following_tail();
+                                        shell.sessions[active].full_groups.insert(k.clone());
+                                        shell.persist_viewport_state(active, None, cx);
                                         shell.remeasure(turn_index);
                                         cx.notify();
                                     })),
@@ -9372,6 +9975,8 @@ impl Shell {
         let code_actions = {
             let map = Rc::clone(&feedback_map);
             let expanded_codes = session.expanded_code_blocks.clone();
+            let code_session_key = key.to_owned();
+            let code_session_key_toggle = key.to_owned();
             let weak_copy = self.weak.clone();
             let weak_export = self.weak.clone();
             let weak_fold = self.weak.clone();
@@ -9389,15 +9994,20 @@ impl Shell {
                         shell.export_markdown_file(fb_key, name, text, window, cx);
                     });
                 }),
-                is_code_expanded: Some(Rc::new(move |k| expanded_codes.contains(k))),
+                is_code_expanded: Some(Rc::new(move |k| {
+                    let rel = relative_code_block_key(turn_index, &code_session_key, k);
+                    expanded_codes.contains(&rel)
+                })),
                 on_toggle_code_fold: Some(Rc::new(move |k, _, cx| {
+                    let rel = relative_code_block_key(turn_index, &code_session_key_toggle, &k);
                     let _ = weak_fold.update(cx, |shell, cx| {
                         let active = shell.active;
                         shell.sessions[active].list.pause_following_tail();
                         let set = &mut shell.sessions[active].expanded_code_blocks;
-                        if !set.remove(&k) {
-                            set.insert(k);
+                        if !set.remove(&rel) {
+                            set.insert(rel);
                         }
+                        shell.persist_viewport_state(active, None, cx);
                         shell.remeasure(turn_index);
                         cx.notify();
                     });
@@ -9418,7 +10028,7 @@ impl Shell {
             .gap(px(18.))
             .px(px(24.))
             .pt(px(if turn_index == 0 { 20. } else { 10. }))
-            .pb(px(if turn_index + 1 == turns_len { 56. } else { 10. }));
+            .pb(px(if turn_index + 1 == turns_len { 88. } else { 10. }));
 
         let user_group: SharedString = format!("user-turn-{turn_index}").into();
         let user_copy_key = format!("user-copy-{key}-{turn_index}");
@@ -9518,13 +10128,16 @@ impl Shell {
                             .hover(|b| b.bg(p.hover))
                             .cursor_pointer()
                             .on_click(self.on(move |shell, _: &ClickEvent, _, cx| {
-                                let session = &shell.sessions[shell.active];
+                                let active = shell.active;
+                                let session = &shell.sessions[active];
                                 if target_turn < session.conversation.turns.len() {
-                                    session.list.set_follow_mode(FollowMode::Normal);
+                                    session.scroll_sync.invalidate();
+                                    session.list.set_follow_mode(FollowMode::Tail);
                                     session.list.scroll_to(ListOffset {
                                         item_ix: target_turn,
                                         offset_in_item: px(0.),
                                     });
+                                    shell.flush_viewport_anchor_now(active, cx);
                                     cx.notify();
                                 }
                             }))
@@ -10383,7 +10996,9 @@ impl Shell {
                             .when(expandable, |row| {
                                 row.child(icon(if thought.expanded { "chevron-down" } else { "chevron-right" }, 13., p.subtle))
                                     .on_click(self.on(move |shell, _: &ClickEvent, _, cx| {
-                                        let session = &mut shell.sessions[shell.active];
+                                        let active = shell.active;
+                                        let mut changed = false;
+                                        let session = &mut shell.sessions[active];
                                         session.list.pause_following_tail();
                                         if let Some(t_obj) = session.conversation.turns.get_mut(turn) {
                                             let list = if is_prior { &mut t_obj.prior_steps } else { &mut t_obj.steps };
@@ -10391,7 +11006,11 @@ impl Shell {
                                                 && thought_row_presentation(t, live).expandable
                                             {
                                                 t.expanded = !t.expanded;
+                                                changed = true;
                                             }
+                                        }
+                                        if changed {
+                                            shell.save_session(active, cx);
                                         }
                                         shell.remeasure(turn);
                                         cx.notify();
@@ -10527,7 +11146,7 @@ impl Shell {
                         let out_copy = tool.output.clone();
                         let cmd_fb_key = format!("tool-cmd-{id_prefix}-{key_id}");
                         let out_fb_key = format!("tool-out-{id_prefix}-{key_id}");
-                        let full_key = format!("{id_prefix}-{turn}-{index}");
+                        let full_key = format!("{turn}:{id_prefix}:{index}");
                         let show_all = self.session().expanded_full_tools.contains(&full_key);
                         let cmd_fb = self.feedback_label(&cmd_fb_key).map(str::to_owned);
                         let out_fb = self.feedback_label(&out_fb_key).map(str::to_owned);
@@ -10782,11 +11401,13 @@ impl Shell {
                                                 format!("Show all {total_lines} lines")
                                             })
                                             .on_click(self.on(move |shell, _: &ClickEvent, _, cx| {
-                                                let s = &mut shell.sessions[shell.active];
+                                                let active = shell.active;
+                                                let s = &mut shell.sessions[active];
                                                 s.list.pause_following_tail();
                                                 if !s.expanded_full_tools.remove(&toggle_k) {
                                                     s.expanded_full_tools.insert(toggle_k.clone());
                                                 }
+                                                shell.persist_viewport_state(active, None, cx);
                                                 shell.remeasure(turn);
                                                 cx.notify();
                                             })),
@@ -11536,10 +12157,17 @@ impl Shell {
                         .cursor_pointer()
                         .child(if md_raw { "Rendered" } else { "Raw" })
                         .on_click(cx.listener(|shell, _, _, cx| {
-                            if let Some(prev) = shell.sessions[shell.active].preview.as_mut()
+                            let active = shell.active;
+                            let mut next_raw = None;
+                            if let Some(prev) = shell.sessions[active].preview.as_mut()
                                 && let PreviewState::Markdown { raw, .. } = &mut prev.state
                             {
                                 *raw = !*raw;
+                                next_raw = Some(*raw);
+                            }
+                            if let Some(raw) = next_raw {
+                                shell.sessions[active].saved_preview_raw = raw;
+                                shell.persist_viewport_state(active, None, cx);
                             }
                             cx.notify();
                         })),
@@ -11730,7 +12358,9 @@ impl Shell {
                     .child(
                         pill("review-mode-wt", "Working tree", !is_cp)
                             .on_click(cx.listener(|shell, _, _, cx| {
-                                shell.sessions[shell.active].review_mode = ReviewMode::WorkingTree;
+                                let active = shell.active;
+                                shell.sessions[active].review_mode = ReviewMode::WorkingTree;
+                                shell.persist_viewport_state(active, None, cx);
                                 shell.refresh_changes(cx);
                             })),
                     )
@@ -11978,7 +12608,7 @@ impl Shell {
             .id("context-view")
             .size_full()
             .overflow_y_scroll()
-            .track_scroll(&self.context_scroll)
+            .track_scroll(&session.context_scroll)
             .child(
                 div()
                     .p(px(14.))
@@ -12076,12 +12706,12 @@ impl Shell {
             .into_any_element()
     }
 
-    fn subagent_row(&self, agent: &Subagent, key: &str, now: u64, cx: &Context<Self>) -> Div {
+    fn subagent_row(&self, agent: &Subagent, _key: &str, now: u64, cx: &Context<Self>) -> Div {
         let p = self.palette;
-        let row_key = (key.to_owned(), agent.id.clone());
-        let expanded = self.expanded_subagents.contains(&row_key) != self.subagents_expand_all;
+        let expanded =
+            self.session().expanded_subagents.contains(&agent.id) != self.subagents_expand_all;
         let elapsed = agent.elapsed_ms(now).filter(|ms| *ms >= 1000);
-        let toggle_key = row_key.clone();
+        let toggle_id = agent.id.clone();
         let head = div()
             .id(ElementId::Name(format!("subagent-{}", agent.id).into()))
             .px(px(8.))
@@ -12163,9 +12793,11 @@ impl Shell {
                     }),
             )
             .on_click(cx.listener(move |shell, _: &ClickEvent, _, cx| {
-                if !shell.expanded_subagents.remove(&toggle_key) {
-                    shell.expanded_subagents.insert(toggle_key.clone());
+                let active = shell.active;
+                if !shell.sessions[active].expanded_subagents.remove(&toggle_id) {
+                    shell.sessions[active].expanded_subagents.insert(toggle_id.clone());
                 }
+                shell.persist_viewport_state(active, None, cx);
                 cx.notify();
             }));
         let mut row = div().flex().flex_col().child(head);
@@ -12274,37 +12906,28 @@ impl Shell {
         };
         let key = session.history.key.clone();
         let steps = &session.conversation.turns[turn].steps;
-        let live = session.conversation.busy && turn + 1 == session.conversation.turns.len();
         if let Some(group) = groups(steps)
             .into_iter()
             .filter_map(Result::err)
             .find(|group| group.range.contains(&index))
         {
-            let k = (key.clone(), turn, group.range.start);
-            let has_failed = steps[group.range.clone()]
-                .iter()
-                .any(|step| matches!(step, Step::Tool(tool) if tool.failed()));
-            let opens_by_default = live || group.range.len() == 1 || has_failed;
-            let open = opens_by_default != self.toggled_groups.contains(&k);
-            if !open {
-                if opens_by_default {
-                    self.toggled_groups.remove(&k);
-                } else {
-                    self.toggled_groups.insert(k.clone());
-                }
-            }
-            self.full_groups.insert(k);
+            let k = ExpansionState::group_key(turn, group.range.start);
+            self.sessions[self.active].group_overrides.insert(k.clone(), true);
+            self.sessions[self.active].full_groups.insert(k);
         }
-        let session = &mut self.sessions[self.active];
+        let active = self.active;
+        let session = &mut self.sessions[active];
         if let Some(Step::Tool(tool)) = session.conversation.turns[turn].steps.get_mut(index) {
             tool.expanded = true;
         }
-        session.list.set_follow_mode(FollowMode::Normal);
+        session.list.set_follow_mode(FollowMode::Tail);
         session.list.scroll_to(ListOffset {
             item_ix: turn,
             offset_in_item: px(0.),
         });
         self.focused_tool = Some((key, turn, id.to_owned()));
+        self.persist_viewport_state(active, None, cx);
+        self.save_session(active, cx);
         self.remeasure(turn);
         cx.notify();
     }
@@ -12976,7 +13599,8 @@ impl Shell {
                                 .child(bar)
                                 .tooltip(tooltip(p, preview))
                                 .on_click(cx.listener(move |shell, _, _, cx| {
-                                    let session = &shell.sessions[shell.active];
+                                    let active = shell.active;
+                                    let session = &shell.sessions[active];
                                     let count = session.conversation.turns.len();
                                     if i + 1 == count {
                                         session.scroll_sync.invalidate();
@@ -12984,12 +13608,13 @@ impl Shell {
                                         session.list.set_follow_mode(FollowMode::Tail);
                                     } else if i < count {
                                         session.scroll_sync.invalidate();
-                                        session.list.set_follow_mode(FollowMode::Normal);
+                                        session.list.set_follow_mode(FollowMode::Tail);
                                         session.list.scroll_to(ListOffset {
                                             item_ix: i,
                                             offset_in_item: px(0.),
                                         });
                                     }
+                                    shell.flush_viewport_anchor_now(active, cx);
                                     cx.notify();
                                 }))
                         })),
@@ -13023,7 +13648,7 @@ impl Render for Shell {
                 }
                 let id = SessionId(self.next_session_id);
                 self.next_session_id += 1;
-                let mut session = Session::new(id, hist, self.palette, Some(&self.draft_store), window, cx);
+                let mut session = Session::new(id, hist, self.palette, Some(&self.draft_store), Some(&self.viewport_store), window, cx);
                 session.origin = SessionOrigin::Engine;
                 self.sessions.push(session);
             }
@@ -13107,6 +13732,7 @@ impl Render for Shell {
         let observed_scroll = self.measure_scroll_state(self.session());
         self.session().scroll_sync.last_observed.set(Some(observed_scroll));
         let away = !empty && observed_scroll.away;
+        let show_jump_pill = should_show_jump_pill(away, self.session().last_layout_size.get().1);
         let main = div()
             .flex_1()
             .min_w_0()
@@ -13125,18 +13751,49 @@ impl Render for Shell {
                         .unwrap_or_else(|| div().into_any_element())
                 })
                 .size_full();
+                let probe_sid = self.session().id;
+                let probe_size = Rc::clone(&self.session().last_layout_size);
+                let probe_pending = Rc::clone(&self.session().layout_reconcile_pending);
+                let probe_needs_restore = self.session().pending_restore_anchor.is_some();
+                let probe_weak = self.weak.clone();
+                let layout_probe = canvas(
+                    move |bounds, window, cx| {
+                        let w = f32::from(bounds.size.width);
+                        let h = f32::from(bounds.size.height);
+                        let (prev_w, prev_h) = probe_size.get();
+                        let size_changed = (w - prev_w).abs() > 0.5 || (h - prev_h).abs() > 0.5;
+                        if (size_changed || probe_needs_restore) && !probe_pending.get() {
+                            probe_pending.set(true);
+                            let pending_clear = Rc::clone(&probe_pending);
+                            let weak = probe_weak.clone();
+                            window.defer(cx, move |window, cx| {
+                                pending_clear.set(false);
+                                let _ = weak.update(cx, |shell, cx| {
+                                    shell.reconcile_viewport_after_layout(
+                                        probe_sid, w, h, window, cx,
+                                    );
+                                });
+                            });
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0();
                 div()
                     .flex_1()
                     .min_h_0()
                     .relative()
+                    .overflow_hidden()
                     .child(transcript)
+                    .child(layout_probe)
                     .child(
                         div()
                             .absolute()
                             .bottom_0()
                             .left_0()
                             .right_0()
-                            .h(px(28.))
+                            .h(px(48.))
                             .bg(gpui::linear_gradient(
                                 180.,
                                 gpui::linear_color_stop(p.surface.opacity(0.), 0.),
@@ -13144,30 +13801,42 @@ impl Render for Shell {
                             )),
                     )
                     .children(self.turn_rail(cx))
-                    .when(away, |area| {
+                    .when(show_jump_pill, |area| {
                         area.child(
-                            div().absolute().bottom(px(12.)).w_full().flex().justify_center().child(
-                                div()
-                                    .id("jump-latest")
-                                    .size(px(32.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded_full()
-                                    .bg(p.raised)
-                                    .border_1()
-                                    .border_color(p.border)
-                                    .cursor_pointer()
-                                    .child(icon("arrow-down", 16., p.fg))
-                                    .on_click(cx.listener(|shell, _, _, cx| {
-                                        let session = shell.session();
-                                        session.scroll_sync.invalidate();
-                                        let list = &session.list;
-                                        list.scroll_to_end();
-                                        list.set_follow_mode(FollowMode::Tail);
-                                        cx.notify();
-                                    })),
-                            ),
+                            div()
+                                .absolute()
+                                .bottom(px(12.))
+                                .left_0()
+                                .right_0()
+                                .pr(px(36.))
+                                .flex()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .id("jump-latest")
+                                        .size(px(32.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded_full()
+                                        .bg(p.raised)
+                                        .border_1()
+                                        .border_color(p.border)
+                                        .hover(|b| b.bg(p.hover))
+                                        .cursor_pointer()
+                                        .tooltip(tooltip(p, "Jump to latest"))
+                                        .child(icon("arrow-down", 16., p.fg))
+                                        .on_click(cx.listener(|shell, _, _, cx| {
+                                            let active = shell.active;
+                                            let session = &shell.sessions[active];
+                                            session.scroll_sync.invalidate();
+                                            let list = &session.list;
+                                            list.scroll_to_end();
+                                            list.set_follow_mode(FollowMode::Tail);
+                                            shell.flush_viewport_anchor_now(active, cx);
+                                            cx.notify();
+                                        })),
+                                ),
                         )
                     })
             })
@@ -13179,6 +13848,7 @@ impl Render for Shell {
                         .flex()
                         .flex_col()
                         .items_center()
+                        .pt(px(8.))
                         .px(px(24.))
                         .pb(px(10.))
                         .child(div().w_full().max_w(px(COLUMN - 48.)).child(self.composer(window, cx)))
@@ -13890,10 +14560,55 @@ struct StartupPlan {
     fallback: StartupFallback,
 }
 
+/// True when the Jump-to-latest overlay pill should render without clipping on ultra-short
+/// transcript viewports. `viewport_h <= 0.0` means layout has not been measured yet.
+fn should_show_jump_pill(away: bool, viewport_h: f32) -> bool {
+    away && (viewport_h <= 0. || viewport_h >= 76.)
+}
+
+/// Resolves whether a tool/thought activity group is expanded using an explicit user override
+/// when present, so collapsing a live group stays collapsed once it settles.
+fn resolve_group_open(explicit: Option<bool>, live: bool, single_or_failed: bool) -> bool {
+    explicit.unwrap_or(live || single_or_failed)
+}
+
+/// Converts a markdown code-block fold key into a session-relative `"{turn}:{suffix}"` key.
+fn relative_code_block_key(turn_index: usize, session_key: &str, raw_key: &str) -> String {
+    let needle = format!("-{session_key}-");
+    if let Some((_, rest)) = raw_key.split_once(&needle) {
+        format!("{turn_index}:{rest}")
+    } else {
+        format!("{turn_index}:{raw_key}")
+    }
+}
+
+fn leading_turn_from_key(key: &str) -> Option<usize> {
+    key.split(':').next()?.parse().ok()
+}
+
+impl Session {
+    fn prune_expansions_from_turn(&mut self, turn_index: usize) {
+        self.group_overrides
+            .retain(|k, _| leading_turn_from_key(k).is_none_or(|t| t < turn_index));
+        self.full_groups
+            .retain(|k| leading_turn_from_key(k).is_none_or(|t| t < turn_index));
+        self.expanded_full_tools
+            .retain(|k| leading_turn_from_key(k).is_none_or(|t| t < turn_index));
+        self.expanded_code_blocks
+            .retain(|k| leading_turn_from_key(k).is_none_or(|t| t < turn_index));
+    }
+}
+
 /// True only when an async send/steer acknowledgment matches the user's current draft revision,
 /// preventing delayed acknowledgments from wiping newer follow-up edits.
 fn should_clear_draft_on_ack(current_revision: u64, submitted_revision: u64) -> bool {
     current_revision == submitted_revision
+}
+
+/// True only when an async send failed before acceptance and the user has not typed a newer
+/// follow-up draft since the composer was cleared on send.
+fn should_restore_rejected_draft(current_revision: u64, post_clear_revision: u64) -> bool {
+    current_revision == post_clear_revision
 }
 
 /// Computes `(last_active_session, prefer_new_on_launch)` for `Prefs` without mutating disk.
@@ -14448,6 +15163,52 @@ mod tests {
         assert!(should_clear_draft_on_ack(3, 3));
         assert!(!should_clear_draft_on_ack(4, 3));
         assert!(!should_clear_draft_on_ack(0, 1));
+    }
+
+    #[test]
+    fn rejected_send_restores_only_if_composer_untouched_since_clear() {
+        assert!(should_restore_rejected_draft(5, 5));
+        assert!(!should_restore_rejected_draft(6, 5));
+        assert!(!should_restore_rejected_draft(0, 1));
+    }
+
+    #[test]
+    fn group_override_stays_closed_across_live_to_settled() {
+        // Default: live multi-step opens; settled multi-step closes.
+        assert!(resolve_group_open(None, true, false));
+        assert!(!resolve_group_open(None, false, false));
+        // User explicitly collapsed while live -> stays closed once settled!
+        assert!(!resolve_group_open(Some(false), true, false));
+        assert!(!resolve_group_open(Some(false), false, false));
+        // User explicitly opened settled group -> stays open.
+        assert!(resolve_group_open(Some(true), false, false));
+    }
+
+    #[test]
+    fn relative_code_block_key_strips_session_key_and_prunes_by_turn() {
+        let k = relative_code_block_key(2, "sess-abc", "md-sess-abc-2-0-0-code-fold");
+        assert_eq!(k, "2:2-0-0-code-fold");
+        assert_eq!(leading_turn_from_key(&k), Some(2));
+        assert_eq!(leading_turn_from_key("0:md:3"), Some(0));
+    }
+
+    #[test]
+    fn persisted_opaque_thought_with_expanded_true_never_expands() {
+        use crate::conversation::Thought;
+        for opaque in [
+            "rt1.deadbeefcafebabe",
+            "#1.0.opaque-envelope",
+            "gAAAAABlXyZ1234567890abcdef1234567890abcdef",
+        ] {
+            let th = Thought {
+                text: opaque.to_owned(),
+                expanded: true,
+                ..Thought::default()
+            };
+            let pres = thought_row_presentation(&th, false);
+            assert!(!pres.expandable, "opaque payload must not be expandable: {opaque}");
+            assert!(pres.expanded_markdown.is_none(), "opaque payload must not render markdown: {opaque}");
+        }
     }
 
     #[test]
@@ -15176,7 +15937,7 @@ mod tests {
                                             );
                                             let id = SessionId(shell.next_session_id);
                                             shell.next_session_id += 1;
-                                            let mut s = Session::new(id, h, shell.palette, None, window, cx);
+                                            let mut s = Session::new(id, h, shell.palette, None, None, window, cx);
                                             s.replay = Some("scroll-test.jsonl".into());
                                             s.origin = SessionOrigin::LocalOnly;
                                             sync_refs.push(Rc::downgrade(&s.scroll_sync));
@@ -15296,5 +16057,52 @@ mod tests {
         if let Some(Err(msg)) = result.lock().unwrap().take() {
             panic!("gpui_scroll_input_path_regression failed: {msg}");
         }
+    }
+
+    #[test]
+    fn viewport_restore_and_jump_latest_clearance_regression() {
+        assert!(!should_show_jump_pill(false, 500.));
+        assert!(!should_show_jump_pill(true, 75.9));
+        assert!(should_show_jump_pill(true, 76.0));
+        assert!(should_show_jump_pill(true, 0.0));
+
+        let dir = std::env::temp_dir().join(format!(
+            "pad-viewport-shell-reg-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = ViewportStore::new(dir.clone());
+        let ws = PathBuf::from(r"D:\synthetic-viewport");
+        let saved = ViewportAnchor {
+            turn_index: 5,
+            offset_in_item_px: 132.0,
+            follow_tail: false,
+        };
+        assert!(matches!(
+            store
+                .save(
+                    &ws,
+                    "sess-vp",
+                    Some(saved.clone()),
+                    InspectorViewState::default(),
+                    ExpansionState::default(),
+                    0,
+                    "win-test",
+                )
+                .unwrap(),
+            ViewportSaveOutcome::Saved { revision: 1 }
+        ));
+        let loaded = store.load(&ws, "sess-vp").unwrap().unwrap();
+        assert_eq!(loaded.anchor, Some(saved));
+        // If transcript shrunk to 3 turns, clamping snaps safely to turn 2, offset 0.
+        assert_eq!(
+            loaded.anchor.unwrap().clamped_for_turns(3),
+            Some(ViewportAnchor {
+                turn_index: 2,
+                offset_in_item_px: 0.0,
+                follow_tail: false,
+            })
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

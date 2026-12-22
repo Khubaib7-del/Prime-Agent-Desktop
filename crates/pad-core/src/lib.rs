@@ -24,4 +24,5 @@ pub mod session_merge;
 pub mod settings_store;
 pub mod stuck;
 pub mod subagents;
+pub mod viewport_store;
 pub mod workspace;

@@ -116,6 +116,7 @@ pub struct Tool {
     /// Process exit code captured from `rawOutput` when provided.
     #[serde(default)]
     pub exit_code: Option<i32>,
+    #[serde(default)]
     pub expanded: bool,
     /// ACP tool kind (`read`, `edit`, `execute`, `search`, `fetch`, …).
     #[serde(default)]

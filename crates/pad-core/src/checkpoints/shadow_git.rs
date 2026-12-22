@@ -309,19 +309,14 @@ impl ShadowStore {
             }
         }
 
-        let mut empty_cmd = self.base_git(false);
-        empty_cmd.args(["read-tree", "--empty"]);
-        self.run_ok(empty_cmd, None)?;
-
-        if !include.is_empty() {
-            let mut buf = Vec::new();
-            for rel in &include {
-                buf.extend_from_slice(rel.as_bytes());
-                buf.push(0);
+        let pad_index = self.git_dir.join("pad-index");
+        if pad_index.is_file() {
+            if self.sync_index_incremental(&include).is_err() {
+                let _ = fs::remove_file(&pad_index);
+                self.sync_index_full(&include)?;
             }
-            let mut add_cmd = self.base_git(true);
-            add_cmd.args(["update-index", "--add", "--replace", "-z", "--stdin"]);
-            self.run_ok(add_cmd, Some(&buf))?;
+        } else {
+            self.sync_index_full(&include)?;
         }
 
         let mut tree_cmd = self.base_git(false);
@@ -366,6 +361,88 @@ impl ShadowStore {
             at_ms,
             skipped,
         })
+    }
+
+    fn update_index_paths<'a>(
+        &self,
+        with_work_tree: bool,
+        args: &[&str],
+        paths: impl IntoIterator<Item = &'a str>,
+    ) -> io::Result<()> {
+        let mut buf = Vec::new();
+        for rel in paths {
+            buf.extend_from_slice(rel.as_bytes());
+            buf.push(0);
+        }
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let mut cmd = self.base_git(with_work_tree);
+        cmd.args(args);
+        self.run_ok(cmd, Some(&buf)).map(|_| ())
+    }
+
+    fn sync_index_full(&self, include: &[String]) -> io::Result<()> {
+        let mut empty_cmd = self.base_git(false);
+        empty_cmd.args(["read-tree", "--empty"]);
+        self.run_ok(empty_cmd, None)?;
+        if !include.is_empty() {
+            self.update_index_paths(
+                true,
+                &["update-index", "--add", "--replace", "-z", "--stdin"],
+                include.iter().map(String::as_str),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn sync_index_incremental(&self, include: &[String]) -> io::Result<()> {
+        let mut ls_cmd = self.base_git(false);
+        ls_cmd.args(["ls-files", "-z"]);
+        let ls_out = self.run_ok(ls_cmd, None)?;
+        let indexed: BTreeSet<String> = ls_out
+            .split(|b| *b == 0)
+            .filter(|part| !part.is_empty())
+            .map(|part| String::from_utf8_lossy(part).into_owned())
+            .collect();
+
+        let current: BTreeSet<&str> = include.iter().map(String::as_str).collect();
+        let removed: Vec<&str> = indexed
+            .iter()
+            .map(String::as_str)
+            .filter(|path| !current.contains(*path))
+            .collect();
+        if !removed.is_empty() {
+            self.update_index_paths(
+                false,
+                &["update-index", "--force-remove", "-z", "--stdin"],
+                removed,
+            )?;
+        }
+
+        let mut diff_cmd = self.base_git(true);
+        diff_cmd.args(["diff-files", "--name-only", "-z"]);
+        let diff_out = self.run_ok(diff_cmd, None)?;
+        let mut to_add: BTreeSet<&str> = include
+            .iter()
+            .map(String::as_str)
+            .filter(|path| !indexed.contains(*path))
+            .collect();
+        for part in diff_out.split(|b| *b == 0).filter(|part| !part.is_empty()) {
+            let path = String::from_utf8_lossy(part);
+            if let Some(exact) = current.get(path.as_ref()) {
+                to_add.insert(*exact);
+            }
+        }
+
+        if !to_add.is_empty() {
+            self.update_index_paths(
+                true,
+                &["update-index", "--add", "--replace", "-z", "--stdin"],
+                to_add,
+            )?;
+        }
+        Ok(())
     }
 
     fn list_checkpoint_refs(&self) -> io::Result<Vec<String>> {
@@ -1272,6 +1349,68 @@ mod tests {
         let (_, remaining2) = store.refresh_turn_after(&before.id, "s1", 0).unwrap();
         assert!(remaining2.is_empty());
         assert_eq!(fs::read(ws.join("demo.txt")).unwrap(), original);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn incremental_snapshot_tracks_add_modify_delete_and_unchanged() {
+        let (base, ws, store_root) = scratch("incremental");
+        fs::write(ws.join("keep.txt"), b"same\n").unwrap();
+        fs::write(ws.join("edit.txt"), b"abcd\n").unwrap();
+        fs::write(ws.join("drop.txt"), b"gone soon\n").unwrap();
+
+        let store = ShadowStore::open_at(ws.clone(), store_root);
+        let cp0 = store
+            .snapshot(CheckpointLabel {
+                session_id: "s1".into(),
+                turn: 0,
+                phase: Phase::TurnStart,
+            })
+            .unwrap();
+        assert!(store.git_dir().join("pad-index").is_file());
+
+        // Unchanged turn should produce an empty diff cleanly.
+        let cp_same = store
+            .snapshot(CheckpointLabel {
+                session_id: "s1".into(),
+                turn: 0,
+                phase: Phase::TurnEnd,
+            })
+            .unwrap();
+        assert!(store.diff(&cp0.id, &cp_same.id).unwrap().is_empty());
+
+        // Add, same-size modify, and delete.
+        fs::write(ws.join("new.txt"), b"hello\n").unwrap();
+        fs::write(ws.join("edit.txt"), b"WXYZ\n").unwrap();
+        fs::remove_file(ws.join("drop.txt")).unwrap();
+        let cp1 = store
+            .snapshot(CheckpointLabel {
+                session_id: "s1".into(),
+                turn: 1,
+                phase: Phase::TurnEnd,
+            })
+            .unwrap();
+        let diff = store.diff(&cp0.id, &cp1.id).unwrap();
+        assert_eq!(diff.len(), 3, "unexpected diff: {diff:?}");
+        assert!(diff.iter().any(|c| c.path == "new.txt" && c.status == ChangeKind::Added));
+        assert!(diff.iter().any(|c| c.path == "edit.txt" && c.status == ChangeKind::Modified));
+        assert!(diff.iter().any(|c| c.path == "drop.txt" && c.status == ChangeKind::Deleted));
+
+        // Corrupt pad-index must recover seamlessly via full rebuild.
+        fs::write(store.git_dir().join("pad-index"), b"not-a-git-index").unwrap();
+        fs::write(ws.join("after_corrupt.txt"), b"recovered\n").unwrap();
+        let cp2 = store
+            .snapshot(CheckpointLabel {
+                session_id: "s1".into(),
+                turn: 2,
+                phase: Phase::TurnEnd,
+            })
+            .unwrap();
+        let diff2 = store.diff(&cp1.id, &cp2.id).unwrap();
+        assert_eq!(diff2.len(), 1);
+        assert_eq!(diff2[0].path, "after_corrupt.txt");
+        assert_eq!(diff2[0].status, ChangeKind::Added);
+
         let _ = fs::remove_dir_all(&base);
     }
 }

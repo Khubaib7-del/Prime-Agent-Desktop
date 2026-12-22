@@ -23,6 +23,7 @@ mod menu;
 mod motion;
 mod palette;
 mod pane_tabs;
+mod placeholder;
 mod popover;
 mod provider_test;
 mod prefs;
