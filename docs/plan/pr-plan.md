@@ -1,10 +1,12 @@
 # Pull request plan
 
+[Full inventory](visual-inventory.md) · [Behavior and motion](visual-behavior.md)
+
 [Visual acceptance by delivery and sheet family](design-review.md)
 
 [Roadmap](../roadmap.md) · [Acceptance checks](delivery.md) · [Review workflow](verification.md)
 
-Use this queue to pick a change. Use the matching D number in the delivery plan to determine when it is done. GitHub assigns PR numbers independently. [#25](https://github.com/Khubaib7-del/Prime-Agent-Desktop/pull/25) is the baseline feature merge, [#26](https://github.com/Khubaib7-del/Prime-Agent-Desktop/pull/26) covers the plan and [#27](https://github.com/Khubaib7-del/Prime-Agent-Desktop/pull/27) covers D01. PRs #26 and #27 merged. [#28](https://github.com/Khubaib7-del/Prime-Agent-Desktop/pull/28) delivered D02. Next is D03a, provisionally #29.
+Use this queue to pick a change. Use the matching D number in the delivery plan to determine when it is done. GitHub assigns PR numbers independently. [#25](https://github.com/Khubaib7-del/Prime-Agent-Desktop/pull/25) is the baseline feature merge, [#26](https://github.com/Khubaib7-del/Prime-Agent-Desktop/pull/26) covers the plan and [#27](https://github.com/Khubaib7-del/Prime-Agent-Desktop/pull/27) covers D01. PRs #26 and #27 merged. [#28](https://github.com/Khubaib7-del/Prime-Agent-Desktop/pull/28) delivered D02. D03a (#29) and D03b (#30) merged. Next is D04a (#31).
 
 ## Operating rules
 
@@ -16,9 +18,9 @@ Use this queue to pick a change. Use the matching D number in the delivery plan 
 
 ## Next implementation contract
 
-D03a (#29) has two independently reversible commits. First reproduce the display defect in [conversation.rs](../../src/conversation.rs) and the expanded view in [shell.rs](../../src/shell.rs). The current classifier accepts strings lacking the legacy `#1.0.` marker as readable. Synthetic `rt1.` envelopes must never appear as prose, even when split across events. Prefer typed, explicitly displayable summaries. Hide unknown thought data and preserve provider-owned continuation state. Test live, mixed, empty, malformed, replayed and reopened turns, including copy and accessibility paths. Ordinary answer text and code remain intact.
+D04a (#31) owns live event identity and measured timing. Bind workspace, local session, engine generation, remote session and attempt at the adapter boundary. Exercise stale tools, switching, stopped partials and late acknowledgments. Keep replay side effects disabled. Protect draft and viewport restoration. Cover stale pinned empty sessions, read-only misclassification and updater diagnostics in reversible fixes.
 
-Recover unsent text, selection and caret by workspace and conversation, including explicit New without creating transcript entries. Atomically persist revisions, reject older writers and clear only the submitted revision after acceptance. Test Unicode, forced exit, two windows, switch and return, rejected sends and ten relaunches. Never dispatch on restore. Keep viewport recovery in D03b (#30).
+D04b (#32) owns idempotent history reconciliation. D05 (#33) owns control receipts. Use the [interaction reference matrix](affectui.md) for fixtures now and visual work at the assigned deliveries.
 
 See [interaction acceptance](interaction.md#desktop-acceptance-by-proposed-pr) for the numbered split and later follow-ups.
 
@@ -130,3 +132,20 @@ See [interaction acceptance](interaction.md#desktop-acceptance-by-proposed-pr) f
 |D54|`build/package-provenance`|D52, D53|Verify release inputs|Hashes, licenses and signing policy|
 |D55|`test/upgrade-recovery`|D54|Rehearse install lifecycle|Clean account and interrupted upgrade|
 |D56|`docs/evaluation-report`|D44, D55|Report the measured comparison|Reproduction steps, limitations and rollback|
+
+## Intent and evidence across deliveries
+
+These checks refine existing reviews. Keep the CLI capability boundary. Unsupported events remain unavailable. No new provider or planner is required by this plan.
+
+|Delivery|Observable requirement|
+|---|---|
+|D04a–D05 · #31–33|Test event ownership, replay and control receipts separately. Use synthetic inspection metadata for lifecycle tests only.|
+|D09–D11 · #39–42|Keep original text and attachments through clarification, failed send and successful submission. Use [visual rules](visual-behavior.md#inspection-gallery).|
+|D13–D17 · #44–50|Distinguish procedure selection, tool calls, inspection and completion. Test independent gallery state and cited navigation through restart.|
+|D22, D28 · #58, #66–67|Test everyday descriptions against technical terms. Show source-backed answers and material uncertainty.|
+|D30–D34 · #69–76|Bind evidence to pages, ranges, oriented frames and derived crops. Validate generated views and source access on open.|
+|D35–D40 · #77–85|Preserve the parent goal, explicit constraints and acceptance checks across delegation. A child gets only its permitted context.|
+|D41–D43 · #86–89|Separate user decisions and inferred preferences. Show the selected skill version and allow correction. A skill cannot grant tool permissions.|
+|D44–D45 · #90–92|Pair novice and technical prompts. Score wrong assumptions, avoidable questions, unsupported claims, verified outcomes and cost. Hold out tasks for regression checks.|
+|D46–D50 · #93–100|Confirm consequential actions against the actual target. Stop on human takeover or stale identity.|
+|D53 · #104–105|Prove negotiated behavior and honest fallback. Never repeat effects on reconnect.|
