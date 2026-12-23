@@ -2146,9 +2146,8 @@ impl Shell {
         };
         let meta = envelope.meta;
         let event = envelope.event;
-        self.sessions[index]
-            .conversation
-            .sync_from_run_state(&self.sessions[index].run_state);
+        let s = &mut self.sessions[index];
+        s.conversation.sync_from_run_state(&s.run_state);
 
         // Explicit HistoryReplay branch: never dispatch live effects, presets, or draft clears.
         if accepted_origin == EventOrigin::HistoryReplay {
@@ -4135,7 +4134,7 @@ impl Shell {
                 reply,
             } => {
                 let Some(idx) = self.session_index_for_mcp(&session_id) else {
-                    let _ = reply.send(Err("Session unavailable.".into()));
+                    let _ = reply.send(false);
                     return;
                 };
                 if let Some(session) = self.sessions.get_mut(idx) {
