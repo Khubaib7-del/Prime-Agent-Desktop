@@ -3,7 +3,7 @@
 //! exponential-backoff connection recovery.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     env, io,
     io::{BufRead, BufReader, BufWriter},
     path::{Path, PathBuf},
@@ -28,7 +28,7 @@ use crate::{
     context_info,
     draft_store::canonical_workspace_key,
     secret::Secret,
-    session_merge::EngineSessionEntry,
+    session_merge::{EngineSessionEntry, SessionListResult},
 };
 
 use super::{
@@ -41,6 +41,7 @@ pub const DEFAULT_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_CANCEL_TIMEOUT: Duration = Duration::from_secs(15);
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+pub const MAX_SESSION_LIST_PAGES: usize = 50;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReconnectPolicy {
@@ -134,7 +135,7 @@ enum Command {
     SetConfig(String, String),
     ListSessions {
         cwd: PathBuf,
-        reply: StdSender<Result<Vec<EngineSessionEntry>, String>>,
+        reply: StdSender<Result<SessionListResult, String>>,
     },
     ReconnectNow,
     Close,
@@ -239,7 +240,7 @@ impl SessionHandle {
     pub fn list_sessions(
         &self,
         cwd: PathBuf,
-        reply: StdSender<Result<Vec<EngineSessionEntry>, String>>,
+        reply: StdSender<Result<SessionListResult, String>>,
     ) -> bool {
         self.tx
             .send(ClientMsg::Cmd(Command::ListSessions { cwd, reply }))
@@ -284,7 +285,9 @@ enum RequestKind {
     SessionList {
         cwd: PathBuf,
         acc: Vec<EngineSessionEntry>,
-        reply: StdSender<Result<Vec<EngineSessionEntry>, String>>,
+        pages: usize,
+        seen_cursors: HashSet<String>,
+        reply: StdSender<Result<SessionListResult, String>>,
     },
     Steer {
         message_id: String,
@@ -320,7 +323,7 @@ struct PersistentState {
     pending_configs: Vec<(String, String)>,
     queued_configs: HashMap<String, String>,
     current_configs: HashMap<String, String>,
-    pending_lists: Vec<(PathBuf, StdSender<Result<Vec<EngineSessionEntry>, String>>)>,
+    pending_lists: Vec<(PathBuf, StdSender<Result<SessionListResult, String>>)>,
     open_tools: OpenToolTracker,
 }
 
@@ -1584,40 +1587,63 @@ fn run_connection(
                     RequestKind::SessionList {
                         cwd: list_cwd,
                         mut acc,
+                        mut pages,
+                        mut seen_cursors,
                         reply,
                     } => {
                         if let Some(msg) = error {
                             let _ = reply.send(Err(msg.to_owned()));
                         } else {
-                            let (page, cursor) =
-                                wire::parse_session_list_result(&frame["result"], &list_cwd);
-                            acc.extend(page);
-                            if let Some(next_cursor) = cursor {
-                                let next_req_id = alloc_id();
-                                if let Err(e) = send(
-                                    &mut child.input,
-                                    &wire::session_list_request(
-                                        next_req_id,
-                                        &list_cwd,
-                                        Some(&next_cursor),
-                                    ),
-                                ) {
-                                    let _ = reply.send(Err(e.to_string()));
+                            let page = wire::parse_session_list_page(&frame["result"], &list_cwd);
+                            acc.extend(page.entries);
+                            pages += 1;
+                            if page.truncated {
+                                let _ = reply.send(Ok(SessionListResult {
+                                    entries: acc,
+                                    complete: false,
+                                }));
+                            } else if let Some(next_cursor) = page.next_cursor {
+                                if pages >= MAX_SESSION_LIST_PAGES
+                                    || !seen_cursors.insert(next_cursor.clone())
+                                {
+                                    let _ = reply.send(Ok(SessionListResult {
+                                        entries: acc,
+                                        complete: false,
+                                    }));
                                 } else {
-                                    pending.insert(
-                                        next_req_id,
-                                        PendingRequest {
-                                            kind: RequestKind::SessionList {
-                                                cwd: list_cwd,
-                                                acc,
-                                                reply,
+                                    let next_req_id = alloc_id();
+                                    if let Err(e) = send(
+                                        &mut child.input,
+                                        &wire::session_list_request(
+                                            next_req_id,
+                                            &list_cwd,
+                                            Some(&next_cursor),
+                                        ),
+                                    ) {
+                                        let _ = reply.send(Err(e.to_string()));
+                                    } else {
+                                        pending.insert(
+                                            next_req_id,
+                                            PendingRequest {
+                                                kind: RequestKind::SessionList {
+                                                    cwd: list_cwd,
+                                                    acc,
+                                                    pages,
+                                                    seen_cursors,
+                                                    reply,
+                                                },
+                                                deadline: Some(
+                                                    Instant::now() + options.request_timeout,
+                                                ),
                                             },
-                                            deadline: Some(Instant::now() + options.request_timeout),
-                                        },
-                                    );
+                                        );
+                                    }
                                 }
                             } else {
-                                let _ = reply.send(Ok(acc));
+                                let _ = reply.send(Ok(SessionListResult {
+                                    entries: acc,
+                                    complete: true,
+                                }));
                             }
                         }
                     }
@@ -1863,24 +1889,33 @@ fn run_connection(
             }
             ClientMsg::Cmd(Command::ListSessions { cwd: list_cwd, reply }) => {
                 if session_established {
-                    let req_id = alloc_id();
-                    if let Err(e) = send(
-                        &mut child.input,
-                        &wire::session_list_request(req_id, &list_cwd, None),
-                    ) {
-                        let _ = reply.send(Err(e.to_string()));
+                    if !state.caps.session_list {
+                        let _ = reply.send(Ok(SessionListResult {
+                            entries: Vec::new(),
+                            complete: false,
+                        }));
                     } else {
-                        pending.insert(
-                            req_id,
-                            PendingRequest {
-                                kind: RequestKind::SessionList {
-                                    cwd: list_cwd,
-                                    acc: Vec::new(),
-                                    reply,
+                        let req_id = alloc_id();
+                        if let Err(e) = send(
+                            &mut child.input,
+                            &wire::session_list_request(req_id, &list_cwd, None),
+                        ) {
+                            let _ = reply.send(Err(e.to_string()));
+                        } else {
+                            pending.insert(
+                                req_id,
+                                PendingRequest {
+                                    kind: RequestKind::SessionList {
+                                        cwd: list_cwd,
+                                        acc: Vec::new(),
+                                        pages: 0,
+                                        seen_cursors: HashSet::new(),
+                                        reply,
+                                    },
+                                    deadline: Some(Instant::now() + options.request_timeout),
                                 },
-                                deadline: Some(Instant::now() + options.request_timeout),
-                            },
-                        );
+                            );
+                        }
                     }
                 } else {
                     state.pending_lists.push((list_cwd, reply));
@@ -1943,6 +1978,13 @@ fn run_connection(
                 );
             }
             for (list_cwd, reply) in state.pending_lists.drain(..) {
+                if !state.caps.session_list {
+                    let _ = reply.send(Ok(SessionListResult {
+                        entries: Vec::new(),
+                        complete: false,
+                    }));
+                    continue;
+                }
                 let req_id = alloc_id();
                 if let Err(e) = send(
                     &mut child.input,
@@ -1956,6 +1998,8 @@ fn run_connection(
                             kind: RequestKind::SessionList {
                                 cwd: list_cwd,
                                 acc: Vec::new(),
+                                pages: 0,
+                                seen_cursors: HashSet::new(),
                                 reply,
                             },
                             deadline: Some(Instant::now() + options.request_timeout),

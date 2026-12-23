@@ -231,7 +231,8 @@ fn list_merges_local_and_engine() {
     let (tx, reply_rx) = mpsc::channel();
     assert!(handle.list_sessions(dir.clone(), tx));
     let engine = reply_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
-    assert_eq!(engine.len(), 2);
+    assert!(engine.complete);
+    assert_eq!(engine.entries.len(), 2);
 
     let local = vec![
         LocalSessionEntry {
@@ -240,6 +241,8 @@ fn list_merges_local_and_engine() {
             cwd: dir.clone(),
             title: Some("Shared".into()),
             updated_at: Some(10),
+            has_turns: true,
+            is_live: false,
         },
         LocalSessionEntry {
             local_key: "loc-2".into(),
@@ -247,14 +250,44 @@ fn list_merges_local_and_engine() {
             cwd: dir.clone(),
             title: Some("Missing".into()),
             updated_at: Some(5),
+            has_turns: true,
+            is_live: false,
         },
     ];
-    let merged = merge_sessions(&local, &engine);
+    let merged = merge_sessions(&local, &engine.entries);
     assert_eq!(merged.len(), 3);
     assert_eq!(merged[0].origin, SessionOrigin::Both);
     assert_eq!(merged[1].origin, SessionOrigin::LocalOnly);
     assert_eq!(merged[2].origin, SessionOrigin::Engine);
     assert_eq!(merged[2].session_id.as_deref(), Some("acp-eng"));
+
+    handle.close_and_wait();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn list_sessions_detects_cursor_cycle_and_marks_incomplete() {
+    let dir = scratch("list_cycle");
+    let script = write_script(
+        &dir,
+        "script",
+        &[
+            init_line(),
+            json!({"expect": {"method": "session/new"}, "reply": {"sessionId": "acp-1", "configOptions": []}}),
+            json!({"expect": {"method": "session/list", "cursor": null}, "reply": {"sessions": [{"sessionId": "acp-a"}], "nextCursor": "loop"}}),
+            json!({"expect": {"method": "session/list", "cursor": "loop"}, "reply": {"sessions": [{"sessionId": "acp-b"}], "nextCursor": "loop"}}),
+            json!({"expect": {"method": "session/close"}, "reply": {}}),
+        ],
+    );
+    let opts = test_options(script.display().to_string(), None, ReconnectPolicy::none());
+    let (handle, rx) = SessionHandle::start_with_options(dir.clone(), None, Vec::new(), opts).unwrap();
+    recv_until(&rx, Duration::from_secs(5), |e| matches!(e, AcpEvent::SessionReady { .. }));
+
+    let (tx, reply_rx) = mpsc::channel();
+    assert!(handle.list_sessions(dir.clone(), tx));
+    let res = reply_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    assert!(!res.complete, "repeated cursor must return incomplete list");
+    assert_eq!(res.entries.len(), 2);
 
     handle.close_and_wait();
     let _ = fs::remove_dir_all(&dir);

@@ -237,11 +237,15 @@ pub fn parse_initialize_result(result: &Value) -> (AgentInfo, AgentCaps) {
     (agent, caps)
 }
 
-pub fn parse_session_list_result(
-    result: &Value,
-    default_cwd: &Path,
-) -> (Vec<EngineSessionEntry>, Option<String>) {
-    let sessions = result["sessions"]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionListPage {
+    pub entries: Vec<EngineSessionEntry>,
+    pub next_cursor: Option<String>,
+    pub truncated: bool,
+}
+
+pub fn parse_session_list_page(result: &Value, default_cwd: &Path) -> SessionListPage {
+    let entries = result["sessions"]
         .as_array()
         .into_iter()
         .flatten()
@@ -277,7 +281,21 @@ pub fn parse_session_list_result(
         .as_str()
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    (sessions, next_cursor)
+    let truncated = result["truncated"].as_bool() == Some(true)
+        || (next_cursor.is_none() && result["hasMore"].as_bool() == Some(true));
+    SessionListPage {
+        entries,
+        next_cursor,
+        truncated,
+    }
+}
+
+pub fn parse_session_list_result(
+    result: &Value,
+    default_cwd: &Path,
+) -> (Vec<EngineSessionEntry>, Option<String>) {
+    let page = parse_session_list_page(result, default_cwd);
+    (page.entries, page.next_cursor)
 }
 
 pub fn parse_tool_contents(value: &Value) -> Vec<ToolContent> {

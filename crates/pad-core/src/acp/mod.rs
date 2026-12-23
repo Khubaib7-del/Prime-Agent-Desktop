@@ -13,3 +13,4 @@ pub use events::{
 pub use run_state::{
     EnvelopeVerdict, LiveActivity, RejectReason, RunClock, RunPhase, RunState, TerminalState,
 };
+pub use crate::session_merge::SessionListResult;

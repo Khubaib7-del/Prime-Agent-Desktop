@@ -78,6 +78,58 @@ pub fn build_handoff_draft(
     out
 }
 
+fn truncate_excerpt(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_owned();
+    }
+    let head: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{head}…")
+}
+
+/// Builds an explicit, user-editable starter draft for continuing a read-only `LocalOnly`
+/// multi-turn conversation in a fresh writable engine session. Never includes hidden thoughts and
+/// makes every line of copied context visible in the composer before sending.
+pub fn build_local_only_continuation_draft(
+    parent_title: &str,
+    parent_session_id: Option<&str>,
+    branch: Option<&str>,
+    plan: Option<&PlanState>,
+    modified_files: &[String],
+    recent_turns: &[(String, String)],
+    total_turns: usize,
+) -> String {
+    let mut out = build_handoff_draft(parent_title, branch, plan, modified_files);
+    if let Some(next_pos) = out.rfind("\nNext step: ") {
+        out.truncate(next_pos);
+    }
+    if let Some(sid) = parent_session_id.filter(|s| !s.trim().is_empty()) {
+        out.push_str(&format!("\nPrevious engine session (unavailable): {sid}\n"));
+    }
+    if !recent_turns.is_empty() {
+        out.push_str(&format!(
+            "\nCopied context from \"{parent_title}\" (last {} of {total_turns} turns):\n",
+            recent_turns.len()
+        ));
+        for (i, (prompt, answer)) in recent_turns.iter().enumerate() {
+            out.push_str(&format!(
+                "- User {}: {}\n",
+                i + 1,
+                truncate_excerpt(prompt, 240)
+            ));
+            if !answer.trim().is_empty() {
+                out.push_str(&format!(
+                    "  Assistant {}: {}\n",
+                    i + 1,
+                    truncate_excerpt(answer, 360)
+                ));
+            }
+        }
+    }
+    out.push_str("\nNext step: ");
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -113,5 +165,23 @@ mod tests {
         assert!(draft.contains("- [x] Wire steering"));
         assert!(draft.contains("- [ ] Add file preview"));
         assert!(draft.contains("- `src/shell.rs`"));
+    }
+
+    #[test]
+    fn local_only_continuation_draft_makes_copied_context_explicit() {
+        let draft = build_local_only_continuation_draft(
+            "Old audit",
+            Some("acp-dead-1"),
+            None,
+            None,
+            &["src/main.rs".into()],
+            &[("Find bug".into(), "Found missing guard.".into())],
+            4,
+        );
+        assert!(draft.contains("Copied context from \"Old audit\" (last 1 of 4 turns):"));
+        assert!(draft.contains("acp-dead-1"));
+        assert!(draft.contains("Find bug"));
+        assert!(draft.contains("Found missing guard."));
+        assert!(draft.ends_with("\nNext step: "));
     }
 }

@@ -75,7 +75,7 @@ use crate::{
     secret,
     session::{History, RetireOutcome},
     session_link::{self, SessionLink, SessionLinkKind},
-    session_merge::{EngineSessionEntry, LocalSessionEntry, SessionOrigin, merge_sessions},
+    session_merge::{EngineSessionEntry, LocalSessionEntry, SessionOrigin, merge_sessions_checked},
     settings::{self, Page, SettingsEvent, SettingsView},
     settings_store::{AppliedSetting, SensitiveProposal},
     splash, stream, strip, syntax,
@@ -313,6 +313,33 @@ struct PendingSendDraft {
     submitted_target: DraftTarget,
 }
 
+fn resolve_mcp_session_index(
+    sessions: &[(bool, &str, Option<&str>, u64)],
+    session_id: &str,
+) -> Option<usize> {
+    sessions.iter().position(|(deleted, key, resume, id)| {
+        !*deleted && (*key == session_id || *resume == Some(session_id) || id.to_string() == session_id)
+    })
+}
+
+fn should_clear_stale_empty_resume(
+    deleted: bool,
+    is_replay: bool,
+    origin: SessionOrigin,
+    turn_count: usize,
+    replaying: bool,
+    busy: bool,
+    has_pending_send: bool,
+) -> bool {
+    !deleted
+        && !is_replay
+        && origin != SessionOrigin::Engine
+        && turn_count == 0
+        && !replaying
+        && !busy
+        && !has_pending_send
+}
+
 fn pending_draft_matches_attempt(
     pending: Option<&PendingSendDraft>,
     attempt_id: Option<u64>,
@@ -408,8 +435,12 @@ pub struct Shell {
     triggers: Triggers<Menu>,
     /// Git working-tree diff state scoped cleanly per workspace folder.
     workspace_changes: HashMap<PathBuf, WorkspaceChanges>,
-    /// Workspaces whose engine `session/list` merge already completed for the current window.
+    /// Workspaces whose complete engine `session/list` merge already completed for the current window.
     synced_workspaces: HashSet<PathBuf>,
+    /// Workspaces with an in-flight `session/list` request.
+    syncing_workspaces: HashSet<PathBuf>,
+    /// Monotonic counter for steering message IDs so same-ms submits never collide.
+    next_steer_seq: u64,
     /// Engine sessions discovered by `session/list` queued until `render` has a `&mut Window`.
     pending_engine_sessions: Vec<History>,
     storage_error: Option<String>,
@@ -796,6 +827,11 @@ impl Session {
     ) -> Self {
         history.pane.sanitize();
         let turns = std::mem::take(&mut history.turns);
+        // A disk-loaded 0-turn local session cannot safely depend on an ephemeral engine session
+        // ID from a previous run; clearing it lets the first send open a clean `session/new`.
+        if turns.is_empty() && history.loaded_from_disk && history.resume.is_some() {
+            history.resume = None;
+        }
         let sent = turns.iter().map(|turn| turn.prompt.clone()).collect();
         let pickers = history.pickers.clone();
         let ledger = history.ledger.clone();
@@ -1046,6 +1082,26 @@ impl Session {
         }
     }
 
+    fn is_confirmed_empty_local(&self) -> bool {
+        should_clear_stale_empty_resume(
+            self.deleted,
+            self.replay.is_some(),
+            self.origin,
+            self.conversation.turns.len(),
+            self.replaying,
+            self.run_state.is_busy() || self.conversation.busy,
+            self.pending_send_draft.is_some(),
+        )
+    }
+
+    fn is_live_or_pending(&self) -> bool {
+        (self.agent.is_some() && !matches!(self.connection, Connection::Idle | Connection::Failed(_)))
+            || self.run_state.is_busy()
+            || self.conversation.busy
+            || self.pending_send_draft.is_some()
+            || !self.queued_prompts.is_empty()
+    }
+
     fn title(&self) -> String {
         self.conversation
             .turns
@@ -1215,6 +1271,8 @@ impl Shell {
             triggers: Triggers::default(),
             workspace_changes: HashMap::new(),
             synced_workspaces: HashSet::new(),
+            syncing_workspaces: HashSet::new(),
+            next_steer_seq: 1,
             pending_engine_sessions: Vec::new(),
             storage_error: storage_error.take(),
             collapsed_projects,
@@ -1381,6 +1439,8 @@ impl Shell {
             triggers: Triggers::default(),
             workspace_changes: HashMap::new(),
             synced_workspaces: HashSet::new(),
+            syncing_workspaces: HashSet::new(),
+            next_steer_seq: 1,
             pending_engine_sessions: Vec::new(),
             storage_error: None,
             collapsed_projects: BTreeSet::new(),
@@ -1812,6 +1872,11 @@ impl Shell {
         if session.agent.is_some() {
             return true;
         }
+        // Clear any stale ephemeral resume ID on a confirmed-empty local session before connecting
+        // so it opens cleanly via `session/new` instead of failing on `session/load`.
+        if session.is_confirmed_empty_local() && session.history.resume.is_some() {
+            session.history.resume = None;
+        }
         let options = ClientOptions {
             mcp_servers,
             local_session_key: session.history.key.clone(),
@@ -1879,12 +1944,12 @@ impl Shell {
         let Some(session) = self.sessions.get(index) else {
             return;
         };
-        if session.replay.is_some() {
+        if session.replay.is_some() || !session.caps.session_list {
             return;
         }
         let workspace = session.history.workspace.clone();
         let norm = normalize_workspace_key(&workspace);
-        if self.synced_workspaces.contains(&norm) {
+        if self.synced_workspaces.contains(&norm) || self.syncing_workspaces.contains(&norm) {
             return;
         }
         let Some(agent) = &session.agent else {
@@ -1894,17 +1959,21 @@ impl Shell {
         if !agent.list_sessions(workspace.clone(), tx) {
             return;
         }
-        self.synced_workspaces.insert(norm);
+        self.syncing_workspaces.insert(norm.clone());
         cx.spawn(async move |shell, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move { rx.recv().ok() })
                 .await;
-            if let Some(Ok(entries)) = result {
-                let _ = shell.update(cx, |shell, cx| {
-                    shell.apply_session_merge(workspace, entries, cx);
-                });
-            }
+            let _ = shell.update(cx, |shell, cx| {
+                shell.syncing_workspaces.remove(&norm);
+                if let Some(Ok(list)) = result {
+                    if list.complete {
+                        shell.synced_workspaces.insert(norm);
+                    }
+                    shell.apply_session_merge(workspace, list.entries, list.complete, cx);
+                }
+            });
         })
         .detach();
     }
@@ -1913,6 +1982,7 @@ impl Shell {
         &mut self,
         workspace: PathBuf,
         engine: Vec<EngineSessionEntry>,
+        engine_list_complete: bool,
         cx: &mut Context<Self>,
     ) {
         let norm = normalize_workspace_key(&workspace);
@@ -1936,18 +2006,39 @@ impl Shell {
                     .clone()
                     .or_else(|| (!s.conversation.turns.is_empty()).then(|| s.title())),
                 updated_at: s.conversation.turns.last().and_then(|t| t.started_at),
+                has_turns: !s.conversation.turns.is_empty(),
+                is_live: s.is_live_or_pending(),
             })
             .collect();
-        for summary in merge_sessions(&local, &engine) {
+        let mut save_indices = Vec::new();
+        for summary in merge_sessions_checked(&local, &engine, engine_list_complete) {
             match summary.origin {
-                SessionOrigin::Both | SessionOrigin::Local => {
+                SessionOrigin::Both => {
                     if let Some(key) = &summary.local_key
                         && let Some(s) = self
                             .sessions
                             .iter_mut()
                             .find(|s| !s.deleted && s.history.key == *key)
                     {
-                        s.origin = summary.origin;
+                        s.origin = SessionOrigin::Both;
+                    }
+                }
+                SessionOrigin::Local => {
+                    if let Some(key) = &summary.local_key
+                        && let Some(pos) = self
+                            .sessions
+                            .iter()
+                            .position(|s| !s.deleted && s.history.key == *key)
+                    {
+                        let s = &mut self.sessions[pos];
+                        if summary.session_id.is_none()
+                            && s.is_confirmed_empty_local()
+                            && s.history.resume.is_some()
+                        {
+                            s.history.resume = None;
+                            save_indices.push(pos);
+                        }
+                        s.origin = SessionOrigin::Local;
                     }
                 }
                 SessionOrigin::LocalOnly => {
@@ -1957,7 +2048,9 @@ impl Shell {
                             .iter_mut()
                             .find(|s| !s.deleted && s.history.key == *key)
                     {
-                        s.origin = SessionOrigin::LocalOnly;
+                        if !s.is_live_or_pending() && !s.conversation.turns.is_empty() {
+                            s.origin = SessionOrigin::LocalOnly;
+                        }
                     }
                 }
                 SessionOrigin::Engine => {
@@ -1980,6 +2073,9 @@ impl Shell {
                     }
                 }
             }
+        }
+        for pos in save_indices {
+            self.save_session(pos, cx);
         }
         cx.notify();
     }
@@ -2561,6 +2657,12 @@ impl Shell {
             session.replaying = false;
             session.skip_replay = false;
             session.connection = Connection::Failed(message.clone());
+            // If an initial `session/load` fails on a confirmed-empty local session, clear the
+            // obsolete resume ID so the next send/retry starts a fresh `session/new`.
+            if session.is_confirmed_empty_local() && session.history.resume.is_some() {
+                session.history.resume = None;
+                session.origin = SessionOrigin::Local;
+            }
         }
         let was_busy = session.conversation.busy;
         let is_terminal = matches!(
@@ -2726,7 +2828,10 @@ impl Shell {
             return;
         }
         let session = &self.sessions[index];
-        if session.replay.is_some() || session.origin == SessionOrigin::LocalOnly {
+        if session.replay.is_some()
+            || session.origin == SessionOrigin::LocalOnly
+            || session.pending_steer_draft.is_some()
+        {
             return;
         }
         let raw = session.draft_input.read(cx).text().trim().to_owned();
@@ -2734,7 +2839,9 @@ impl Shell {
             return;
         }
         let submitted_rev = session.draft_revision;
-        let msg_id = format!("steer-{}", clock::now_ms());
+        let steer_seq = self.next_steer_seq;
+        self.next_steer_seq = self.next_steer_seq.saturating_add(1);
+        let msg_id = format!("steer-{}-{steer_seq}", clock::now_ms());
         let sent_steer = if self.sessions[index].caps.steering
             && let Some(agent) = &self.sessions[index].agent
         {
@@ -2975,6 +3082,104 @@ impl Shell {
         let idx = self.sessions.len();
         self.sessions
             .push(Session::new(id, history, self.palette, Some(&self.draft_store), Some(&self.viewport_store), window, cx));
+        self.select(idx, window, cx);
+        self.save_session(idx, cx);
+    }
+
+    /// Creates a fresh writable session from a genuine multi-turn `LocalOnly` history without
+    /// mutating the original conversation. Copied context is placed explicitly in the editable
+    /// composer draft (prompts + visible answer text only; zero opaque thoughts).
+    fn continue_local_only_in_new_session(
+        &mut self,
+        parent_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if parent_idx >= self.sessions.len() || self.sessions[parent_idx].deleted {
+            return;
+        }
+        let parent = &self.sessions[parent_idx];
+        let workspace = parent.history.workspace.clone();
+        let parent_key = parent.history.key.clone();
+        let root_key = parent
+            .history
+            .link
+            .as_ref()
+            .map(|l| l.root_key.clone())
+            .unwrap_or_else(|| parent_key.clone());
+        let parent_title = parent.history.meta.title_or(parent.title());
+        let parent_session_id = parent.history.resume.clone();
+        let plan_snapshot = parent.plan.clone().or_else(|| parent.history.plan.clone());
+        let mut modified_files = Vec::new();
+        for turn in parent.conversation.turns.iter().rev() {
+            if let Some(ch) = &turn.changes {
+                for f in &ch.files {
+                    if !modified_files.contains(&f.path) {
+                        modified_files.push(f.path.clone());
+                    }
+                }
+            }
+        }
+        let total_turns = parent.conversation.turns.len();
+        let start = total_turns.saturating_sub(3);
+        let recent_turns: Vec<(String, String)> = parent.conversation.turns[start..]
+            .iter()
+            .map(|t| {
+                let answer = t
+                    .steps
+                    .iter()
+                    .filter_map(|step| match step {
+                        Step::Text(ans) => Some(ans.text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                (t.prompt.clone(), answer)
+            })
+            .collect();
+        let draft = session_link::build_local_only_continuation_draft(
+            &parent_title,
+            parent_session_id.as_deref(),
+            None,
+            plan_snapshot.as_ref(),
+            &modified_files,
+            &recent_turns,
+            total_turns,
+        );
+        let mut history = History::new(workspace.clone());
+        history.project_id = Some(project::normalize_workspace_key(&workspace));
+        history.resume = None;
+        if let Some(profile) = self.projects.get_for_workspace(&workspace)
+            && let Some(pm) = profile.preset.permission_mode
+        {
+            history.permission_mode = Some(pm.as_str().to_owned());
+        } else {
+            history.permission_mode = parent.history.permission_mode.clone();
+        }
+        history.draft = draft;
+        history.link = Some(SessionLink {
+            parent_key,
+            parent_session_id,
+            root_key,
+            kind: SessionLinkKind::Handoff,
+            parent_title: Some(parent_title),
+            source_turn_id: None,
+            source_git_sha: None,
+            phase_label: None,
+            created_at_ms: clock::now_ms(),
+        });
+        let id = SessionId(self.next_session_id);
+        self.next_session_id += 1;
+        let idx = self.sessions.len();
+        self.sessions.push(Session::new(
+            id,
+            history,
+            self.palette,
+            Some(&self.draft_store),
+            Some(&self.viewport_store),
+            window,
+            cx,
+        ));
         self.select(idx, window, cx);
         self.save_session(idx, cx);
     }
@@ -3890,12 +4095,12 @@ impl Shell {
     }
 
     fn session_index_for_mcp(&self, session_id: &str) -> Option<usize> {
-        self.sessions.iter().position(|s| {
-            !s.deleted
-                && (s.history.key == session_id
-                    || s.history.resume.as_deref() == Some(session_id)
-                    || s.id.0.to_string() == session_id)
-        })
+        let rows: Vec<(bool, &str, Option<&str>, u64)> = self
+            .sessions
+            .iter()
+            .map(|s| (s.deleted, s.history.key.as_str(), s.history.resume.as_deref(), s.id.0))
+            .collect();
+        resolve_mcp_session_index(&rows, session_id)
     }
 
     fn palette_from_system(&self, system_dark: bool) -> Palette {
@@ -8553,6 +8758,31 @@ impl Shell {
                                 .text_color(color)
                                 .child(icon(glyph, 13., color))
                                 .child(div().min_w_0().truncate().child(note))
+                                .when(read_only && session.replay.is_none() && !session.conversation.turns.is_empty(), |r| {
+                                    r.child(
+                                        div()
+                                            .id("continue-in-new-session")
+                                            .h(px(22.))
+                                            .px(px(8.))
+                                            .flex_none()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .rounded(px(radius::CHIP))
+                                            .bg(p.card)
+                                            .border_1()
+                                            .border_color(p.border)
+                                            .text_size(px(11.5))
+                                            .text_color(p.fg)
+                                            .hover(|b| b.bg(p.hover))
+                                            .cursor_pointer()
+                                            .child(icon("square-pen", 11., p.fg))
+                                            .child("Continue in new session")
+                                            .on_click(cx.listener(|shell, _, window, cx| {
+                                                shell.continue_local_only_in_new_session(shell.active, window, cx);
+                                            })),
+                                    )
+                                })
                                 .when(connection_failed, |r| {
                                     r.child(retry_button(
                                         "connection-retry",
@@ -16535,21 +16765,45 @@ mod tests {
         assert!(!pending_draft_matches_attempt(None, Some(7), true));
     }
 
-    #[gpui::test]
-    fn mcp_unknown_session_never_routes_to_active_session(cx: &mut gpui::TestAppContext) {
-        let mut h1 = History::new(PathBuf::from(r"D:\ws-a"));
-        h1.meta.rename("A");
-        let mut h2 = History::new(PathBuf::from(r"D:\ws-b"));
-        h2.meta.rename("B");
-        h2.resume = Some("remote-b".into());
-        let a_key = h1.key.clone();
-        let b_key = h2.key.clone();
-        let (shell, _cx) = cx.add_window_view(|window, cx| Shell::new_for_scroll_test(vec![h1, h2], 0, window, cx));
-        shell.update(cx, |shell, _| {
-            assert_eq!(shell.session_index_for_mcp("unknown-sid"), None);
-            assert_eq!(shell.session_index_for_mcp(&a_key), Some(0));
-            assert_eq!(shell.session_index_for_mcp(&b_key), Some(1));
-            assert_eq!(shell.session_index_for_mcp("remote-b"), Some(1));
-        });
+    #[test]
+    fn mcp_unknown_session_never_routes_to_active_session() {
+        let rows = [
+            (false, "key-a", Some("remote-a"), 1),
+            (false, "key-b", Some("remote-b"), 2),
+            (true, "key-deleted", Some("remote-del"), 3),
+        ];
+        assert_eq!(resolve_mcp_session_index(&rows, "unknown-sid"), None);
+        assert_eq!(resolve_mcp_session_index(&rows, "remote-del"), None);
+        assert_eq!(resolve_mcp_session_index(&rows, "key-a"), Some(0));
+        assert_eq!(resolve_mcp_session_index(&rows, "key-b"), Some(1));
+        assert_eq!(resolve_mcp_session_index(&rows, "remote-b"), Some(1));
+        assert_eq!(resolve_mcp_session_index(&rows, "2"), Some(1));
+    }
+
+    #[test]
+    fn stale_empty_local_resume_clears_but_engine_and_busy_are_protected() {
+        assert!(should_clear_stale_empty_resume(false, false, SessionOrigin::Local, 0, false, false, false));
+        assert!(!should_clear_stale_empty_resume(false, false, SessionOrigin::Engine, 0, false, false, false));
+        assert!(!should_clear_stale_empty_resume(false, false, SessionOrigin::Local, 1, false, false, false));
+        assert!(!should_clear_stale_empty_resume(false, false, SessionOrigin::Local, 0, true, false, false));
+        assert!(!should_clear_stale_empty_resume(false, false, SessionOrigin::Local, 0, false, true, false));
+        assert!(!should_clear_stale_empty_resume(false, false, SessionOrigin::Local, 0, false, false, true));
+        assert!(!should_clear_stale_empty_resume(false, true, SessionOrigin::Local, 0, false, false, false));
+        assert!(!should_clear_stale_empty_resume(true, false, SessionOrigin::Local, 0, false, false, false));
+
+        // Verify merge_sessions_checked also clears stale empty resume without LocalOnly.
+        let local = vec![LocalSessionEntry {
+            local_key: "pinned-empty".into(),
+            session_id: Some("obsolete-sid".into()),
+            cwd: PathBuf::from(r"D:\ws-empty"),
+            title: Some("Pinned empty".into()),
+            updated_at: None,
+            has_turns: false,
+            is_live: false,
+        }];
+        let merged = merge_sessions_checked(&local, &[], true);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].origin, SessionOrigin::Local);
+        assert_eq!(merged[0].session_id, None);
     }
 }
