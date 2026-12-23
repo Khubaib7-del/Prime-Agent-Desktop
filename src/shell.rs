@@ -20,7 +20,9 @@ use gpui::{
     uniform_list,
 };
 use crate::popover::{Popovers, Triggers};
-use pad_core::draft_store::{DraftStore, DraftTarget, SaveOutcome, normalize_selection};
+use pad_core::draft_store::{
+    DraftStore, DraftTarget, SaveOutcome, canonical_workspace_key, normalize_selection,
+};
 use pad_core::viewport_store::{
     ExpansionState, InspectorViewState, ViewportAnchor, ViewportSaveOutcome, ViewportStore,
 };
@@ -34,7 +36,10 @@ use prime_ui_core::{
 use prime_ui::{ImeEvent, ImeInput, ShimmerText, TimerText, ToolCallRowEl};
 
 use crate::{
-    acp::{self, AcpEvent, AgentCaps, ClientOptions, SessionHandle, StopReason},
+    acp::{
+        self, AcpEnvelope, AcpEvent, AgentCaps, ClientOptions, EnvelopeVerdict, EventMeta,
+        EventOrigin, RunState, SessionHandle, StopReason,
+    },
     app_mcp::{
         AppMcpConfig, AppMcpEvent, AppMcpServer, ModeEnvelope, PermissionMode, PlanState,
         PlanStep, PlanStepStatus, WorkspaceSnapshot,
@@ -68,9 +73,9 @@ use crate::{
     project::{self, ProjectPreset, ProjectStore},
     providers::{self, ProvidersFile},
     secret,
-    session::History,
+    session::{History, RetireOutcome},
     session_link::{self, SessionLink, SessionLinkKind},
-    session_merge::{EngineSessionEntry, LocalSessionEntry, SessionOrigin, merge_sessions},
+    session_merge::{EngineSessionEntry, LocalSessionEntry, SessionOrigin, merge_sessions_checked},
     settings::{self, Page, SettingsEvent, SettingsView},
     settings_store::{AppliedSetting, SensitiveProposal},
     splash, stream, strip, syntax,
@@ -300,11 +305,53 @@ struct SessionId(u64);
 /// rollback if the send fails before the engine accepts it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PendingSendDraft {
+    attempt_id: u64,
     post_clear_rev: u64,
     submitted_text: String,
     submitted_sel: std::ops::Range<usize>,
     submitted_reversed: bool,
     submitted_target: DraftTarget,
+}
+
+fn resolve_mcp_session_index(
+    sessions: &[(bool, &str, Option<&str>, u64)],
+    session_id: &str,
+) -> Option<usize> {
+    sessions.iter().position(|(deleted, key, resume, id)| {
+        !*deleted && (*key == session_id || *resume == Some(session_id) || id.to_string() == session_id)
+    })
+}
+
+fn should_clear_stale_empty_resume(
+    deleted: bool,
+    is_replay: bool,
+    origin: SessionOrigin,
+    turn_count: usize,
+    replaying: bool,
+    busy: bool,
+    has_pending_send: bool,
+) -> bool {
+    !deleted
+        && !is_replay
+        && origin != SessionOrigin::Engine
+        && turn_count == 0
+        && !replaying
+        && !busy
+        && !has_pending_send
+}
+
+fn pending_draft_matches_attempt(
+    pending: Option<&PendingSendDraft>,
+    attempt_id: Option<u64>,
+    allow_untagged: bool,
+) -> bool {
+    let Some(p) = pending else {
+        return false;
+    };
+    match attempt_id {
+        Some(got) => got == p.attempt_id,
+        None => allow_untagged,
+    }
 }
 
 #[derive(Default)]
@@ -313,6 +360,40 @@ struct WorkspaceChanges {
     changes: Option<Result<Arc<Changes>, String>>,
     selected: Option<usize>,
     patch: Option<Result<String, String>>,
+}
+
+fn parse_plan_steps(entries: Vec<serde_json::Value>) -> Vec<PlanStep> {
+    entries
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, v)| {
+            let title = v["content"]
+                .as_str()
+                .or_else(|| v["title"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?
+                .to_owned();
+            let status = v["status"]
+                .as_str()
+                .and_then(PlanStepStatus::parse)
+                .unwrap_or(PlanStepStatus::Pending);
+            let note = v["activeForm"]
+                .as_str()
+                .or_else(|| v["note"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            Some(PlanStep {
+                id: v["id"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("step-{}", i + 1)),
+                title,
+                status,
+                note,
+            })
+        })
+        .collect()
 }
 
 fn normalize_workspace_key(path: &Path) -> PathBuf {
@@ -354,8 +435,12 @@ pub struct Shell {
     triggers: Triggers<Menu>,
     /// Git working-tree diff state scoped cleanly per workspace folder.
     workspace_changes: HashMap<PathBuf, WorkspaceChanges>,
-    /// Workspaces whose engine `session/list` merge already completed for the current window.
+    /// Workspaces whose complete engine `session/list` merge already completed for the current window.
     synced_workspaces: HashSet<PathBuf>,
+    /// Workspaces with an in-flight `session/list` request.
+    syncing_workspaces: HashSet<PathBuf>,
+    /// Monotonic counter for steering message IDs so same-ms submits never collide.
+    next_steer_seq: u64,
     /// Engine sessions discovered by `session/list` queued until `render` has a `&mut Window`.
     pending_engine_sessions: Vec<History>,
     storage_error: Option<String>,
@@ -454,6 +539,8 @@ struct Session {
     agent: Option<SessionHandle>,
     connection: Connection,
     connection_gen: u64,
+    /// Single authoritative owner of run phase, elapsed time, cancellation, and terminal state.
+    run_state: RunState,
     /// Origin from engine/local session merge (`LocalOnly` is read-only).
     origin: SessionOrigin,
     /// True while `session/load` is replaying stored frames for an engine session.
@@ -584,6 +671,11 @@ struct Session {
     last_layout_size: Rc<Cell<(f32, f32)>>,
     /// Guard preventing duplicate deferred post-layout reconciliations in the same frame.
     layout_reconcile_pending: Rc<Cell<bool>>,
+    /// True when this session's local history JSON is known to exist on disk.
+    persisted_on_disk: bool,
+    /// Armed only after an explicit persistence-reason removal (unpin, unarchive, clear title)
+    /// drops `should_persist` from true to false for a persisted empty session.
+    pending_retirement: bool,
     /// Deleted from the sidebar: hidden, never saved again.
     deleted: bool,
 }
@@ -735,6 +827,11 @@ impl Session {
     ) -> Self {
         history.pane.sanitize();
         let turns = std::mem::take(&mut history.turns);
+        // A disk-loaded 0-turn local session cannot safely depend on an ephemeral engine session
+        // ID from a previous run; clearing it lets the first send open a clean `session/new`.
+        if turns.is_empty() && history.loaded_from_disk && history.resume.is_some() {
+            history.resume = None;
+        }
         let sent = turns.iter().map(|turn| turn.prompt.clone()).collect();
         let pickers = history.pickers.clone();
         let ledger = history.ledger.clone();
@@ -885,12 +982,18 @@ impl Session {
             initial_expansion.expanded_code_blocks.into_iter().collect();
         let plan_collapsed = initial_expansion.plan_collapsed;
         let plan_minimized = initial_expansion.plan_minimized;
+        let persisted_on_disk = history.loaded_from_disk;
+        let run_state = RunState::new(
+            canonical_workspace_key(&history.workspace),
+            history.key.clone(),
+        );
         Self {
             id,
             history,
             agent: None,
             connection: Connection::Idle,
             connection_gen: 0,
+            run_state,
             origin: SessionOrigin::Local,
             replaying: false,
             last_active_at: Instant::now(),
@@ -973,8 +1076,30 @@ impl Session {
             viewport_flush_gen: 0,
             last_layout_size: Rc::new(Cell::new((0., 0.))),
             layout_reconcile_pending: Rc::new(Cell::new(false)),
+            persisted_on_disk,
+            pending_retirement: false,
             deleted: false,
         }
+    }
+
+    fn is_confirmed_empty_local(&self) -> bool {
+        should_clear_stale_empty_resume(
+            self.deleted,
+            self.replay.is_some(),
+            self.origin,
+            self.conversation.turns.len(),
+            self.replaying,
+            self.run_state.is_busy() || self.conversation.busy,
+            self.pending_send_draft.is_some(),
+        )
+    }
+
+    fn is_live_or_pending(&self) -> bool {
+        (self.agent.is_some() && !matches!(self.connection, Connection::Idle | Connection::Failed(_)))
+            || self.run_state.is_busy()
+            || self.conversation.busy
+            || self.pending_send_draft.is_some()
+            || !self.queued_prompts.is_empty()
     }
 
     fn title(&self) -> String {
@@ -1146,6 +1271,8 @@ impl Shell {
             triggers: Triggers::default(),
             workspace_changes: HashMap::new(),
             synced_workspaces: HashSet::new(),
+            syncing_workspaces: HashSet::new(),
+            next_steer_seq: 1,
             pending_engine_sessions: Vec::new(),
             storage_error: storage_error.take(),
             collapsed_projects,
@@ -1312,6 +1439,8 @@ impl Shell {
             triggers: Triggers::default(),
             workspace_changes: HashMap::new(),
             synced_workspaces: HashSet::new(),
+            syncing_workspaces: HashSet::new(),
+            next_steer_seq: 1,
             pending_engine_sessions: Vec::new(),
             storage_error: None,
             collapsed_projects: BTreeSet::new(),
@@ -1417,14 +1546,20 @@ impl Shell {
         let frames = crate::agent::fixture_frames(&text);
         let sid = self.sessions[index].id;
         let session = &mut self.sessions[index];
+        let ws_key = canonical_workspace_key(&session.history.workspace);
+        let local_key = session.history.key.clone();
         session.status = Some(format!(
             "Replay of {name}: ACP frames from a test fixture, not a live Prime Agent run."
         ));
         session.replay = Some(name);
         let turns = session.conversation.turns.len();
+        session.run_state.begin_attempt(clock::now_ms(), false);
         session.conversation.submit(format!("Replay · {prompt}"), Vec::new(), false);
+        session.conversation.sync_from_run_state(&session.run_state);
         session.list.splice(turns..turns, 1);
+        let replay_attempt = session.run_state.active_attempt_id;
         cx.spawn(async move |shell, cx| {
+            let mut seq = 0_u64;
             for frame in frames {
                 cx.background_executor()
                     .timer(Duration::from_millis(REPLAY_STEP_MS))
@@ -1438,7 +1573,21 @@ impl Shell {
                         return false;
                     }
                     for event in acp::wire::replay_events(&frame) {
-                        shell.agent_event(idx, event, cx);
+                        seq = seq.saturating_add(1);
+                        let env = AcpEnvelope {
+                            meta: EventMeta {
+                                workspace_key: ws_key.clone(),
+                                local_session_key: local_key.clone(),
+                                connection_gen: 1,
+                                seq,
+                                remote_session_id: None,
+                                attempt_id: replay_attempt,
+                                request_id: None,
+                                origin: EventOrigin::Live,
+                            },
+                            event,
+                        };
+                        shell.agent_envelope(idx, env, cx);
                     }
                     true
                 });
@@ -1702,6 +1851,8 @@ impl Shell {
             s.connection_gen += 1;
             s.agent = None;
             s.connection = Connection::Idle;
+            s.run_state.reset_connection();
+            s.conversation.sync_from_run_state(&s.run_state);
             live_count -= 1;
         }
     }
@@ -1714,10 +1865,6 @@ impl Shell {
             .as_ref()
             .map(|srv| vec![srv.spec()])
             .unwrap_or_default();
-        let options = ClientOptions {
-            mcp_servers,
-            ..ClientOptions::default()
-        };
         let session = &mut self.sessions[index];
         if session.origin == SessionOrigin::LocalOnly || session.replay.is_some() {
             return false;
@@ -1725,7 +1872,18 @@ impl Shell {
         if session.agent.is_some() {
             return true;
         }
+        // Clear any stale ephemeral resume ID on a confirmed-empty local session before connecting
+        // so it opens cleanly via `session/new` instead of failing on `session/load`.
+        if session.is_confirmed_empty_local() && session.history.resume.is_some() {
+            session.history.resume = None;
+        }
+        let options = ClientOptions {
+            mcp_servers,
+            local_session_key: session.history.key.clone(),
+            ..ClientOptions::default()
+        };
         session.connection_gen += 1;
+        session.run_state.reset_connection();
         let sid = session.id;
         let conn_gen = session.connection_gen;
         match SessionHandle::start_with_options(
@@ -1741,7 +1899,7 @@ impl Shell {
                 self.evict_idle_workers(index);
                 cx.spawn(async move |shell, cx| {
                     // Everything that queued while the UI was busy is applied in one update:
-                    // chunks coalesce, the answer is re-parsed once, and the window redraws once.
+                    // chunks coalesce only within matching owners, and the window redraws once.
                     while let Ok(first) = events.recv().await {
                         let mut batch = vec![first];
                         while batch.len() < EVENT_BATCH
@@ -1756,14 +1914,14 @@ impl Shell {
                             if shell.sessions[idx].connection_gen != conn_gen {
                                 return false;
                             }
-                            for event in stream::coalesce(batch) {
+                            for env in stream::coalesce_envelopes(batch) {
                                 let Some(cur) = shell.index_of(sid) else {
                                     return false;
                                 };
                                 if shell.sessions[cur].connection_gen != conn_gen {
                                     return false;
                                 }
-                                shell.agent_event(cur, event, cx);
+                                shell.agent_envelope(cur, env, cx);
                             }
                             true
                         });
@@ -1786,12 +1944,12 @@ impl Shell {
         let Some(session) = self.sessions.get(index) else {
             return;
         };
-        if session.replay.is_some() {
+        if session.replay.is_some() || !session.caps.session_list {
             return;
         }
         let workspace = session.history.workspace.clone();
         let norm = normalize_workspace_key(&workspace);
-        if self.synced_workspaces.contains(&norm) {
+        if self.synced_workspaces.contains(&norm) || self.syncing_workspaces.contains(&norm) {
             return;
         }
         let Some(agent) = &session.agent else {
@@ -1801,17 +1959,21 @@ impl Shell {
         if !agent.list_sessions(workspace.clone(), tx) {
             return;
         }
-        self.synced_workspaces.insert(norm);
+        self.syncing_workspaces.insert(norm.clone());
         cx.spawn(async move |shell, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move { rx.recv().ok() })
                 .await;
-            if let Some(Ok(entries)) = result {
-                let _ = shell.update(cx, |shell, cx| {
-                    shell.apply_session_merge(workspace, entries, cx);
-                });
-            }
+            let _ = shell.update(cx, |shell, cx| {
+                shell.syncing_workspaces.remove(&norm);
+                if let Some(Ok(list)) = result {
+                    if list.complete {
+                        shell.synced_workspaces.insert(norm);
+                    }
+                    shell.apply_session_merge(workspace, list.entries, list.complete, cx);
+                }
+            });
         })
         .detach();
     }
@@ -1820,6 +1982,7 @@ impl Shell {
         &mut self,
         workspace: PathBuf,
         engine: Vec<EngineSessionEntry>,
+        engine_list_complete: bool,
         cx: &mut Context<Self>,
     ) {
         let norm = normalize_workspace_key(&workspace);
@@ -1843,18 +2006,39 @@ impl Shell {
                     .clone()
                     .or_else(|| (!s.conversation.turns.is_empty()).then(|| s.title())),
                 updated_at: s.conversation.turns.last().and_then(|t| t.started_at),
+                has_turns: !s.conversation.turns.is_empty(),
+                is_live: s.is_live_or_pending(),
             })
             .collect();
-        for summary in merge_sessions(&local, &engine) {
+        let mut save_indices = Vec::new();
+        for summary in merge_sessions_checked(&local, &engine, engine_list_complete) {
             match summary.origin {
-                SessionOrigin::Both | SessionOrigin::Local => {
+                SessionOrigin::Both => {
                     if let Some(key) = &summary.local_key
                         && let Some(s) = self
                             .sessions
                             .iter_mut()
                             .find(|s| !s.deleted && s.history.key == *key)
                     {
-                        s.origin = summary.origin;
+                        s.origin = SessionOrigin::Both;
+                    }
+                }
+                SessionOrigin::Local => {
+                    if let Some(key) = &summary.local_key
+                        && let Some(pos) = self
+                            .sessions
+                            .iter()
+                            .position(|s| !s.deleted && s.history.key == *key)
+                    {
+                        let s = &mut self.sessions[pos];
+                        if summary.session_id.is_none()
+                            && s.is_confirmed_empty_local()
+                            && s.history.resume.is_some()
+                        {
+                            s.history.resume = None;
+                            save_indices.push(pos);
+                        }
+                        s.origin = SessionOrigin::Local;
                     }
                 }
                 SessionOrigin::LocalOnly => {
@@ -1864,7 +2048,9 @@ impl Shell {
                             .iter_mut()
                             .find(|s| !s.deleted && s.history.key == *key)
                     {
-                        s.origin = SessionOrigin::LocalOnly;
+                        if !s.is_live_or_pending() && !s.conversation.turns.is_empty() {
+                            s.origin = SessionOrigin::LocalOnly;
+                        }
                     }
                 }
                 SessionOrigin::Engine => {
@@ -1888,10 +2074,252 @@ impl Shell {
                 }
             }
         }
+        for pos in save_indices {
+            self.save_session(pos, cx);
+        }
         cx.notify();
     }
 
-    fn agent_event(&mut self, index: usize, event: AcpEvent, cx: &mut Context<Self>) {
+    fn settle_local_disconnect(&mut self, index: usize, message: String, cx: &mut Context<Self>) {
+        if index >= self.sessions.len() {
+            return;
+        }
+        let now = clock::now_ms();
+        let attempt_id = self.sessions[index].run_state.active_attempt_id;
+        let conn_gen = self.sessions[index].run_state.connection_gen.max(1);
+        let seq = self.sessions[index].run_state.last_seq.saturating_add(1);
+        let ws_key = self.sessions[index].run_state.workspace_key.clone();
+        let local_key = self.sessions[index].run_state.local_session_key.clone();
+        let remote_sid = self.sessions[index].run_state.remote_session_id.clone();
+        let _ = now;
+        let env = AcpEnvelope {
+            meta: EventMeta {
+                workspace_key: ws_key,
+                local_session_key: local_key,
+                connection_gen: conn_gen,
+                seq,
+                remote_session_id: remote_sid,
+                attempt_id,
+                request_id: None,
+                origin: EventOrigin::Live,
+            },
+            event: AcpEvent::Disconnected {
+                message,
+                stderr_tail: None,
+            },
+        };
+        self.agent_envelope(index, env, cx);
+    }
+
+    fn settle_local_cancelled(&mut self, index: usize, attempt_id: u64, cx: &mut Context<Self>) {
+        if index >= self.sessions.len() {
+            return;
+        }
+        let conn_gen = self.sessions[index].run_state.connection_gen.max(1);
+        let seq = self.sessions[index].run_state.last_seq.saturating_add(1);
+        let ws_key = self.sessions[index].run_state.workspace_key.clone();
+        let local_key = self.sessions[index].run_state.local_session_key.clone();
+        let remote_sid = self.sessions[index].run_state.remote_session_id.clone();
+        let env = AcpEnvelope {
+            meta: EventMeta {
+                workspace_key: ws_key,
+                local_session_key: local_key,
+                connection_gen: conn_gen,
+                seq,
+                remote_session_id: remote_sid,
+                attempt_id: Some(attempt_id),
+                request_id: None,
+                origin: EventOrigin::Live,
+            },
+            event: AcpEvent::TurnEnded {
+                stop_reason: StopReason::Cancelled,
+            },
+        };
+        self.agent_envelope(index, env, cx);
+    }
+
+    fn agent_envelope(&mut self, index: usize, envelope: AcpEnvelope, cx: &mut Context<Self>) {
+        let now = clock::now_ms();
+        let accepted_origin = match self.sessions[index].run_state.ingest(&envelope, now) {
+            EnvelopeVerdict::Accept(origin) => origin,
+            EnvelopeVerdict::Reject(_) => return,
+        };
+        let meta = envelope.meta;
+        let event = envelope.event;
+        let s = &mut self.sessions[index];
+        s.conversation.sync_from_run_state(&s.run_state);
+
+        // Explicit HistoryReplay branch: never dispatch live effects, presets, or draft clears.
+        if accepted_origin == EventOrigin::HistoryReplay {
+            let draft_now = self.sessions[index].draft_input.read(cx).text().to_owned();
+            let mut trigger_sync = false;
+            let mut save_after = false;
+            let session = &mut self.sessions[index];
+            match event {
+                AcpEvent::ReplayStarted { session_id } => {
+                    session.history.resume = Some(session_id);
+                    if session.conversation.turns.is_empty() && !session.conversation.busy {
+                        session.replaying = true;
+                        session.skip_replay = false;
+                    } else {
+                        session.replaying = false;
+                        session.skip_replay = true;
+                    }
+                }
+                AcpEvent::SessionReady {
+                    session_id,
+                    config,
+                    ..
+                } => {
+                    session.history.resume = Some(session_id);
+                    session.connection = Connection::Ready;
+                    session.status = None;
+                    session.pickers.options = config;
+                    session.window = model_window(&session.pickers);
+                    save_after =
+                        !session.skip_replay
+                            && session
+                                .history
+                                .should_persist(&session.conversation.turns, &draft_now);
+                    trigger_sync = true;
+                }
+                AcpEvent::ReplayDone => {
+                    session.replaying = false;
+                    session.skip_replay = false;
+                    let turn_count = session.conversation.turns.len();
+                    if let Some(anchor) = session
+                        .pending_restore_anchor
+                        .clone()
+                        .and_then(|a| a.clamped_for_turns(turn_count))
+                    {
+                        if !anchor.follow_tail {
+                            session.list.set_follow_mode(FollowMode::Tail);
+                            session.list.scroll_to(ListOffset {
+                                item_ix: anchor.turn_index,
+                                offset_in_item: px(anchor.offset_in_item_px),
+                            });
+                            session.pending_restore_anchor = Some(anchor);
+                        } else {
+                            session.pending_restore_anchor = None;
+                        }
+                    }
+                    save_after = session
+                        .history
+                        .should_persist(&session.conversation.turns, &draft_now);
+                }
+                AcpEvent::Disconnected { message, .. } => {
+                    session.connection_gen += 1;
+                    session.agent = None;
+                    session.replaying = false;
+                    session.skip_replay = false;
+                    session.connection = Connection::Failed(message);
+                    session.conversation.sync_from_run_state(&session.run_state);
+                }
+                _ if session.skip_replay => return,
+                AcpEvent::Config(options) => {
+                    session.pickers.options = options;
+                    session.window = model_window(&session.pickers);
+                }
+                AcpEvent::Compaction(compaction) => {
+                    session.ledger.compactions.push(compaction);
+                }
+                AcpEvent::Usage(usage) => {
+                    session.ledger.record_usage(usage);
+                }
+                AcpEvent::Plan(entries) => {
+                    let steps = parse_plan_steps(entries);
+                    if !steps.is_empty() {
+                        let plan = PlanState { title: None, steps };
+                        session.history.plan = Some(plan.clone());
+                        session.plan = Some(plan);
+                    }
+                }
+                AcpEvent::UserChunk { .. }
+                | AcpEvent::Text { .. }
+                | AcpEvent::Thought { .. }
+                | AcpEvent::Tool(_)
+                | AcpEvent::Subagents(_) => {
+                    let before = session.conversation.turns.len();
+                    session.conversation.apply_replay(event);
+                    let after = session.conversation.turns.len();
+                    if after != before {
+                        session.scroll_sync.invalidate();
+                        session.list.reset(after);
+                    }
+                }
+                _ => {}
+            }
+            if save_after {
+                self.save_session(index, cx);
+            }
+            if trigger_sync {
+                self.sync_workspace_sessions(index, cx);
+                if index == self.active {
+                    self.sync_app_mcp();
+                }
+            }
+            cx.notify();
+            return;
+        }
+
+        // Explicit Reconnect branch: update connection/pickers without presets or duplicate acks.
+        if accepted_origin == EventOrigin::Reconnect {
+            let session = &mut self.sessions[index];
+            match event {
+                AcpEvent::Reconnecting {
+                    attempt,
+                    max_attempts,
+                    reason,
+                    ..
+                } => {
+                    session.connection = Connection::Reconnecting {
+                        attempt,
+                        max_attempts,
+                        reason,
+                    };
+                    session.conversation.sync_from_run_state(&session.run_state);
+                }
+                AcpEvent::Reconnected => {
+                    session.connection = Connection::Ready;
+                    session.status = None;
+                    session.conversation.sync_from_run_state(&session.run_state);
+                }
+                AcpEvent::SessionReady {
+                    session_id, config, ..
+                } => {
+                    session.history.resume = Some(session_id);
+                    session.connection = Connection::Ready;
+                    session.status = None;
+                    if !config.is_empty() {
+                        session.pickers.options = config;
+                        session.window = model_window(&session.pickers);
+                    }
+                    if index == self.active {
+                        self.sync_app_mcp();
+                    }
+                }
+                AcpEvent::Config(options) => {
+                    session.pickers.options = options;
+                    session.effort_pending = None;
+                    session.window = model_window(&session.pickers);
+                }
+                AcpEvent::ConfigError { message, .. } => {
+                    session.effort_pending = None;
+                    session.status = Some(message);
+                }
+                AcpEvent::Subagents(inputs) => {
+                    session.conversation.apply(AcpEvent::Subagents(inputs));
+                }
+                AcpEvent::Compaction(compaction) => {
+                    session.ledger.compactions.push(compaction);
+                }
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
+
+        // Live event branch.
         let mut save_after = false;
         let mut trigger_sync = false;
         let draft_now = self.sessions[index].draft_input.read(cx).text().to_owned();
@@ -1903,7 +2331,7 @@ impl Shell {
                 cx.notify();
                 return;
             }
-            AcpEvent::PermissionRequest(permission) if !session.conversation.stopping => {
+            AcpEvent::PermissionRequest(permission) if !session.run_state.is_stopping() => {
                 let kind_str = match permission.kind {
                     approval::ApprovalKind::Command | approval::ApprovalKind::Python => "execute",
                     approval::ApprovalKind::Edit => "edit",
@@ -1948,42 +2376,15 @@ impl Shell {
                     }
                 }
                 session.permissions.push(permission);
+                session
+                    .run_state
+                    .set_waiting_for_approval(session.permissions.len());
                 cx.notify();
                 return;
             }
             AcpEvent::PermissionRequest(_) => return,
             AcpEvent::Plan(entries) => {
-                let steps: Vec<PlanStep> = entries
-                    .into_iter()
-                    .enumerate()
-                    .filter_map(|(i, v)| {
-                        let title = v["content"]
-                            .as_str()
-                            .or_else(|| v["title"].as_str())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())?
-                            .to_owned();
-                        let status = v["status"]
-                            .as_str()
-                            .and_then(PlanStepStatus::parse)
-                            .unwrap_or(PlanStepStatus::Pending);
-                        let note = v["activeForm"]
-                            .as_str()
-                            .or_else(|| v["note"].as_str())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned);
-                        Some(PlanStep {
-                            id: v["id"]
-                                .as_str()
-                                .map(str::to_owned)
-                                .unwrap_or_else(|| format!("step-{}", i + 1)),
-                            title,
-                            status,
-                            note,
-                        })
-                    })
-                    .collect();
+                let steps = parse_plan_steps(entries);
                 if !steps.is_empty() {
                     let plan = PlanState { title: None, steps };
                     session.history.plan = Some(plan.clone());
@@ -1993,7 +2394,14 @@ impl Shell {
                 return;
             }
             AcpEvent::PromptAccepted => {
-                if let Some(pending) = session.pending_send_draft.take() {
+                let matches_attempt = pending_draft_matches_attempt(
+                    session.pending_send_draft.as_ref(),
+                    meta.attempt_id,
+                    false,
+                );
+                if matches_attempt
+                    && let Some(pending) = session.pending_send_draft.take()
+                {
                     let current_rev = session.draft_revision;
                     let current_target = session.draft_target.clone();
                     let workspace = session.history.workspace.clone();
@@ -2094,18 +2502,8 @@ impl Shell {
                 session.connection = Connection::Ready;
                 session.status = None;
                 session.pickers.options = config;
-                if replaying {
-                    if session.conversation.turns.is_empty() && !session.conversation.busy {
-                        session.replaying = true;
-                        session.skip_replay = false;
-                    } else {
-                        session.replaying = false;
-                        session.skip_replay = true;
-                    }
-                } else {
-                    session.replaying = false;
-                    session.skip_replay = false;
-                }
+                session.replaying = false;
+                session.skip_replay = false;
                 // A new session prefers the workspace's ProjectPreset (model & effort), then falls back
                 // to the default model from Settings › Providers.
                 if session.conversation.turns.is_empty()
@@ -2156,7 +2554,9 @@ impl Shell {
                     }
                 }
                 session.window = model_window(&session.pickers);
-                save_after = session.history.should_persist(&session.conversation.turns, &draft_now);
+                save_after = session
+                    .history
+                    .should_persist(&session.conversation.turns, &draft_now);
                 trigger_sync = true;
                 AcpEvent::SessionReady {
                     session_id,
@@ -2164,37 +2564,13 @@ impl Shell {
                     replaying,
                 }
             }
-            AcpEvent::ReplayDone => {
-                session.replaying = false;
-                session.skip_replay = false;
-                let turn_count = session.conversation.turns.len();
-                if let Some(anchor) = session
-                    .pending_restore_anchor
-                    .clone()
-                    .and_then(|a| a.clamped_for_turns(turn_count))
-                {
-                    if !anchor.follow_tail {
-                        session.list.set_follow_mode(FollowMode::Tail);
-                        session.list.scroll_to(ListOffset {
-                            item_ix: anchor.turn_index,
-                            offset_in_item: px(anchor.offset_in_item_px),
-                        });
-                        session.pending_restore_anchor = Some(anchor);
-                    } else {
-                        session.pending_restore_anchor = None;
-                    }
-                }
-                if session.history.should_persist(&session.conversation.turns, &draft_now) {
-                    self.save_session(index, cx);
-                }
-                cx.notify();
-                return;
-            }
             AcpEvent::Config(options) => {
                 session.pickers.options = options;
                 session.effort_pending = None;
                 session.window = model_window(&session.pickers);
-                let persist = session.history.should_persist(&session.conversation.turns, &draft_now);
+                let persist = session
+                    .history
+                    .should_persist(&session.conversation.turns, &draft_now);
                 if persist {
                     self.save_session(index, cx);
                 }
@@ -2203,7 +2579,9 @@ impl Shell {
             }
             AcpEvent::Compaction(compaction) => {
                 session.ledger.compactions.push(compaction);
-                let persist = session.history.should_persist(&session.conversation.turns, &draft_now);
+                let persist = session
+                    .history
+                    .should_persist(&session.conversation.turns, &draft_now);
                 if persist {
                     self.save_session(index, cx);
                 }
@@ -2212,7 +2590,9 @@ impl Shell {
             }
             AcpEvent::Usage(usage) => {
                 session.ledger.record_usage(usage);
-                let persist = session.history.should_persist(&session.conversation.turns, &draft_now);
+                let persist = session
+                    .history
+                    .should_persist(&session.conversation.turns, &draft_now);
                 if persist {
                     self.save_session(index, cx);
                 }
@@ -2231,7 +2611,6 @@ impl Shell {
                 retry_in_ms,
                 reason,
             } => {
-                // Keep `session.agent` and `connection_gen` intact during non-blocking backoff.
                 session.connection = Connection::Reconnecting {
                     attempt,
                     max_attempts,
@@ -2249,38 +2628,26 @@ impl Shell {
                 session.status = None;
                 AcpEvent::Reconnected
             }
-            AcpEvent::UserChunk { .. }
-            | AcpEvent::Text { .. }
-            | AcpEvent::Thought { .. }
-            | AcpEvent::Tool(_)
-            | AcpEvent::Subagents(_)
-                if session.skip_replay =>
-            {
-                return;
-            }
-            AcpEvent::UserChunk { .. }
-            | AcpEvent::Text { .. }
-            | AcpEvent::Thought { .. }
-            | AcpEvent::Tool(_)
-            | AcpEvent::Subagents(_)
-                if session.replaying =>
-            {
-                let before = session.conversation.turns.len();
-                session.conversation.apply_replay(event);
-                let after = session.conversation.turns.len();
-                if after != before {
-                    session.scroll_sync.invalidate();
-                    session.list.reset(after);
-                }
-                cx.notify();
-                return;
-            }
             event => event,
         };
         if matches!(event, AcpEvent::TurnFailed { .. } | AcpEvent::Disconnected { .. }) {
-            self.restore_rejected_send_draft(index, cx);
+            let matching_attempt = pending_draft_matches_attempt(
+                self.sessions[index].pending_send_draft.as_ref(),
+                meta.attempt_id,
+                true,
+            );
+            if matching_attempt {
+                self.restore_rejected_send_draft(index, cx);
+            }
         } else if matches!(event, AcpEvent::TurnEnded { .. }) {
-            self.sessions[index].pending_send_draft = None;
+            let matching_attempt = pending_draft_matches_attempt(
+                self.sessions[index].pending_send_draft.as_ref(),
+                meta.attempt_id,
+                false,
+            );
+            if matching_attempt {
+                self.sessions[index].pending_send_draft = None;
+            }
         }
         let session = &mut self.sessions[index];
         if let AcpEvent::Disconnected { message, .. } = &event {
@@ -2289,15 +2656,33 @@ impl Shell {
             session.replaying = false;
             session.skip_replay = false;
             session.connection = Connection::Failed(message.clone());
+            // If an initial `session/load` fails on a confirmed-empty local session, clear the
+            // obsolete resume ID so the next send/retry starts a fresh `session/new`.
+            if session.is_confirmed_empty_local() && session.history.resume.is_some() {
+                session.history.resume = None;
+                session.origin = SessionOrigin::Local;
+            }
         }
         let was_busy = session.conversation.busy;
+        let is_terminal = matches!(
+            event,
+            AcpEvent::TurnEnded { .. } | AcpEvent::TurnFailed { .. } | AcpEvent::Disconnected { .. }
+        );
+        let settled_elapsed = is_terminal.then(|| session.run_state.elapsed_ms(now)).flatten();
         session.conversation.apply(event);
-        if was_busy && !session.conversation.busy {
+        if let Some(ms) = settled_elapsed
+            && let Some(last) = session.conversation.turns.last_mut()
+        {
+            last.worked_ms = Some(ms);
+        }
+        session.conversation.sync_from_run_state(&session.run_state);
+        if was_busy && !session.run_state.is_busy() {
             session.paused = false;
             session.permissions.clear();
             session.pager = Pager::default();
             session.pending_ask = None;
             session.pending_setting_approval = None;
+            session.pending_steer_draft = None;
             if index != self.active && session.replay.is_none() {
                 session.history.meta.set_unread(true);
             }
@@ -2442,7 +2827,10 @@ impl Shell {
             return;
         }
         let session = &self.sessions[index];
-        if session.replay.is_some() || session.origin == SessionOrigin::LocalOnly {
+        if session.replay.is_some()
+            || session.origin == SessionOrigin::LocalOnly
+            || session.pending_steer_draft.is_some()
+        {
             return;
         }
         let raw = session.draft_input.read(cx).text().trim().to_owned();
@@ -2450,7 +2838,9 @@ impl Shell {
             return;
         }
         let submitted_rev = session.draft_revision;
-        let msg_id = format!("steer-{}", clock::now_ms());
+        let steer_seq = self.next_steer_seq;
+        self.next_steer_seq = self.next_steer_seq.saturating_add(1);
+        let msg_id = format!("steer-{}-{steer_seq}", clock::now_ms());
         let sent_steer = if self.sessions[index].caps.steering
             && let Some(agent) = &self.sessions[index].agent
         {
@@ -2506,7 +2896,7 @@ impl Shell {
         }
         wire_prompt.push_str(&prompt);
         let content = vec![serde_json::json!({"type":"text","text":wire_prompt})];
-        if self.dispatch_prompt(index, prompt, Vec::new(), content, cx) {
+        if self.dispatch_prompt(index, prompt, Vec::new(), content, cx).is_some() {
             self.save_session(index, cx);
         }
         cx.notify();
@@ -2540,7 +2930,12 @@ impl Shell {
 
     fn toggle_pause(&mut self, cx: &mut Context<Self>) {
         let session = &mut self.sessions[self.active];
-        if !session.conversation.busy || session.replay.is_some() {
+        if !session.run_state.is_busy() || session.replay.is_some() {
+            return;
+        }
+        if !session.caps.pause {
+            session.status = Some("Engine does not support soft pause; use Stop.".into());
+            cx.notify();
             return;
         }
         let Some(agent) = &session.agent else {
@@ -2686,6 +3081,104 @@ impl Shell {
         let idx = self.sessions.len();
         self.sessions
             .push(Session::new(id, history, self.palette, Some(&self.draft_store), Some(&self.viewport_store), window, cx));
+        self.select(idx, window, cx);
+        self.save_session(idx, cx);
+    }
+
+    /// Creates a fresh writable session from a genuine multi-turn `LocalOnly` history without
+    /// mutating the original conversation. Copied context is placed explicitly in the editable
+    /// composer draft (prompts + visible answer text only; zero opaque thoughts).
+    fn continue_local_only_in_new_session(
+        &mut self,
+        parent_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if parent_idx >= self.sessions.len() || self.sessions[parent_idx].deleted {
+            return;
+        }
+        let parent = &self.sessions[parent_idx];
+        let workspace = parent.history.workspace.clone();
+        let parent_key = parent.history.key.clone();
+        let root_key = parent
+            .history
+            .link
+            .as_ref()
+            .map(|l| l.root_key.clone())
+            .unwrap_or_else(|| parent_key.clone());
+        let parent_title = parent.history.meta.title_or(parent.title());
+        let parent_session_id = parent.history.resume.clone();
+        let plan_snapshot = parent.plan.clone().or_else(|| parent.history.plan.clone());
+        let mut modified_files = Vec::new();
+        for turn in parent.conversation.turns.iter().rev() {
+            if let Some(ch) = &turn.changes {
+                for f in &ch.files {
+                    if !modified_files.contains(&f.path) {
+                        modified_files.push(f.path.clone());
+                    }
+                }
+            }
+        }
+        let total_turns = parent.conversation.turns.len();
+        let start = total_turns.saturating_sub(3);
+        let recent_turns: Vec<(String, String)> = parent.conversation.turns[start..]
+            .iter()
+            .map(|t| {
+                let answer = t
+                    .steps
+                    .iter()
+                    .filter_map(|step| match step {
+                        Step::Text(ans) => Some(ans.text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                (t.prompt.clone(), answer)
+            })
+            .collect();
+        let draft = session_link::build_local_only_continuation_draft(
+            &parent_title,
+            parent_session_id.as_deref(),
+            None,
+            plan_snapshot.as_ref(),
+            &modified_files,
+            &recent_turns,
+            total_turns,
+        );
+        let mut history = History::new(workspace.clone());
+        history.project_id = Some(project::normalize_workspace_key(&workspace));
+        history.resume = None;
+        if let Some(profile) = self.projects.get_for_workspace(&workspace)
+            && let Some(pm) = profile.preset.permission_mode
+        {
+            history.permission_mode = Some(pm.as_str().to_owned());
+        } else {
+            history.permission_mode = parent.history.permission_mode.clone();
+        }
+        history.draft = draft;
+        history.link = Some(SessionLink {
+            parent_key,
+            parent_session_id,
+            root_key,
+            kind: SessionLinkKind::Handoff,
+            parent_title: Some(parent_title),
+            source_turn_id: None,
+            source_git_sha: None,
+            phase_label: None,
+            created_at_ms: clock::now_ms(),
+        });
+        let id = SessionId(self.next_session_id);
+        self.next_session_id += 1;
+        let idx = self.sessions.len();
+        self.sessions.push(Session::new(
+            id,
+            history,
+            self.palette,
+            Some(&self.draft_store),
+            Some(&self.viewport_store),
+            window,
+            cx,
+        ));
         self.select(idx, window, cx);
         self.save_session(idx, cx);
     }
@@ -2890,14 +3383,16 @@ impl Shell {
         names: Vec<String>,
         content: Vec<serde_json::Value>,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) -> Option<u64> {
         if !self.ensure_connected(index, cx) {
-            return false;
+            return None;
         }
         let session = &mut self.sessions[index];
         let connecting = session.connection != Connection::Ready;
         let turns = session.conversation.turns.len();
+        let attempt_id = session.run_state.begin_attempt(clock::now_ms(), connecting);
         session.conversation.submit(prompt.clone(), names, connecting);
+        session.conversation.sync_from_run_state(&session.run_state);
         if session.draft_target == DraftTarget::NewChat {
             session.draft_target = DraftTarget::Conversation(session.history.key.clone());
             session.draft_base_revision = 0;
@@ -2907,16 +3402,17 @@ impl Shell {
         session.list.set_follow_mode(FollowMode::Tail);
         session.sent.push(prompt);
         session.recall = None;
-        let ok = self.dispatch_after_checkpoint(index, turns, content, cx);
+        let ok = self.dispatch_after_checkpoint(index, turns, attempt_id, content, cx);
         self.save_session(index, cx);
         self.save_prefs();
-        ok
+        ok.then_some(attempt_id)
     }
 
     fn dispatch_after_checkpoint(
         &mut self,
         index: usize,
         turn_index: usize,
+        attempt_id: u64,
         content: Vec<serde_json::Value>,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -2924,14 +3420,7 @@ impl Shell {
             return false;
         };
         if session.agent.is_none() {
-            self.agent_event(
-                index,
-                AcpEvent::Disconnected {
-                    message: "Prime Agent disconnected.".into(),
-                    stderr_tail: None,
-                },
-                cx,
-            );
+            self.settle_local_disconnect(index, "Prime Agent disconnected.".into(), cx);
             return false;
         }
         // Replay and local-only sessions do not take shadow-Git snapshots; send synchronously.
@@ -2939,18 +3428,11 @@ impl Shell {
             let ok = session
                 .agent
                 .as_ref()
-                .is_some_and(|agent| agent.prompt(content));
+                .is_some_and(|agent| agent.prompt_attempt(attempt_id, content));
             if ok {
                 session.status = None;
             } else {
-                self.agent_event(
-                    index,
-                    AcpEvent::Disconnected {
-                        message: "Prime Agent disconnected.".into(),
-                        stderr_tail: None,
-                    },
-                    cx,
-                );
+                self.settle_local_disconnect(index, "Prime Agent disconnected.".into(), cx);
             }
             return ok;
         }
@@ -2970,17 +3452,10 @@ impl Shell {
             let ok = session
                 .agent
                 .as_ref()
-                .is_some_and(|agent| agent.prompt(content));
+                .is_some_and(|agent| agent.prompt_attempt(attempt_id, content));
             if !ok {
                 session.pending_turn_cp = None;
-                self.agent_event(
-                    index,
-                    AcpEvent::Disconnected {
-                        message: "Prime Agent disconnected.".into(),
-                        stderr_tail: None,
-                    },
-                    cx,
-                );
+                self.settle_local_disconnect(index, "Prime Agent disconnected.".into(), cx);
                 return false;
             }
             cx.background_executor()
@@ -3015,25 +3490,26 @@ impl Shell {
                     return;
                 };
                 if shell.sessions[idx].connection_gen != conn_gen
-                    || !shell.sessions[idx].conversation.busy
+                    || shell.sessions[idx].run_state.active_attempt_id != Some(attempt_id)
                     || shell.sessions[idx].conversation.turns.len() <= turn_index
                 {
                     dispatched.set(true);
                     shell.sessions[idx].pending_turn_cp = None;
-                    shell.sessions[idx].pending_send_draft = None;
                     return;
                 }
                 dispatched.set(true);
-                if shell.sessions[idx].conversation.stopping {
+                if shell.sessions[idx].run_state.is_stopping() {
                     shell.sessions[idx].pending_turn_cp = None;
-                    shell.restore_rejected_send_draft(idx, cx);
-                    shell.agent_event(
-                        idx,
-                        AcpEvent::TurnEnded {
-                            stop_reason: StopReason::Cancelled,
-                        },
-                        cx,
-                    );
+                    // User explicitly stopped before stdin send: settle cleanly without
+                    // misclassifying cancellation as a rejected send.
+                    if shell.sessions[idx]
+                        .pending_send_draft
+                        .as_ref()
+                        .is_some_and(|p| p.attempt_id == attempt_id)
+                    {
+                        shell.sessions[idx].pending_send_draft = None;
+                    }
+                    shell.settle_local_cancelled(idx, attempt_id, cx);
                     return;
                 }
                 let Some(content) = pending_content.borrow_mut().take() else {
@@ -3042,17 +3518,9 @@ impl Shell {
                 let ok = shell.sessions[idx]
                     .agent
                     .as_ref()
-                    .is_some_and(|agent| agent.prompt(content));
+                    .is_some_and(|agent| agent.prompt_attempt(attempt_id, content));
                 if !ok {
-                    shell.restore_rejected_send_draft(idx, cx);
-                    shell.agent_event(
-                        idx,
-                        AcpEvent::Disconnected {
-                            message: "Prime Agent disconnected.".into(),
-                            stderr_tail: None,
-                        },
-                        cx,
-                    );
+                    shell.settle_local_disconnect(idx, "Prime Agent disconnected.".into(), cx);
                 }
             }
         };
@@ -3159,7 +3627,7 @@ impl Shell {
             .map(|attachment| attachment.name.clone())
             .collect();
         let submitted_target = self.sessions[index].draft_target.clone();
-        if self.dispatch_prompt(index, prompt, names, content, cx) {
+        if let Some(attempt_id) = self.dispatch_prompt(index, prompt, names, content, cx) {
             let draft_input = {
                 let session = &mut self.sessions[index];
                 if let Some(last_turn) = session.conversation.turns.last_mut() {
@@ -3185,6 +3653,7 @@ impl Shell {
             let post_clear_rev = self.sessions[index].draft_revision;
             self.sessions[index].draft_dirty = false;
             self.sessions[index].pending_send_draft = Some(PendingSendDraft {
+                attempt_id,
                 post_clear_rev,
                 submitted_text: raw_prompt,
                 submitted_sel: raw_sel,
@@ -3378,12 +3847,15 @@ impl Shell {
         };
         let session = &mut self.sessions[index];
         let connecting = session.connection != Connection::Ready;
+        let attempt_id = session.run_state.begin_attempt(clock::now_ms(), connecting);
         if !session
             .conversation
             .begin_edit_turn(turn_index, new_prompt.clone(), connecting)
         {
+            session.run_state.settle_local_cancelled(clock::now_ms());
             return false;
         }
+        session.conversation.sync_from_run_state(&session.run_state);
         session.prune_expansions_from_turn(turn_index);
         session.scroll_sync.invalidate();
         session.list.reset(session.conversation.turns.len());
@@ -3391,7 +3863,7 @@ impl Shell {
         session.sent.push(new_prompt);
         session.recall = None;
         let content = vec![serde_json::json!({"type":"text","text":wire_prompt})];
-        let ok = self.dispatch_after_checkpoint(index, turn_index, content, cx);
+        let ok = self.dispatch_after_checkpoint(index, turn_index, attempt_id, content, cx);
         self.persist_viewport_state(index, None, cx);
         self.save_session(index, cx);
         self.save_prefs();
@@ -3478,7 +3950,7 @@ impl Shell {
         }
         wire_prompt.push_str(&prompt);
         let content = vec![serde_json::json!({"type":"text","text":wire_prompt})];
-        if self.dispatch_prompt(index, prompt, Vec::new(), content, cx) {
+        if self.dispatch_prompt(index, prompt, Vec::new(), content, cx).is_some() {
             let handle = self.sessions[index].draft_input.read(cx).focus_handle().clone();
             window.focus(&handle, cx);
         }
@@ -3493,6 +3965,8 @@ impl Shell {
         session.connection_gen += 1;
         session.agent = None;
         session.connection = Connection::Idle;
+        session.run_state.reset_connection();
+        session.conversation.sync_from_run_state(&session.run_state);
         session.status = None;
         let _ = self.ensure_connected(index, cx);
         cx.notify();
@@ -3518,34 +3992,22 @@ impl Shell {
     }
 
     fn stop(&mut self, cx: &mut Context<Self>) {
-        let session = &mut self.sessions[self.active];
+        let index = self.active;
+        let session = &mut self.sessions[index];
         session.pending_ask = None;
         session.pending_setting_approval = None;
-        if !session.conversation.busy || session.conversation.stopping {
+        if !session.run_state.is_busy() || session.run_state.is_stopping() {
             cx.notify();
             return;
         }
         if session.replay.is_some() {
-            self.agent_event(
-                self.active,
-                AcpEvent::Disconnected {
-                    message: "Replay stopped.".into(),
-                    stderr_tail: None,
-                },
-                cx,
-            );
+            self.settle_local_disconnect(index, "Replay stopped.".into(), cx);
         } else if session.agent.as_ref().is_some_and(SessionHandle::cancel) {
-            session.conversation.stopping = true;
+            session.run_state.request_stop();
+            session.conversation.sync_from_run_state(&session.run_state);
             cx.notify();
         } else {
-            self.agent_event(
-                self.active,
-                AcpEvent::Disconnected {
-                    message: "Prime Agent disconnected.".into(),
-                    stderr_tail: None,
-                },
-                cx,
-            );
+            self.settle_local_disconnect(index, "Prime Agent disconnected.".into(), cx);
         }
     }
 
@@ -3596,6 +4058,7 @@ impl Shell {
                 session.permissions.remove(index);
                 let len = session.permissions.len();
                 session.pager.removed(index, len);
+                session.run_state.set_waiting_for_approval(len);
                 session.status = Some("Replay: that answer went nowhere (no Prime Agent is connected).".into());
                 cx.notify();
             } else if session
@@ -3606,16 +4069,10 @@ impl Shell {
                 session.permissions.remove(index);
                 let len = session.permissions.len();
                 session.pager.removed(index, len);
+                session.run_state.set_waiting_for_approval(len);
                 cx.notify();
             } else {
-                self.agent_event(
-                    self.active,
-                    AcpEvent::Disconnected {
-                        message: "Prime Agent disconnected.".into(),
-                        stderr_tail: None,
-                    },
-                    cx,
-                );
+                self.settle_local_disconnect(self.active, "Prime Agent disconnected.".into(), cx);
             }
         }
     }
@@ -3636,15 +4093,13 @@ impl Shell {
         });
     }
 
-    fn session_index_for_mcp(&self, session_id: &str) -> usize {
-        self.sessions
+    fn session_index_for_mcp(&self, session_id: &str) -> Option<usize> {
+        let rows: Vec<(bool, &str, Option<&str>, u64)> = self
+            .sessions
             .iter()
-            .position(|s| {
-                !s.deleted
-                    && (s.history.resume.as_deref() == Some(session_id)
-                        || s.id.0.to_string() == session_id)
-            })
-            .unwrap_or(self.active)
+            .map(|s| (s.deleted, s.history.key.as_str(), s.history.resume.as_deref(), s.id.0))
+            .collect();
+        resolve_mcp_session_index(&rows, session_id)
     }
 
     fn palette_from_system(&self, system_dark: bool) -> Palette {
@@ -3659,7 +4114,9 @@ impl Shell {
     fn handle_app_mcp_event(&mut self, event: AppMcpEvent, cx: &mut Context<Self>) {
         match event {
             AppMcpEvent::PlanUpdated { session_id, plan } => {
-                let idx = self.session_index_for_mcp(&session_id);
+                let Some(idx) = self.session_index_for_mcp(&session_id) else {
+                    return;
+                };
                 if let Some(session) = self.sessions.get_mut(idx) {
                     session.history.plan = Some(plan.clone());
                     session.plan = Some(plan);
@@ -3676,7 +4133,10 @@ impl Shell {
                 proposal,
                 reply,
             } => {
-                let idx = self.session_index_for_mcp(&session_id);
+                let Some(idx) = self.session_index_for_mcp(&session_id) else {
+                    let _ = reply.send(false);
+                    return;
+                };
                 if let Some(session) = self.sessions.get_mut(idx) {
                     session.pending_setting_approval = Some(PendingSettingApproval {
                         proposal,
@@ -3692,7 +4152,10 @@ impl Shell {
                 allow_free_text,
                 reply,
             } => {
-                let idx = self.session_index_for_mcp(&session_id);
+                let Some(idx) = self.session_index_for_mcp(&session_id) else {
+                    let _ = reply.send(Err("Session unavailable.".into()));
+                    return;
+                };
                 let Some(sid) = self.sessions.get(idx).map(|s| s.id) else {
                     let _ = reply.send(Err("Session unavailable.".into()));
                     return;
@@ -5275,17 +5738,26 @@ impl Shell {
         }
     }
 
-    /// Writes a session when it holds turns, a non-empty draft, or user metadata (name/pin/archive).
-    /// Untouched empty 0-turn shells are never persisted.
+    /// Writes a session when it holds turns or meaningful metadata (name/pin/archive/plan/link).
+    /// When an explicit metadata removal drops `should_persist` to false on a persisted empty
+    /// session, safely retires the stale record under lock while protecting recoverable drafts.
     fn save_session(&mut self, index: usize, cx: &App) {
-        let draft = self.sessions[index].draft_input.read(cx).text().to_owned();
+        let (draft, draft_sel, draft_rev) = {
+            let read = self.sessions[index].draft_input.read(cx);
+            let (sel, rev) = read.selection();
+            (read.text().to_owned(), sel, rev)
+        };
         let mut sync_prefs = false;
         let session = &mut self.sessions[index];
         session.history.draft = draft.clone();
-        if session.replay.is_none()
-            && !session.deleted
-            && session.history.should_persist(&session.conversation.turns, &draft)
+        if session.replay.is_some() || session.deleted {
+            return;
+        }
+        if session
+            .history
+            .should_persist(&session.conversation.turns, &draft)
         {
+            session.pending_retirement = false;
             let key = session.history.key.clone();
             let archived = session.history.meta.archived;
             match session.history.save(
@@ -5295,7 +5767,12 @@ impl Shell {
                 &draft,
             ) {
                 Ok(()) => {
-                    if self.storage_error.as_deref().is_some_and(|e| e.starts_with("History · ")) {
+                    session.persisted_on_disk = true;
+                    if self
+                        .storage_error
+                        .as_deref()
+                        .is_some_and(|e| e.starts_with("History · "))
+                    {
                         self.storage_error = None;
                     }
                     if index == self.active
@@ -5305,6 +5782,121 @@ impl Shell {
                     {
                         sync_prefs = true;
                     }
+                }
+                Err(error) => {
+                    self.storage_error = Some(format!("History · {error}"));
+                }
+            }
+        } else if session.pending_retirement && session.persisted_on_disk {
+            // Guard against incomplete loads, replay, busy turns, or engine-only shells.
+            if session.replaying
+                || session.run_state.is_busy()
+                || session.conversation.busy
+                || session.pending_send_draft.is_some()
+                || session.origin == SessionOrigin::Engine
+                || (session.history.resume.is_some()
+                    && matches!(
+                        session.connection,
+                        Connection::Connecting | Connection::Reconnecting { .. }
+                    ))
+            {
+                return;
+            }
+            let ws = session.history.workspace.clone();
+            let key = session.history.key.clone();
+            // Protect recoverable drafts before retiring the session JSON so no draft is deleted
+            // or stranded in an unreachable `Conversation(key)` slot.
+            let conv_target = DraftTarget::Conversation(key.clone());
+            if session.draft_target == conv_target {
+                let disk_conv_draft = self
+                    .draft_store
+                    .load(&ws, &conv_target)
+                    .ok()
+                    .flatten()
+                    .filter(|r| !r.text.is_empty());
+                let recoverable = if !draft.is_empty() {
+                    Some((draft.clone(), draft_sel, draft_rev))
+                } else {
+                    disk_conv_draft.map(|rec| {
+                        let (sel, rev) = rec.normalized_selection();
+                        (rec.text, sel, rev)
+                    })
+                };
+                if let Some((text, sel, rev)) = recoverable {
+                    let existing_new = self
+                        .draft_store
+                        .load(&ws, &DraftTarget::NewChat)
+                        .ok()
+                        .flatten();
+                    let new_is_empty = existing_new
+                        .as_ref()
+                        .is_none_or(|r| r.text.is_empty());
+                    if new_is_empty {
+                        let base = existing_new.map_or(0, |r| r.revision);
+                        match self.draft_store.save(
+                            &ws,
+                            &DraftTarget::NewChat,
+                            &text,
+                            sel.clone(),
+                            rev,
+                            base,
+                            &self.window_writer_id,
+                        ) {
+                            Ok(SaveOutcome::Saved { revision }) => {
+                                session.draft_target = DraftTarget::NewChat;
+                                session.draft_base_revision = revision;
+                                session.draft_last_saved = (text, sel, rev);
+                                session.draft_dirty = false;
+                            }
+                            Ok(SaveOutcome::RejectedStale { .. }) | Ok(SaveOutcome::Cleared { .. }) => {
+                                // Concurrent edit to NewChat: never clobber either draft or retire.
+                                return;
+                            }
+                            Err(error) => {
+                                self.storage_error = Some(format!("Draft · {error}"));
+                                return;
+                            }
+                        }
+                    } else {
+                        // A different non-empty NewChat draft already exists: preserve both slots.
+                        return;
+                    }
+                } else {
+                    // No recoverable draft in Conversation(key): switch target cleanly to NewChat
+                    // without writing or clobbering any existing NewChat draft on disk.
+                    let new_base = self
+                        .draft_store
+                        .load(&ws, &DraftTarget::NewChat)
+                        .ok()
+                        .flatten()
+                        .map_or(0, |r| r.revision);
+                    session.draft_target = DraftTarget::NewChat;
+                    session.draft_base_revision = new_base;
+                    session.draft_last_saved = (String::new(), 0..0, false);
+                    session.draft_dirty = false;
+                }
+            }
+            match session.history.retire_if_stale() {
+                Ok(RetireOutcome::Retired | RetireOutcome::AlreadyAbsent) => {
+                    session.persisted_on_disk = false;
+                    session.pending_retirement = false;
+                    if self
+                        .storage_error
+                        .as_deref()
+                        .is_some_and(|e| e.starts_with("History · "))
+                    {
+                        self.storage_error = None;
+                    }
+                    let _ = self.viewport_store.delete_slot(&ws, &key);
+                    session.viewport_base_revision = 0;
+                    if index == self.active
+                        || self.prefs.last_active_session.as_deref() == Some(key.as_str())
+                    {
+                        sync_prefs = true;
+                    }
+                }
+                Ok(RetireOutcome::SkippedNewerOnDisk) => {
+                    session.pending_retirement = false;
                 }
                 Err(error) => {
                     self.storage_error = Some(format!("History · {error}"));
@@ -5814,9 +6406,20 @@ impl Shell {
         }
     }
 
-    /// Changes a thread's sidebar marks and saves them with its history.
+    /// Changes a thread's sidebar marks and saves (or safely retires) its history.
     fn update_meta(&mut self, index: usize, cx: &App, change: impl FnOnce(&mut threads::Meta)) {
+        let was_persisting = self.sessions[index]
+            .history
+            .should_persist(&self.sessions[index].conversation.turns, "");
         change(&mut self.sessions[index].history.meta);
+        let now_persisting = self.sessions[index]
+            .history
+            .should_persist(&self.sessions[index].conversation.turns, "");
+        if was_persisting && !now_persisting && self.sessions[index].persisted_on_disk {
+            self.sessions[index].pending_retirement = true;
+        } else if now_persisting {
+            self.sessions[index].pending_retirement = false;
+        }
         self.save_session(index, cx);
     }
 
@@ -5842,6 +6445,14 @@ impl Shell {
             // Leaving the shown title as it was keeps following the first prompt.
             let unchanged = session.history.meta.title.is_none() && text.trim() == session.title();
             if !unchanged && session.history.meta.rename(&text) {
+                let now_persisting = session
+                    .history
+                    .should_persist(&session.conversation.turns, "");
+                if !now_persisting && session.persisted_on_disk {
+                    session.pending_retirement = true;
+                } else if now_persisting {
+                    session.pending_retirement = false;
+                }
                 self.save_session(index, cx);
             }
         }
@@ -7900,7 +8511,7 @@ impl Shell {
             .is_some_and(|at| at.elapsed() < Duration::from_secs(3));
         let paused = session.paused;
         let has_draft_text = !draft_text.trim().is_empty();
-        let pause_btn = (busy && session.replay.is_none()).then(|| {
+        let pause_btn = (busy && session.replay.is_none() && session.caps.pause).then(|| {
             div()
                 .id("pause-resume")
                 .size(px(30.))
@@ -8146,6 +8757,31 @@ impl Shell {
                                 .text_color(color)
                                 .child(icon(glyph, 13., color))
                                 .child(div().min_w_0().truncate().child(note))
+                                .when(read_only && session.replay.is_none() && !session.conversation.turns.is_empty(), |r| {
+                                    r.child(
+                                        div()
+                                            .id("continue-in-new-session")
+                                            .h(px(22.))
+                                            .px(px(8.))
+                                            .flex_none()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .rounded(px(radius::CHIP))
+                                            .bg(p.card)
+                                            .border_1()
+                                            .border_color(p.border)
+                                            .text_size(px(11.5))
+                                            .text_color(p.fg)
+                                            .hover(|b| b.bg(p.hover))
+                                            .cursor_pointer()
+                                            .child(icon("square-pen", 11., p.fg))
+                                            .child("Continue in new session")
+                                            .on_click(cx.listener(|shell, _, window, cx| {
+                                                shell.continue_local_only_in_new_session(shell.active, window, cx);
+                                            })),
+                                    )
+                                })
                                 .when(connection_failed, |r| {
                                     r.child(retry_button(
                                         "connection-retry",
@@ -9400,11 +10036,12 @@ impl Shell {
         if busy {
             let turn = session.conversation.turns.last();
             let tools = turn.map_or(0, |turn| turn.steps.iter().filter(|step| matches!(step, Step::Tool(_))).count());
-            let elapsed = turn
-                .and_then(|turn| turn.started_at)
-                .map(|start| clock::now_ms().saturating_sub(start) / 1000)
+            let elapsed = session
+                .run_state
+                .elapsed_ms(clock::now_ms())
+                .map(|ms| ms / 1000)
                 .unwrap_or(0);
-            let state = if session.conversation.stopping {
+            let state = if session.run_state.is_stopping() {
                 "Stopping…".to_owned()
             } else if len > 0 {
                 if len == 1 { "Waiting for your approval".to_owned() } else { format!("{len} approvals waiting") }
@@ -9413,7 +10050,7 @@ impl Shell {
             } else if session.pending_setting_approval.is_some() {
                 "Waiting for setting approval".to_owned()
             } else {
-                capitalize(session.conversation.activity())
+                capitalize(session.run_state.activity_label())
             };
             let mut facts = vec![format_elapsed(elapsed)];
             if tools > 0 {
@@ -10278,9 +10915,9 @@ impl Shell {
                 }),
         );
 
-        // Run header: only real elapsed time (no token figures without usage events).
+        // Run header: single authoritative elapsed time from RunState while live, Turn::worked_ms once settled.
         let elapsed = if live {
-            turn.started_at.map(|start| now.saturating_sub(start))
+            session.run_state.elapsed_ms(now)
         } else {
             turn.worked_ms
         };
@@ -14835,6 +15472,8 @@ mod tests {
             target: Some("cargo test".into()),
             command: None,
             locations: Vec::new(),
+            tool_locations: Vec::new(),
+            terminals: Vec::new(),
             code: None,
             diff_count: None,
             diffs: Vec::new(),
@@ -14862,6 +15501,8 @@ mod tests {
             target: Some("import heapq".into()),
             command: None,
             locations: Vec::new(),
+            tool_locations: Vec::new(),
+            terminals: Vec::new(),
             code: None,
             diff_count: None,
             diffs: Vec::new(),
@@ -14936,6 +15577,8 @@ mod tests {
                 target: None,
                 command: None,
                 locations: Vec::new(),
+                tool_locations: Vec::new(),
+                terminals: Vec::new(),
                 code: None,
                 diff_count: None,
                 diffs: Vec::new(),
@@ -15293,8 +15936,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pad-d02-corrupt-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let h_ok = saved_turn_history(workspace.clone(), "sess-healthy", "Healthy");
-        h_ok.save_to(&dir, &h_ok.turns, &h_ok.pickers, &h_ok.ledger, "")
+        let mut h_ok = saved_turn_history(workspace.clone(), "sess-healthy", "Healthy");
+        let turns = std::mem::take(&mut h_ok.turns);
+        let pickers = h_ok.pickers.clone();
+        let ledger = h_ok.ledger.clone();
+        h_ok.save_to(&dir, &turns, &pickers, &ledger, "")
             .unwrap();
         std::fs::write(dir.join("0000-broken.json"), b"{corrupt").unwrap();
         let (loaded, skipped) = History::read_all_from(&dir).unwrap();
@@ -16104,5 +16750,64 @@ mod tests {
             })
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_send_draft_matches_only_owning_attempt_id() {
+        let pending = PendingSendDraft {
+            attempt_id: 7,
+            post_clear_rev: 2,
+            submitted_text: "hello".into(),
+            submitted_sel: 5..5,
+            submitted_reversed: false,
+            submitted_target: DraftTarget::NewChat,
+        };
+        assert!(pending_draft_matches_attempt(Some(&pending), Some(7), false));
+        assert!(!pending_draft_matches_attempt(Some(&pending), Some(6), false));
+        assert!(!pending_draft_matches_attempt(Some(&pending), None, false));
+        assert!(pending_draft_matches_attempt(Some(&pending), None, true));
+        assert!(!pending_draft_matches_attempt(None, Some(7), true));
+    }
+
+    #[test]
+    fn mcp_unknown_session_never_routes_to_active_session() {
+        let rows = [
+            (false, "key-a", Some("remote-a"), 1),
+            (false, "key-b", Some("remote-b"), 2),
+            (true, "key-deleted", Some("remote-del"), 3),
+        ];
+        assert_eq!(resolve_mcp_session_index(&rows, "unknown-sid"), None);
+        assert_eq!(resolve_mcp_session_index(&rows, "remote-del"), None);
+        assert_eq!(resolve_mcp_session_index(&rows, "key-a"), Some(0));
+        assert_eq!(resolve_mcp_session_index(&rows, "key-b"), Some(1));
+        assert_eq!(resolve_mcp_session_index(&rows, "remote-b"), Some(1));
+        assert_eq!(resolve_mcp_session_index(&rows, "2"), Some(1));
+    }
+
+    #[test]
+    fn stale_empty_local_resume_clears_but_engine_and_busy_are_protected() {
+        assert!(should_clear_stale_empty_resume(false, false, SessionOrigin::Local, 0, false, false, false));
+        assert!(!should_clear_stale_empty_resume(false, false, SessionOrigin::Engine, 0, false, false, false));
+        assert!(!should_clear_stale_empty_resume(false, false, SessionOrigin::Local, 1, false, false, false));
+        assert!(!should_clear_stale_empty_resume(false, false, SessionOrigin::Local, 0, true, false, false));
+        assert!(!should_clear_stale_empty_resume(false, false, SessionOrigin::Local, 0, false, true, false));
+        assert!(!should_clear_stale_empty_resume(false, false, SessionOrigin::Local, 0, false, false, true));
+        assert!(!should_clear_stale_empty_resume(false, true, SessionOrigin::Local, 0, false, false, false));
+        assert!(!should_clear_stale_empty_resume(true, false, SessionOrigin::Local, 0, false, false, false));
+
+        // Verify merge_sessions_checked also clears stale empty resume without LocalOnly.
+        let local = vec![LocalSessionEntry {
+            local_key: "pinned-empty".into(),
+            session_id: Some("obsolete-sid".into()),
+            cwd: PathBuf::from(r"D:\ws-empty"),
+            title: Some("Pinned empty".into()),
+            updated_at: None,
+            has_turns: false,
+            is_live: false,
+        }];
+        let merged = merge_sessions_checked(&local, &[], true);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].origin, SessionOrigin::Local);
+        assert_eq!(merged[0].session_id, None);
     }
 }

@@ -1,25 +1,14 @@
 # Interaction design and component rules
 
+[Full inventory](visual-inventory.md) · [Behavior and motion](visual-behavior.md)
+
 [Visual acceptance by delivery and sheet family](design-review.md)
 
 This document specifies target behavior. The Windows client should make three questions easy to answer: what is the task, what actually happened, and what needs my decision?
 
 ## Shared canvas
 
-Use one opaque neutral background for sidebar, chat, inspector and composer, including the title area. This supersedes older inset mockups. Only interactive states, overlays and semantic content need distinct fills. Proposed sRGB values for D06 review follow.
-
-|Token|Dark|Light|
-|---|---|---|
-|Canvas and resting composer|#202020|#FAFAFA|
-|Primary text|#F2F2F2|#202020|
-|Secondary text|#B5B5B5|#595959|
-|Decorative divider|#383838|#E2E2E2|
-|Composer outline|#707070|#888888|
-|Hovered row|#2B2B2B|#EFEFEF|
-|Selected row|#363636|#E6E6E6|
-|Focus ring|#DEDEDE|#343434|
-
-Use a 1 px divider, whitespace and type weight for pane hierarchy. Outline the rounded composer at 1 px and show a 2 px keyboard focus ring. Never pulse the activity icon. In high contrast use system colors. Sample flat interiors in both themes at 100% and 150% scaling and require identical resting fills. Test text contrast at 4.5:1 and essential control boundaries at 3:1. Keep status meaning available without color.
+Use the [three surface roles and continuous corners](visual-behavior.md) in both themes. Keep navigation on the frame, conversation and inspector on one inset, and the composer and active controls on the raised layer. System colors take precedence in high contrast.
 
 ## One workspace, three regions
 
@@ -31,13 +20,7 @@ Use a 1 px divider, whitespace and type weight for pane hierarchy. Outline the r
 
 ### Visual tokens to test
 
-Proposed values in logical pixels. Verify contrast, font scaling and Windows high contrast before adoption. Use semantic token names across GPUI views.
-
-|Role|Dark|Light|
-|---|---|---|
-|Link / success / error|#ACCFFF / #89D6AA / #FFA79D|#165CA1 / #176639 / #A12D21|
-
-Start with 4, 8, 12, 16, 24 and 32 spacing. Use 14/20 for controls, 16/25 for answers and 13/20 monospace. Aim for a 760 px reading column. Use 18 px glyphs in 36 px targets, 10 px row corners, 14 px cards and a 22 px composer. Reserve circles for the single primary action or avatar. Avoid glass, glowing borders, pulsing dots and redundant nested cards. Name every control independently of its glyph. Pair status color with text.
+See [visual behavior](visual-behavior.md) for authoritative sizing, colors and motion. Keep 1 px decorative dividers and a 2 px focus outline.
 
 ## One representative turn
 
@@ -51,7 +34,7 @@ Start with 4, 8, 12, 16, 24 and 32 spacing. Use 14/20 for controls, 16/25 for an
 |Settled|Short receipt above answer, files, checks, source links and preview|Keep pinned or failed steps open. Reopening the receipt restores the same event list. Copy preserves source.|
 |Interrupted|Last confirmed step, pending effects and recovery action|Keep partial output. Distinguish a cancelled request from a confirmed rollback.|
 
-Use [Arc AI Chat](https://uiarc.dev/components/blocks/ai-chat#motion) and [Agent Run](https://uiarc.dev/components/blocks/agent-run#motion) as motion references. At normal speed group three or four words per 34 ms, fade only new groups over 150 ms, and crossfade a changed verb over 100 ms out and 160 ms in. Use grapheme boundaries for scripts without whitespace. Never animate the entire transcript. Coalesce bursts above a proposed 250 ms display lag. Flush on settlement or reduced motion. Delay no decision behind presentation. Measure elapsed time independently from input frequency.
+Use [Arc AI Chat](https://uiarc.dev/components/blocks/ai-chat#motion) and [Agent Run](https://uiarc.dev/components/blocks/agent-run#motion) as motion references. Batch up to 50 ms, fade fresh text over 90 ms and crossfade the activity verb over 120 ms. Use grapheme boundaries for scripts without whitespace. Never animate the entire transcript. Coalesce bursts above a proposed 250 ms display lag. Flush on settlement or reduced motion. Delay no decision behind presentation. Measure elapsed time independently from input frequency.
 
 Keep the scroll anchor when the user reads earlier output. Use a visible jump-to-latest action. Preserve selected text while new events arrive. Recompute visible blocks and the unfinished tail only. Test a 1,000-turn history, an unfinished code fence, a giant paragraph and a resized table.
 
@@ -86,7 +69,7 @@ These follow-ups come from a 1.3.8 walkthrough. The numbers are planning slots. 
 |#31|Use one run state keyed by session, generation and turn. Reject late events after switching projects. Derive phase and elapsed time once.|
 |#32|Normalize provider events before presentation. Replay twice without duplicate status, opaque text, repeated effects or draft loss.|
 |#33|Distinguish queued, delivered, rejected, paused and stopped. Confirm cancellation, preserve partial work and report known changes or uncertainty.|
-|#34|Use one neutral canvas across navigation, conversation, inspector and composer. Centralize type, geometry, focus and motion. Capture both themes and high contrast.|
+|#34|Implement neutral frame, inset work surface and raised controls with continuous corners. Centralize type, geometry, focus and motion. Capture both themes and high contrast.|
 |#35|Share rounded icon buttons, disclosure and row states. Test hover, keyboard focus and contrast without permanent panel tint.|
 |#36|Align folder, project and conversation labels by depth. Reveal actions on hover or focus and keep selection stable during refresh.|
 |#37|Separate navigation with a hairline and spacing. Preserve native hit targets, focus and panel widths across DPI changes.|
@@ -96,7 +79,7 @@ These follow-ups come from a 1.3.8 walkthrough. The numbers are planning slots. 
 |#41|Preview typed attachments with removal and retry. Show outgoing context and omissions before send. Reject late thumbnails.|
 |#42|Use dedicated settings, diagnostics and short onboarding. Restore drafts on return. Keep the idle mark stationary and end launch motion at readiness.|
 |#43|Animate only new Markdown. Preserve code, selection and scroll anchors during bursts. Keep the latest control clear of the last line.|
-|#44|One contextual activity row with an event icon and one timer. Remove pulsing dots and duplicate composer status. Group tools by ID and show honest waits or failures.|
+|#44|One expandable activity row with stacked tool icons, short action and one timer. Remove pulsing dots and duplicate composer status. Group tools by ID and show honest waits or failures.|
 |#45|Collapse completed commands, retain pinned rows and expose bounded stdout, stderr, exit status and truncation on demand.|
 |#46|Bind decisions to the exact operation and revision. Reject stale or pasted decisions. Distinguish denial from interruption.|
 |#47|Open the selected file and hunk first. Keep skipped-file details collapsed. Invalidate review when bytes change.|

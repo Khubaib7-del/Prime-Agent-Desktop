@@ -9,8 +9,8 @@ use std::{
 
 use pad_core::{
     acp::{
-        AcpEvent, ClientOptions, ReconnectPolicy, SessionHandle, StopReason, ToolContent,
-        coalesce_events,
+        AcpEnvelope, AcpEvent, ClientOptions, EventOrigin, ReconnectPolicy, SessionHandle,
+        StopReason, ToolContent, coalesce_events,
     },
     session_merge::{LocalSessionEntry, SessionOrigin, merge_sessions},
 };
@@ -75,6 +75,7 @@ fn test_options(script_spec: String, state_file: Option<PathBuf>, reconnect: Rec
         executable_override: Some(fake_engine_exe()),
         child_env_overrides: env_overrides,
         mcp_servers: Vec::new(),
+        local_session_key: String::new(),
     }
 }
 
@@ -94,18 +95,18 @@ fn init_line() -> serde_json::Value {
     })
 }
 
-fn recv_until(
-    rx: &async_channel::Receiver<AcpEvent>,
+fn recv_envelopes_until(
+    rx: &async_channel::Receiver<AcpEnvelope>,
     timeout: Duration,
-    mut pred: impl FnMut(&AcpEvent) -> bool,
-) -> Vec<AcpEvent> {
+    mut pred: impl FnMut(&AcpEnvelope) -> bool,
+) -> Vec<AcpEnvelope> {
     let deadline = Instant::now() + timeout;
     let mut seen = Vec::new();
     while Instant::now() < deadline {
         match rx.try_recv() {
-            Ok(ev) => {
-                let done = pred(&ev);
-                seen.push(ev);
+            Ok(env) => {
+                let done = pred(&env);
+                seen.push(env);
                 if done {
                     return seen;
                 }
@@ -113,7 +114,18 @@ fn recv_until(
             Err(_) => std::thread::sleep(Duration::from_millis(10)),
         }
     }
-    panic!("timed out waiting for expected ACP event; saw: {seen:#?}");
+    panic!("timed out waiting for expected ACP envelope; saw: {seen:#?}");
+}
+
+fn recv_until(
+    rx: &async_channel::Receiver<AcpEnvelope>,
+    timeout: Duration,
+    mut pred: impl FnMut(&AcpEvent) -> bool,
+) -> Vec<AcpEvent> {
+    recv_envelopes_until(rx, timeout, |env| pred(&env.event))
+        .into_iter()
+        .map(|env| env.event)
+        .collect()
 }
 
 #[test]
@@ -174,11 +186,26 @@ fn load_replays_without_live_state() {
         opts,
     )
     .unwrap();
-    let events = recv_until(&rx, Duration::from_secs(5), |e| matches!(e, AcpEvent::ReplayDone));
-    assert!(events.iter().any(|e| matches!(e, AcpEvent::UserChunk { text, .. } if text == "Q1")));
+    let envelopes =
+        recv_envelopes_until(&rx, Duration::from_secs(5), |e| matches!(e.event, AcpEvent::ReplayDone));
+    let started_pos = envelopes
+        .iter()
+        .position(|e| matches!(&e.event, AcpEvent::ReplayStarted { session_id } if session_id == "acp-load-1"))
+        .expect("ReplayStarted must precede replayed chunks");
+    let first_chunk_pos = envelopes
+        .iter()
+        .position(|e| matches!(&e.event, AcpEvent::UserChunk { text, .. } if text == "Q1"))
+        .expect("UserChunk Q1");
+    let ready_pos = envelopes
+        .iter()
+        .position(|e| matches!(e.event, AcpEvent::SessionReady { replaying: true, .. }))
+        .expect("SessionReady");
+    assert!(started_pos < first_chunk_pos && first_chunk_pos < ready_pos);
+    assert!(envelopes.iter().all(|e| matches!(e.meta.origin, EventOrigin::Live | EventOrigin::HistoryReplay)));
+    assert!(envelopes[started_pos..].iter().all(|e| e.meta.origin == EventOrigin::HistoryReplay));
+    let events: Vec<AcpEvent> = envelopes.into_iter().map(|e| e.event).collect();
     assert!(events.iter().any(|e| matches!(e, AcpEvent::Tool(t) if t.status.as_deref() == Some("completed"))));
     assert!(events.iter().any(|e| matches!(e, AcpEvent::Text { text, .. } if text == "A1")));
-    assert!(events.iter().any(|e| matches!(e, AcpEvent::SessionReady { replaying: true, .. })));
     handle.close_and_wait();
     let _ = fs::remove_dir_all(&dir);
 }
@@ -204,7 +231,8 @@ fn list_merges_local_and_engine() {
     let (tx, reply_rx) = mpsc::channel();
     assert!(handle.list_sessions(dir.clone(), tx));
     let engine = reply_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
-    assert_eq!(engine.len(), 2);
+    assert!(engine.complete);
+    assert_eq!(engine.entries.len(), 2);
 
     let local = vec![
         LocalSessionEntry {
@@ -213,6 +241,8 @@ fn list_merges_local_and_engine() {
             cwd: dir.clone(),
             title: Some("Shared".into()),
             updated_at: Some(10),
+            has_turns: true,
+            is_live: false,
         },
         LocalSessionEntry {
             local_key: "loc-2".into(),
@@ -220,14 +250,44 @@ fn list_merges_local_and_engine() {
             cwd: dir.clone(),
             title: Some("Missing".into()),
             updated_at: Some(5),
+            has_turns: true,
+            is_live: false,
         },
     ];
-    let merged = merge_sessions(&local, &engine);
+    let merged = merge_sessions(&local, &engine.entries);
     assert_eq!(merged.len(), 3);
     assert_eq!(merged[0].origin, SessionOrigin::Both);
     assert_eq!(merged[1].origin, SessionOrigin::LocalOnly);
     assert_eq!(merged[2].origin, SessionOrigin::Engine);
     assert_eq!(merged[2].session_id.as_deref(), Some("acp-eng"));
+
+    handle.close_and_wait();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn list_sessions_detects_cursor_cycle_and_marks_incomplete() {
+    let dir = scratch("list_cycle");
+    let script = write_script(
+        &dir,
+        "script",
+        &[
+            init_line(),
+            json!({"expect": {"method": "session/new"}, "reply": {"sessionId": "acp-1", "configOptions": []}}),
+            json!({"expect": {"method": "session/list", "cursor": null}, "reply": {"sessions": [{"sessionId": "acp-a"}], "nextCursor": "loop"}}),
+            json!({"expect": {"method": "session/list", "cursor": "loop"}, "reply": {"sessions": [{"sessionId": "acp-b"}], "nextCursor": "loop"}}),
+            json!({"expect": {"method": "session/close"}, "reply": {}}),
+        ],
+    );
+    let opts = test_options(script.display().to_string(), None, ReconnectPolicy::none());
+    let (handle, rx) = SessionHandle::start_with_options(dir.clone(), None, Vec::new(), opts).unwrap();
+    recv_until(&rx, Duration::from_secs(5), |e| matches!(e, AcpEvent::SessionReady { .. }));
+
+    let (tx, reply_rx) = mpsc::channel();
+    assert!(handle.list_sessions(dir.clone(), tx));
+    let res = reply_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    assert!(!res.complete, "repeated cursor must return incomplete list");
+    assert_eq!(res.entries.len(), 2);
 
     handle.close_and_wait();
     let _ = fs::remove_dir_all(&dir);
@@ -446,14 +506,19 @@ fn reconnect_recovers_mid_turn_without_terminating() {
     recv_until(&rx, Duration::from_secs(5), |e| matches!(e, AcpEvent::SessionReady { .. }));
     assert!(handle.prompt(vec![json!({"type": "text", "text": "Go"})]));
 
-    let events = recv_until(&rx, Duration::from_secs(5), |e| {
-        matches!(e, AcpEvent::TurnEnded { stop_reason: StopReason::EndTurn })
+    let envelopes = recv_envelopes_until(&rx, Duration::from_secs(5), |e| {
+        matches!(e.event, AcpEvent::TurnEnded { stop_reason: StopReason::EndTurn })
     });
-    assert!(events.iter().any(|e| matches!(e, AcpEvent::Reconnecting { attempt: 1, max_attempts: 2, .. })));
-    assert!(events.iter().any(|e| matches!(e, AcpEvent::Reconnected)));
-    assert!(!events.iter().any(|e| matches!(e, AcpEvent::Disconnected { .. })));
+    assert!(envelopes.iter().any(|e| matches!(e.event, AcpEvent::Reconnecting { attempt: 1, max_attempts: 2, .. })));
+    assert!(envelopes.iter().any(|e| matches!(e.event, AcpEvent::Reconnected)));
+    assert!(!envelopes.iter().any(|e| matches!(e.event, AcpEvent::Disconnected { .. })));
+    let accepted_count = envelopes.iter().filter(|e| matches!(e.event, AcpEvent::PromptAccepted)).count();
+    assert_eq!(accepted_count, 1, "reconnect must not emit duplicate PromptAccepted");
+    let reconnected = envelopes.iter().find(|e| matches!(e.event, AcpEvent::Reconnected)).unwrap();
+    assert!(reconnected.meta.connection_gen >= 2);
+    assert_eq!(reconnected.meta.origin, EventOrigin::Reconnect);
 
-    let combined: String = events.iter().filter_map(|e| match e {
+    let combined: String = envelopes.iter().filter_map(|e| match &e.event {
         AcpEvent::Text { text, .. } => Some(text.as_str()),
         _ => None,
     }).collect();
@@ -564,6 +629,53 @@ fn turn_changes_include_python_cell_edits() {
     let undo = store.restore(&after.id, &before.id, None, "acp-py", 0).unwrap();
     assert!(matches!(undo, UndoResult::Applied { .. }));
     assert_eq!(fs::read(ws.join("data.csv")).unwrap(), b"id,val\r\n1,10\r\n");
+
+    handle.close_and_wait();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cancel_attempt_then_retry_isolates_attempt_ids() {
+    let dir = scratch("cancel_retry_attempts");
+    let script = write_script(
+        &dir,
+        "script",
+        &[
+            init_line(),
+            json!({"expect": {"method": "session/new"}, "reply": {"sessionId": "acp-retry", "configOptions": []}}),
+            json!({"expect": {"method": "session/prompt"}, "hold": true}),
+            json!({"notify": {"method": "session/update", "params": {"sessionId": "acp-retry", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Partial 1"}}}}}),
+            json!({"expect": {"method": "session/cancel"}}),
+            json!({"release": {"stopReason": "cancelled"}}),
+            json!({"expect": {"method": "session/prompt"}, "hold": true}),
+            json!({"notify": {"method": "session/update", "params": {"sessionId": "acp-retry", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Fresh 2"}}}}}),
+            json!({"release": {"stopReason": "end_turn"}}),
+            json!({"expect": {"method": "session/close"}, "reply": {}}),
+        ],
+    );
+    let mut opts = test_options(script.display().to_string(), None, ReconnectPolicy::none());
+    opts.local_session_key = "local-retry".into();
+    let (handle, rx) = SessionHandle::start_with_options(dir.clone(), None, Vec::new(), opts).unwrap();
+    recv_until(&rx, Duration::from_secs(5), |e| matches!(e, AcpEvent::SessionReady { .. }));
+
+    assert!(handle.prompt_attempt(101, vec![json!({"type": "text", "text": "First"})]));
+    let part1 = recv_envelopes_until(&rx, Duration::from_secs(5), |e| {
+        matches!(&e.event, AcpEvent::Text { text, .. } if text == "Partial 1")
+    });
+    assert!(part1.iter().any(|e| matches!(e.event, AcpEvent::Text { .. }) && e.meta.attempt_id == Some(101)));
+    assert!(handle.cancel());
+    let stop1 = recv_envelopes_until(&rx, Duration::from_secs(5), |e| {
+        matches!(e.event, AcpEvent::TurnEnded { stop_reason: StopReason::Cancelled })
+    });
+    assert_eq!(stop1.last().unwrap().meta.attempt_id, Some(101));
+
+    assert!(handle.prompt_attempt(202, vec![json!({"type": "text", "text": "Second"})]));
+    let done2 = recv_envelopes_until(&rx, Duration::from_secs(5), |e| {
+        matches!(e.event, AcpEvent::TurnEnded { stop_reason: StopReason::EndTurn })
+    });
+    assert!(done2.iter().any(|e| matches!(&e.event, AcpEvent::Text { text, .. } if text == "Fresh 2") && e.meta.attempt_id == Some(202)));
+    assert_eq!(done2.last().unwrap().meta.attempt_id, Some(202));
+    assert!(done2.iter().all(|e| e.meta.local_session_key == "local-retry"));
 
     handle.close_and_wait();
     let _ = fs::remove_dir_all(&dir);

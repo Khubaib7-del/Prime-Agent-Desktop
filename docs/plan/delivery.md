@@ -2,7 +2,7 @@
 
 [Visual acceptance by delivery and sheet family](design-review.md)
 
-The 1.3.8 baseline includes D01 and D02. See the [numbered interaction checks](interaction.md#desktop-acceptance-by-proposed-pr). IDs identify reviewable changes, not GitHub PR numbers or shipped features. Verify the current branch before assigning work. The shortest useful release proves that someone can leave a task, return to the same conversation, understand an interruption and verify a real change.
+The 1.3.10 baseline includes D01, D02, D03a, and D03b. D04a (proposed PR #31) is in review on `fix/replay-identity`. See the [numbered interaction checks](interaction.md#desktop-acceptance-by-proposed-pr). IDs identify reviewable changes, not GitHub PR numbers or shipped features. Verify the current branch before assigning work. The shortest useful release proves that someone can leave a task, return to the same conversation, understand an interruption and verify a real change.
 
 ## Starting points
 
@@ -31,8 +31,8 @@ Each entry below is a candidate PR. Take one numbered item at a time. Estimates 
 
 1. **D01 Scroll ownership.** Reconcile deferred measurement after list callbacks. Prove 71/72/73 px boundaries, rapid switching and release of old views.
 2. **D02 Selection.** Restore an eligible stable key. Explicit New wins. Handle missing, archived and corrupt records with a visible fallback. Preserve replay mode.
-3. **D03 Drafts and display safety.** Apply the [D03a contract](pr-plan.md#next-implementation-contract) before viewport restoration. Persist caret, draft revision, pane and turn-relative anchor with atomic saves. Kill during typing and race two windows.
-4. **D04 Event identity.** Bind local and remote IDs, replay generation and terminal status. Inject duplicates, delayed tools and reconnect.
+3. **D03 Drafts and display safety (merged in #29 and #30).** Persisted caret, draft revision, pane, thought filtering and turn-relative viewport anchor with atomic saves and instant composer clearing.
+4. **D04a Event identity (in review on `fix/replay-identity`).** Bound local and remote IDs, connection generation, monotonic sequence, attempt ID, and event origin in `AcpEnvelope`; single authoritative `RunState` owner for phase, elapsed time, cancellation and terminal state; separate replay/reconnect/live paths; plus post-release corrections for stale empty pinned session retirement, false `LocalOnly` read-only lockouts and updater diagnostics. Full history reconciliation and replay-twice equivalence stay in D04b.
 5. **D05 Control receipts.** Queue, steering, pause and cancellation acknowledge independently. Reject stale delivery after navigation.
 
 ## 2 • Native shell and input
