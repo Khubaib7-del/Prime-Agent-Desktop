@@ -26,12 +26,13 @@ use crate::{
     },
     config::ConfigOption,
     context_info,
+    draft_store::canonical_workspace_key,
     secret::Secret,
     session_merge::EngineSessionEntry,
 };
 
 use super::{
-    events::{AcpEvent, AgentCaps, StopReason},
+    events::{AcpEnvelope, AcpEvent, AgentCaps, EventMeta, EventOrigin, StopReason},
     wire,
 };
 
@@ -94,6 +95,8 @@ pub struct ClientOptions {
     /// First-party HTTP MCP servers to register on `session/new` & `session/load` when
     /// `caps.mcp_http` is true.
     pub mcp_servers: Vec<wire::McpServerSpec>,
+    /// Local conversation key stamped into every emitted [`AcpEnvelope`].
+    pub local_session_key: String,
 }
 
 impl Default for ClientOptions {
@@ -107,13 +110,19 @@ impl Default for ClientOptions {
             executable_override: None,
             child_env_overrides: Vec::new(),
             mcp_servers: Vec::new(),
+            local_session_key: String::new(),
         }
     }
 }
 
+static FALLBACK_ATTEMPT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 #[derive(Debug)]
 enum Command {
-    Prompt(Vec<Value>),
+    Prompt {
+        attempt_id: u64,
+        content: Vec<Value>,
+    },
     Steer {
         message_id: String,
         text: String,
@@ -149,7 +158,7 @@ impl SessionHandle {
         cwd: PathBuf,
         resume: Option<String>,
         env: Vec<(&'static str, Secret)>,
-    ) -> io::Result<(Self, Receiver<AcpEvent>)> {
+    ) -> io::Result<(Self, Receiver<AcpEnvelope>)> {
         Self::start_with_options(cwd, resume, env, ClientOptions::default())
     }
 
@@ -158,7 +167,7 @@ impl SessionHandle {
         resume: Option<String>,
         env: Vec<(&'static str, Secret)>,
         options: ClientOptions,
-    ) -> io::Result<(Self, Receiver<AcpEvent>)> {
+    ) -> io::Result<(Self, Receiver<AcpEnvelope>)> {
         let (tx, inbox) = mpsc::channel();
         let (events, view) = async_channel::unbounded();
         let worker_tx = tx.clone();
@@ -184,7 +193,17 @@ impl SessionHandle {
     }
 
     pub fn prompt(&self, content: Vec<Value>) -> bool {
-        self.tx.send(ClientMsg::Cmd(Command::Prompt(content))).is_ok()
+        let attempt_id = FALLBACK_ATTEMPT_ID.fetch_add(1, Ordering::Relaxed);
+        self.prompt_attempt(attempt_id, content)
+    }
+
+    pub fn prompt_attempt(&self, attempt_id: u64, content: Vec<Value>) -> bool {
+        self.tx
+            .send(ClientMsg::Cmd(Command::Prompt {
+                attempt_id,
+                content,
+            }))
+            .is_ok()
     }
 
     pub fn steer(&self, message_id: String, text: String) -> bool {
@@ -290,11 +309,14 @@ struct ActiveChild {
 
 struct PersistentState {
     cwd: PathBuf,
+    workspace_key: String,
+    local_session_key: String,
     resume: Option<String>,
     session_id: Option<String>,
     caps: AgentCaps,
-    queued_prompt: Option<Vec<Value>>,
-    in_flight_prompt: Option<Vec<Value>>,
+    queued_prompt: Option<(u64, Vec<Value>)>,
+    in_flight_prompt: Option<(u64, Vec<Value>)>,
+    prompt_accepted_for_attempt: Option<u64>,
     pending_configs: Vec<(String, String)>,
     queued_configs: HashMap<String, String>,
     current_configs: HashMap<String, String>,
@@ -303,20 +325,50 @@ struct PersistentState {
 }
 
 impl PersistentState {
-    fn new(cwd: PathBuf, resume: Option<String>) -> Self {
+    fn new(cwd: PathBuf, local_session_key: String, resume: Option<String>) -> Self {
+        let workspace_key = canonical_workspace_key(&cwd);
         Self {
             cwd,
+            workspace_key,
+            local_session_key,
             resume,
             session_id: None,
             caps: AgentCaps::default(),
             queued_prompt: None,
             in_flight_prompt: None,
+            prompt_accepted_for_attempt: None,
             pending_configs: Vec::new(),
             queued_configs: HashMap::new(),
             current_configs: HashMap::new(),
             pending_lists: Vec::new(),
             open_tools: OpenToolTracker::default(),
         }
+    }
+}
+
+fn stamp_envelope(
+    state: &PersistentState,
+    conn_seq: u64,
+    seq: &mut u64,
+    origin: EventOrigin,
+    remote_session_id: Option<String>,
+    attempt_id: Option<u64>,
+    request_id: Option<u64>,
+    event: AcpEvent,
+) -> AcpEnvelope {
+    *seq = seq.saturating_add(1);
+    AcpEnvelope {
+        meta: EventMeta {
+            workspace_key: state.workspace_key.clone(),
+            local_session_key: state.local_session_key.clone(),
+            connection_gen: conn_seq,
+            seq: *seq,
+            remote_session_id,
+            attempt_id,
+            request_id,
+            origin,
+        },
+        event,
     }
 }
 
@@ -451,36 +503,74 @@ fn run_session(
     options: ClientOptions,
     tx: StdSender<ClientMsg>,
     inbox: StdReceiver<ClientMsg>,
-    events: async_channel::Sender<AcpEvent>,
+    events: async_channel::Sender<AcpEnvelope>,
     embeds: Arc<AtomicBool>,
 ) {
-    let emit = |event: AcpEvent| events.send_blocking(event).is_ok();
-    let mut state = PersistentState::new(cwd, resume);
+    let mut state = PersistentState::new(cwd, options.local_session_key.clone(), resume);
     let mut conn_seq: u64 = 0;
     let mut attempt: u32 = 0;
     let max_attempts = options.reconnect.max_attempts();
 
     loop {
         conn_seq += 1;
+        let mut seq: u64 = 0;
         let is_reconnect = attempt > 0;
         let child = match spawn_child(conn_seq, &state.cwd, &env, &options, &tx) {
             Ok(child) => child,
             Err((recoverable, reason)) => {
                 if !recoverable || attempt >= max_attempts {
-                    fail_terminal(&mut state, reason, None, &emit);
+                    let emit = |state: &PersistentState, seq: &mut u64, origin, aid, ev| {
+                        events
+                            .send_blocking(stamp_envelope(
+                                state,
+                                conn_seq,
+                                seq,
+                                origin,
+                                state.session_id.clone(),
+                                aid,
+                                None,
+                                ev,
+                            ))
+                            .is_ok()
+                    };
+                    fail_terminal(&mut state, &mut seq, reason, None, &emit);
                     break;
                 }
                 attempt += 1;
                 let backoff_ms = options.reconnect.backoffs_ms[(attempt - 1) as usize];
-                if !emit(AcpEvent::Reconnecting {
-                    attempt,
-                    max_attempts,
-                    retry_in_ms: backoff_ms,
-                    reason,
-                }) {
+                let env_ev = stamp_envelope(
+                    &state,
+                    conn_seq,
+                    &mut seq,
+                    EventOrigin::Reconnect,
+                    state.session_id.clone(),
+                    state.in_flight_prompt.as_ref().map(|(a, _)| *a),
+                    None,
+                    AcpEvent::Reconnecting {
+                        attempt,
+                        max_attempts,
+                        retry_in_ms: backoff_ms,
+                        reason,
+                    },
+                );
+                if events.send_blocking(env_ev).is_err() {
                     break;
                 }
-                match wait_backoff(backoff_ms, &inbox, &mut state, &emit) {
+                let emit = |state: &PersistentState, seq: &mut u64, origin, aid, ev| {
+                    events
+                        .send_blocking(stamp_envelope(
+                            state,
+                            conn_seq,
+                            seq,
+                            origin,
+                            state.session_id.clone(),
+                            aid,
+                            None,
+                            ev,
+                        ))
+                        .is_ok()
+                };
+                match wait_backoff(backoff_ms, &inbox, &mut state, &mut seq, &emit) {
                     BackoffOutcome::Retry => continue,
                     BackoffOutcome::Close => break,
                 }
@@ -493,6 +583,7 @@ fn run_session(
             &options,
             &inbox,
             &mut state,
+            &mut seq,
             &events,
             &embeds,
             &mut attempt,
@@ -504,28 +595,58 @@ fn run_session(
                 message,
                 stderr_tail,
             } => {
-                fail_terminal(&mut state, message, stderr_tail, &emit);
+                let emit = |state: &PersistentState, seq: &mut u64, origin, aid, ev| {
+                    events
+                        .send_blocking(stamp_envelope(
+                            state,
+                            conn_seq,
+                            seq,
+                            origin,
+                            state.session_id.clone(),
+                            aid,
+                            None,
+                            ev,
+                        ))
+                        .is_ok()
+                };
+                fail_terminal(&mut state, &mut seq, message, stderr_tail, &emit);
                 break;
             }
             ConnectionExit::Recoverable {
                 reason,
                 stderr_tail,
             } => {
+                let emit = |state: &PersistentState, seq: &mut u64, origin, aid, ev| {
+                    events
+                        .send_blocking(stamp_envelope(
+                            state,
+                            conn_seq,
+                            seq,
+                            origin,
+                            state.session_id.clone(),
+                            aid,
+                            None,
+                            ev,
+                        ))
+                        .is_ok()
+                };
                 if attempt >= max_attempts {
-                    fail_terminal(&mut state, reason, stderr_tail, &emit);
+                    fail_terminal(&mut state, &mut seq, reason, stderr_tail, &emit);
                     break;
                 }
                 attempt += 1;
                 let backoff_ms = options.reconnect.backoffs_ms[(attempt - 1) as usize];
-                if !emit(AcpEvent::Reconnecting {
+                let ev = AcpEvent::Reconnecting {
                     attempt,
                     max_attempts,
                     retry_in_ms: backoff_ms,
                     reason,
-                }) {
+                };
+                let aid = state.in_flight_prompt.as_ref().map(|(a, _)| *a);
+                if !emit(&state, &mut seq, EventOrigin::Reconnect, aid, ev) {
                     break;
                 }
-                match wait_backoff(backoff_ms, &inbox, &mut state, &emit) {
+                match wait_backoff(backoff_ms, &inbox, &mut state, &mut seq, &emit) {
                     BackoffOutcome::Retry => continue,
                     BackoffOutcome::Close => break,
                 }
@@ -545,7 +666,8 @@ fn wait_backoff(
     backoff_ms: u64,
     inbox: &StdReceiver<ClientMsg>,
     state: &mut PersistentState,
-    emit: &impl Fn(AcpEvent) -> bool,
+    seq: &mut u64,
+    emit: &impl Fn(&PersistentState, &mut u64, EventOrigin, Option<u64>, AcpEvent) -> bool,
 ) -> BackoffOutcome {
     let deadline = Instant::now() + Duration::from_millis(backoff_ms);
     loop {
@@ -559,22 +681,41 @@ fn wait_backoff(
             }
             Ok(ClientMsg::Cmd(Command::ReconnectNow)) => return BackoffOutcome::Retry,
             Ok(ClientMsg::Cmd(Command::Cancel)) => {
-                state.queued_prompt = None;
-                if state.in_flight_prompt.take().is_some() {
+                let queued = state.queued_prompt.take();
+                if let Some((aid, _)) = state.in_flight_prompt.take().or(queued) {
                     for orphan in state.open_tools.drain_orphans(
                         "cancelled",
                         "Cancelled while reconnecting to Prime Agent.",
                     ) {
-                        let _ = emit(AcpEvent::Tool(orphan.into()));
+                        let _ = emit(state, seq, EventOrigin::Live, Some(aid), AcpEvent::Tool(orphan.into()));
                     }
-                    let _ = emit(AcpEvent::TurnEnded {
-                        stop_reason: StopReason::Cancelled,
-                    });
+                    let _ = emit(
+                        state,
+                        seq,
+                        EventOrigin::Live,
+                        Some(aid),
+                        AcpEvent::TurnEnded {
+                            stop_reason: StopReason::Cancelled,
+                        },
+                    );
                 }
             }
-            Ok(ClientMsg::Cmd(Command::Prompt(content))) => {
+            Ok(ClientMsg::Cmd(Command::Prompt {
+                attempt_id,
+                content,
+            })) => {
                 if state.in_flight_prompt.is_none() && state.queued_prompt.is_none() {
-                    state.queued_prompt = Some(content);
+                    state.queued_prompt = Some((attempt_id, content));
+                } else {
+                    let _ = emit(
+                        state,
+                        seq,
+                        EventOrigin::Live,
+                        Some(attempt_id),
+                        AcpEvent::TurnFailed {
+                            message: "Another turn is already active.".into(),
+                        },
+                    );
                 }
             }
             Ok(ClientMsg::Cmd(Command::SetConfig(cid, val))) => {
@@ -584,10 +725,16 @@ fn wait_backoff(
                 state.pending_lists.push((cwd, reply));
             }
             Ok(ClientMsg::Cmd(Command::Steer { message_id, .. })) => {
-                let _ = emit(AcpEvent::SteerRejected {
-                    message_id,
-                    reason: "Reconnecting to Prime Agent.".into(),
-                });
+                let _ = emit(
+                    state,
+                    seq,
+                    EventOrigin::Live,
+                    state.in_flight_prompt.as_ref().map(|(a, _)| *a),
+                    AcpEvent::SteerRejected {
+                        message_id,
+                        reason: "Reconnecting to Prime Agent.".into(),
+                    },
+                );
             }
             Ok(ClientMsg::Cmd(Command::Permission(..)))
             | Ok(ClientMsg::Cmd(Command::Pause))
@@ -601,25 +748,43 @@ fn wait_backoff(
 
 fn fail_terminal(
     state: &mut PersistentState,
+    seq: &mut u64,
     message: String,
     stderr_tail: Option<String>,
-    emit: &impl Fn(AcpEvent) -> bool,
+    emit: &impl Fn(&PersistentState, &mut u64, EventOrigin, Option<u64>, AcpEvent) -> bool,
 ) {
     if let Some(tail) = &stderr_tail {
         crate::crash::append(&format!("{message}\n{tail}"));
     }
-    if state.in_flight_prompt.take().is_some() {
+    let active_aid = state
+        .in_flight_prompt
+        .take()
+        .or_else(|| state.queued_prompt.take())
+        .map(|(a, _)| a);
+    if let Some(aid) = active_aid {
         for orphan in state.open_tools.drain_orphans("failed", &message) {
-            let _ = emit(AcpEvent::Tool(orphan.into()));
+            let _ = emit(
+                state,
+                seq,
+                EventOrigin::Live,
+                Some(aid),
+                AcpEvent::Tool(orphan.into()),
+            );
         }
     }
     for (_, reply) in state.pending_lists.drain(..) {
         let _ = reply.send(Err(message.clone()));
     }
-    let _ = emit(AcpEvent::Disconnected {
-        message,
-        stderr_tail,
-    });
+    let _ = emit(
+        state,
+        seq,
+        EventOrigin::Live,
+        active_aid,
+        AcpEvent::Disconnected {
+            message,
+            stderr_tail,
+        },
+    );
 }
 
 fn upsert_pending_config(list: &mut Vec<(String, String)>, cid: String, val: String) {
@@ -637,13 +802,30 @@ fn run_connection(
     options: &ClientOptions,
     inbox: &StdReceiver<ClientMsg>,
     state: &mut PersistentState,
-    events: &async_channel::Sender<AcpEvent>,
+    seq: &mut u64,
+    events: &async_channel::Sender<AcpEnvelope>,
     embeds: &AtomicBool,
     attempt: &mut u32,
 ) -> ConnectionExit {
-    let emit = |event: AcpEvent| {
+    let conn_seq = child.conn_seq;
+    let emit = |state: &PersistentState,
+                seq: &mut u64,
+                origin: EventOrigin,
+                remote_sid: Option<String>,
+                attempt_id: Option<u64>,
+                request_id: Option<u64>,
+                event: AcpEvent| {
         events
-            .send_blocking(event)
+            .send_blocking(stamp_envelope(
+                state,
+                conn_seq,
+                seq,
+                origin,
+                remote_sid,
+                attempt_id,
+                request_id,
+                event,
+            ))
             .map_err(|_| ConnectionExit::ClosedByUser)
     };
 
@@ -658,8 +840,10 @@ fn run_connection(
     let mut session_established = false;
     let mut loading_new_open = false;
     let mut loading_reconnect = false;
+    let mut active_load_req_id: Option<u64> = None;
     let mut permissions: Vec<Value> = Vec::new();
     let mut active_prompt_id: Option<u64> = None;
+    let mut active_attempt_id: Option<u64> = None;
 
     let init_id = alloc_id();
     if let Err(err) = send(&mut child.input, &wire::initialize_request(init_id)) {
@@ -704,24 +888,50 @@ fn run_connection(
                                 for p in permissions.drain(..) {
                                     let _ = send(&mut child.input, &wire::permission_response(&p, None));
                                 }
-                                active_prompt_id = None;
+                                let aid = active_attempt_id.take();
+                                let req_id = active_prompt_id.take();
                                 state.in_flight_prompt = None;
+                                state.prompt_accepted_for_attempt = None;
                                 for orphan in state.open_tools.drain_orphans("cancelled", &reason) {
-                                    if let Err(exit) = emit(AcpEvent::Tool(orphan.into())) {
+                                    if let Err(exit) = emit(
+                                        state,
+                                        seq,
+                                        EventOrigin::Live,
+                                        state.session_id.clone(),
+                                        aid,
+                                        req_id,
+                                        AcpEvent::Tool(orphan.into()),
+                                    ) {
                                         return exit;
                                     }
                                 }
-                                if let Err(exit) = emit(AcpEvent::TurnEnded {
-                                    stop_reason: StopReason::Cancelled,
-                                }) {
+                                if let Err(exit) = emit(
+                                    state,
+                                    seq,
+                                    EventOrigin::Live,
+                                    state.session_id.clone(),
+                                    aid,
+                                    req_id,
+                                    AcpEvent::TurnEnded {
+                                        stop_reason: StopReason::Cancelled,
+                                    },
+                                ) {
                                     return exit;
                                 }
                             }
                             RequestKind::SetConfig { config_id } => {
-                                if let Err(exit) = emit(AcpEvent::ConfigError {
-                                    config_id,
-                                    message: reason,
-                                }) {
+                                if let Err(exit) = emit(
+                                    state,
+                                    seq,
+                                    EventOrigin::Live,
+                                    state.session_id.clone(),
+                                    None,
+                                    Some(expired_id),
+                                    AcpEvent::ConfigError {
+                                        config_id,
+                                        message: reason,
+                                    },
+                                ) {
                                     return exit;
                                 }
                             }
@@ -729,10 +939,18 @@ fn run_connection(
                                 let _ = reply.send(Err(reason));
                             }
                             RequestKind::Steer { message_id, .. } => {
-                                if let Err(exit) = emit(AcpEvent::SteerRejected {
-                                    message_id,
-                                    reason,
-                                }) {
+                                if let Err(exit) = emit(
+                                    state,
+                                    seq,
+                                    EventOrigin::Live,
+                                    state.session_id.clone(),
+                                    active_attempt_id,
+                                    Some(expired_id),
+                                    AcpEvent::SteerRejected {
+                                        message_id,
+                                        reason,
+                                    },
+                                ) {
                                     return exit;
                                 }
                             }
@@ -780,7 +998,15 @@ fn run_connection(
                                     crate::approval::Approval::from_request(req_id, &frame["params"])
                             {
                                 permissions.push(req_id.clone());
-                                if let Err(exit) = emit(AcpEvent::PermissionRequest(approval)) {
+                                if let Err(exit) = emit(
+                                    state,
+                                    seq,
+                                    EventOrigin::Live,
+                                    state.session_id.clone(),
+                                    active_attempt_id,
+                                    active_prompt_id,
+                                    AcpEvent::PermissionRequest(approval),
+                                ) {
                                     return exit;
                                 }
                             } else {
@@ -818,9 +1044,16 @@ fn run_connection(
                             if (allow_turn_frame || session_scoped)
                                 && !(loading_reconnect && !session_scoped)
                             {
+                                let (origin, ev_attempt, ev_req_id) = if loading_new_open {
+                                    (EventOrigin::HistoryReplay, None, active_load_req_id)
+                                } else if loading_reconnect {
+                                    (EventOrigin::Reconnect, None, active_load_req_id)
+                                } else {
+                                    (EventOrigin::Live, active_attempt_id, active_prompt_id)
+                                };
                                 for event in wire::parse_updates(value) {
                                     match &event {
-                                        AcpEvent::Tool(patch) => {
+                                        AcpEvent::Tool(patch) if !loading_new_open && !loading_reconnect => {
                                             state.open_tools.observe(&crate::agent::ToolPatch {
                                                 id: patch.id.clone(),
                                                 title: patch.title.clone(),
@@ -840,7 +1073,15 @@ fn run_connection(
                                         }
                                         _ => {}
                                     }
-                                    if let Err(exit) = emit(event) {
+                                    if let Err(exit) = emit(
+                                        state,
+                                        seq,
+                                        origin,
+                                        state.session_id.clone(),
+                                        ev_attempt,
+                                        ev_req_id,
+                                        event,
+                                    ) {
                                         return exit;
                                     }
                                 }
@@ -875,10 +1116,18 @@ fn run_connection(
                         state.caps = caps.clone();
                         embeds.store(caps.embedded_context, Ordering::Relaxed);
                         if !is_reconnect
-                            && let Err(exit) = emit(AcpEvent::Connected {
-                                agent: info,
-                                caps: caps.clone(),
-                            })
+                            && let Err(exit) = emit(
+                                state,
+                                seq,
+                                EventOrigin::Live,
+                                state.session_id.clone(),
+                                None,
+                                Some(resp_id),
+                                AcpEvent::Connected {
+                                    agent: info,
+                                    caps: caps.clone(),
+                                },
+                            )
                         {
                             return exit;
                         }
@@ -940,11 +1189,25 @@ fn run_connection(
                                     stderr_tail: None,
                                 };
                             }
+                            active_load_req_id = Some(next_req_id);
                             if is_reconnect {
                                 loading_reconnect = true;
                             } else {
                                 loading_new_open = true;
-                                state.session_id = Some(target_sid);
+                                state.session_id = Some(target_sid.clone());
+                                if let Err(exit) = emit(
+                                    state,
+                                    seq,
+                                    EventOrigin::HistoryReplay,
+                                    Some(target_sid),
+                                    None,
+                                    Some(next_req_id),
+                                    AcpEvent::ReplayStarted {
+                                        session_id: state.session_id.clone().unwrap_or_default(),
+                                    },
+                                ) {
+                                    return exit;
+                                }
                             }
                             pending.insert(
                                 next_req_id,
@@ -999,15 +1262,37 @@ fn run_connection(
                         state.session_id = Some(sid.clone());
                         session_established = true;
                         *attempt = 0;
-                        if let Err(exit) = emit(AcpEvent::SessionReady {
-                            session_id: sid.clone(),
-                            config,
-                            replaying: false,
-                        }) {
+                        let ready_origin = if is_reconnect {
+                            EventOrigin::Reconnect
+                        } else {
+                            EventOrigin::Live
+                        };
+                        if let Err(exit) = emit(
+                            state,
+                            seq,
+                            ready_origin,
+                            Some(sid.clone()),
+                            None,
+                            Some(resp_id),
+                            AcpEvent::SessionReady {
+                                session_id: sid.clone(),
+                                config,
+                                replaying: false,
+                            },
+                        ) {
                             return exit;
                         }
                         if is_reconnect {
-                            if let Err(exit) = emit(AcpEvent::Reconnected) {
+                            let inflight_aid = state.in_flight_prompt.as_ref().map(|(a, _)| *a);
+                            if let Err(exit) = emit(
+                                state,
+                                seq,
+                                EventOrigin::Reconnect,
+                                Some(sid.clone()),
+                                inflight_aid,
+                                Some(resp_id),
+                                AcpEvent::Reconnected,
+                            ) {
                                 return exit;
                             }
                             if let Some(prompt_blocks) = state.in_flight_prompt.take() {
@@ -1020,6 +1305,7 @@ fn run_connection(
                     } => {
                         loading_new_open = false;
                         loading_reconnect = false;
+                        active_load_req_id = None;
                         if let Some(msg) = error {
                             if was_reconnect {
                                 // Daemon restarted and forgot the old session ID: fall back to a
@@ -1064,12 +1350,29 @@ fn run_connection(
                         session_established = true;
                         *attempt = 0;
                         if was_reconnect {
+                            let inflight_aid = state.in_flight_prompt.as_ref().map(|(a, _)| *a);
                             if !config.is_empty()
-                                && let Err(exit) = emit(AcpEvent::Config(config))
+                                && let Err(exit) = emit(
+                                    state,
+                                    seq,
+                                    EventOrigin::Reconnect,
+                                    state.session_id.clone(),
+                                    None,
+                                    Some(resp_id),
+                                    AcpEvent::Config(config),
+                                )
                             {
                                 return exit;
                             }
-                            if let Err(exit) = emit(AcpEvent::Reconnected) {
+                            if let Err(exit) = emit(
+                                state,
+                                seq,
+                                EventOrigin::Reconnect,
+                                state.session_id.clone(),
+                                inflight_aid,
+                                Some(resp_id),
+                                AcpEvent::Reconnected,
+                            ) {
                                 return exit;
                             }
                             if let Some(prompt_blocks) = state.in_flight_prompt.take() {
@@ -1081,14 +1384,30 @@ fn run_connection(
                                 .clone()
                                 .or_else(|| state.resume.clone())
                                 .unwrap_or_default();
-                            if let Err(exit) = emit(AcpEvent::SessionReady {
-                                session_id: sid,
-                                config,
-                                replaying: true,
-                            }) {
+                            if let Err(exit) = emit(
+                                state,
+                                seq,
+                                EventOrigin::HistoryReplay,
+                                Some(sid.clone()),
+                                None,
+                                Some(resp_id),
+                                AcpEvent::SessionReady {
+                                    session_id: sid.clone(),
+                                    config,
+                                    replaying: true,
+                                },
+                            ) {
                                 return exit;
                             }
-                            if let Err(exit) = emit(AcpEvent::ReplayDone) {
+                            if let Err(exit) = emit(
+                                state,
+                                seq,
+                                EventOrigin::HistoryReplay,
+                                Some(sid),
+                                None,
+                                Some(resp_id),
+                                AcpEvent::ReplayDone,
+                            ) {
                                 return exit;
                             }
                         }
@@ -1097,17 +1416,35 @@ fn run_connection(
                         for p in permissions.drain(..) {
                             let _ = send(&mut child.input, &wire::permission_response(&p, None));
                         }
+                        let aid = active_attempt_id.take();
                         active_prompt_id = None;
                         state.in_flight_prompt = None;
+                        state.prompt_accepted_for_attempt = None;
                         if let Some(msg) = error {
                             for orphan in state.open_tools.drain_orphans("failed", msg) {
-                                if let Err(exit) = emit(AcpEvent::Tool(orphan.into())) {
+                                if let Err(exit) = emit(
+                                    state,
+                                    seq,
+                                    EventOrigin::Live,
+                                    state.session_id.clone(),
+                                    aid,
+                                    Some(resp_id),
+                                    AcpEvent::Tool(orphan.into()),
+                                ) {
                                     return exit;
                                 }
                             }
-                            if let Err(exit) = emit(AcpEvent::TurnFailed {
-                                message: msg.to_owned(),
-                            }) {
+                            if let Err(exit) = emit(
+                                state,
+                                seq,
+                                EventOrigin::Live,
+                                state.session_id.clone(),
+                                aid,
+                                Some(resp_id),
+                                AcpEvent::TurnFailed {
+                                    message: msg.to_owned(),
+                                },
+                            ) {
                                 return exit;
                             }
                         } else if let Some(reason) = frame["result"]["stopReason"].as_str() {
@@ -1120,18 +1457,42 @@ fn run_connection(
                             };
                             for orphan in state.open_tools.drain_orphans(orphan_status, orphan_reason)
                             {
-                                if let Err(exit) = emit(AcpEvent::Tool(orphan.into())) {
+                                if let Err(exit) = emit(
+                                    state,
+                                    seq,
+                                    EventOrigin::Live,
+                                    state.session_id.clone(),
+                                    aid,
+                                    Some(resp_id),
+                                    AcpEvent::Tool(orphan.into()),
+                                ) {
                                     return exit;
                                 }
                             }
                             if let Some(usage) = context_info::usage(&frame["result"])
-                                && let Err(exit) = emit(AcpEvent::Usage(usage))
+                                && let Err(exit) = emit(
+                                    state,
+                                    seq,
+                                    EventOrigin::Live,
+                                    state.session_id.clone(),
+                                    aid,
+                                    Some(resp_id),
+                                    AcpEvent::Usage(usage),
+                                )
                             {
                                 return exit;
                             }
-                            if let Err(exit) = emit(AcpEvent::TurnEnded {
-                                stop_reason: StopReason::from_wire(reason),
-                            }) {
+                            if let Err(exit) = emit(
+                                state,
+                                seq,
+                                EventOrigin::Live,
+                                state.session_id.clone(),
+                                aid,
+                                Some(resp_id),
+                                AcpEvent::TurnEnded {
+                                    stop_reason: StopReason::from_wire(reason),
+                                },
+                            ) {
                                 return exit;
                             }
                         } else {
@@ -1139,13 +1500,29 @@ fn run_connection(
                                 "failed",
                                 "Prime Agent returned no turn status.",
                             ) {
-                                if let Err(exit) = emit(AcpEvent::Tool(orphan.into())) {
+                                if let Err(exit) = emit(
+                                    state,
+                                    seq,
+                                    EventOrigin::Live,
+                                    state.session_id.clone(),
+                                    aid,
+                                    Some(resp_id),
+                                    AcpEvent::Tool(orphan.into()),
+                                ) {
                                     return exit;
                                 }
                             }
-                            if let Err(exit) = emit(AcpEvent::TurnFailed {
-                                message: "Prime Agent returned no turn status.".into(),
-                            }) {
+                            if let Err(exit) = emit(
+                                state,
+                                seq,
+                                EventOrigin::Live,
+                                state.session_id.clone(),
+                                aid,
+                                Some(resp_id),
+                                AcpEvent::TurnFailed {
+                                    message: "Prime Agent returned no turn status.".into(),
+                                },
+                            ) {
                                 return exit;
                             }
                         }
@@ -1174,16 +1551,32 @@ fn run_connection(
                                 );
                             }
                         } else if let Some(msg) = error {
-                            if let Err(exit) = emit(AcpEvent::ConfigError {
-                                config_id,
-                                message: msg.to_owned(),
-                            }) {
+                            if let Err(exit) = emit(
+                                state,
+                                seq,
+                                EventOrigin::Live,
+                                state.session_id.clone(),
+                                None,
+                                Some(resp_id),
+                                AcpEvent::ConfigError {
+                                    config_id,
+                                    message: msg.to_owned(),
+                                },
+                            ) {
                                 return exit;
                             }
                         } else {
                             let opts = ConfigOption::parse_list(&frame["result"]["configOptions"]);
                             record_current_configs(&mut state.current_configs, &opts);
-                            if let Err(exit) = emit(AcpEvent::Config(opts)) {
+                            if let Err(exit) = emit(
+                                state,
+                                seq,
+                                EventOrigin::Live,
+                                state.session_id.clone(),
+                                None,
+                                Some(resp_id),
+                                AcpEvent::Config(opts),
+                            ) {
                                 return exit;
                             }
                         }
@@ -1231,56 +1624,121 @@ fn run_connection(
                     RequestKind::Steer { message_id, text } => {
                         if let Some(msg) = error {
                             if frame["error"]["code"].as_i64() == Some(-32601) {
-                                if let Err(exit) = emit(AcpEvent::SteerPromptRequired {
-                                    message_id,
-                                    text,
-                                }) {
+                                if let Err(exit) = emit(
+                                    state,
+                                    seq,
+                                    EventOrigin::Live,
+                                    state.session_id.clone(),
+                                    active_attempt_id,
+                                    Some(resp_id),
+                                    AcpEvent::SteerPromptRequired { message_id, text },
+                                ) {
                                     return exit;
                                 }
-                            } else if let Err(exit) = emit(AcpEvent::SteerRejected {
-                                message_id,
-                                reason: msg.to_owned(),
-                            }) {
+                            } else if let Err(exit) = emit(
+                                state,
+                                seq,
+                                EventOrigin::Live,
+                                state.session_id.clone(),
+                                active_attempt_id,
+                                Some(resp_id),
+                                AcpEvent::SteerRejected {
+                                    message_id,
+                                    reason: msg.to_owned(),
+                                },
+                            ) {
                                 return exit;
                             }
                         } else if frame["result"]["outcome"].as_str() == Some("promptRequired") {
-                            if let Err(exit) = emit(AcpEvent::SteerPromptRequired {
-                                message_id,
-                                text,
-                            }) {
+                            if let Err(exit) = emit(
+                                state,
+                                seq,
+                                EventOrigin::Live,
+                                state.session_id.clone(),
+                                active_attempt_id,
+                                Some(resp_id),
+                                AcpEvent::SteerPromptRequired { message_id, text },
+                            ) {
                                 return exit;
                             }
-                        } else if let Err(exit) = emit(AcpEvent::SteerAccepted { message_id }) {
+                        } else if let Err(exit) = emit(
+                            state,
+                            seq,
+                            EventOrigin::Live,
+                            state.session_id.clone(),
+                            active_attempt_id,
+                            Some(resp_id),
+                            AcpEvent::SteerAccepted { message_id },
+                        ) {
                             return exit;
                         }
                     }
                     RequestKind::Pause => {
                         if error.is_none()
-                            && let Err(exit) = emit(AcpEvent::Paused)
+                            && let Err(exit) = emit(
+                                state,
+                                seq,
+                                EventOrigin::Live,
+                                state.session_id.clone(),
+                                active_attempt_id,
+                                Some(resp_id),
+                                AcpEvent::Paused,
+                            )
                         {
                             return exit;
                         }
                     }
                     RequestKind::Resume => {
                         if error.is_none()
-                            && let Err(exit) = emit(AcpEvent::Resumed)
+                            && let Err(exit) = emit(
+                                state,
+                                seq,
+                                EventOrigin::Live,
+                                state.session_id.clone(),
+                                active_attempt_id,
+                                Some(resp_id),
+                                AcpEvent::Resumed,
+                            )
                         {
                             return exit;
                         }
                     }
                 }
             }
-            ClientMsg::Cmd(Command::Prompt(content)) => {
+            ClientMsg::Cmd(Command::Prompt {
+                attempt_id,
+                content,
+            }) => {
                 if active_prompt_id.is_none()
                     && state.in_flight_prompt.is_none()
                     && state.queued_prompt.is_none()
                 {
-                    state.queued_prompt = Some(content);
+                    state.queued_prompt = Some((attempt_id, content));
+                } else if let Err(exit) = emit(
+                    state,
+                    seq,
+                    EventOrigin::Live,
+                    state.session_id.clone(),
+                    Some(attempt_id),
+                    None,
+                    AcpEvent::TurnFailed {
+                        message: "Another turn is already active.".into(),
+                    },
+                ) {
+                    return exit;
                 }
             }
             ClientMsg::Cmd(Command::Steer { message_id, text }) => {
                 if !state.caps.steering || active_prompt_id.is_none() {
-                    if let Err(exit) = emit(AcpEvent::SteerPromptRequired { message_id, text }) {
+                    if let Err(exit) = emit(
+                        state,
+                        seq,
+                        EventOrigin::Live,
+                        state.session_id.clone(),
+                        active_attempt_id,
+                        None,
+                        AcpEvent::SteerPromptRequired { message_id, text },
+                    ) {
                         return exit;
                     }
                 } else if session_established
@@ -1303,11 +1761,20 @@ fn run_connection(
                             deadline: Some(Instant::now() + options.request_timeout),
                         },
                     );
-                } else if let Err(exit) = emit(AcpEvent::SteerPromptRequired { message_id, text }) {
+                } else if let Err(exit) = emit(
+                    state,
+                    seq,
+                    EventOrigin::Live,
+                    state.session_id.clone(),
+                    active_attempt_id,
+                    None,
+                    AcpEvent::SteerPromptRequired { message_id, text },
+                ) {
                     return exit;
                 }
             }
             ClientMsg::Cmd(Command::Pause) => {
+                // Only send/report Pause when the engine actually advertises `_session/pause`.
                 if session_established
                     && state.caps.pause
                     && active_prompt_id.is_some()
@@ -1327,23 +1794,6 @@ fn run_connection(
                             deadline: Some(Instant::now() + options.request_timeout),
                         },
                     );
-                } else if let Some(sid) = &state.session_id
-                    && let Some(prompt_id) = active_prompt_id
-                {
-                    // Safe-boundary fallback when engine does not advertise `_session/pause`:
-                    // cancel the active turn while preserving the live session and Python kernel.
-                    if let Err(e) = send(&mut child.input, &wire::session_cancel_notification(sid)) {
-                        return ConnectionExit::Recoverable {
-                            reason: e.to_string(),
-                            stderr_tail: None,
-                        };
-                    }
-                    if let Some(req) = pending.get_mut(&prompt_id) {
-                        req.deadline = Some(Instant::now() + options.cancel_timeout);
-                    }
-                    if let Err(exit) = emit(AcpEvent::Paused) {
-                        return exit;
-                    }
                 }
             }
             ClientMsg::Cmd(Command::Resume) => {
@@ -1365,8 +1815,6 @@ fn run_connection(
                             deadline: Some(Instant::now() + options.request_timeout),
                         },
                     );
-                } else if let Err(exit) = emit(AcpEvent::Resumed) {
-                    return exit;
                 }
             }
             ClientMsg::Cmd(Command::Permission(id, option)) => {
@@ -1452,12 +1900,21 @@ fn run_connection(
                     if let Some(req) = pending.get_mut(&prompt_id) {
                         req.deadline = Some(Instant::now() + options.cancel_timeout);
                     }
-                } else if state.queued_prompt.take().is_some()
-                    || state.in_flight_prompt.take().is_some()
+                } else if let Some((aid, _)) =
+                    state.queued_prompt.take().or_else(|| state.in_flight_prompt.take())
                 {
-                    if let Err(exit) = emit(AcpEvent::TurnEnded {
-                        stop_reason: StopReason::Cancelled,
-                    }) {
+                    state.prompt_accepted_for_attempt = None;
+                    if let Err(exit) = emit(
+                        state,
+                        seq,
+                        EventOrigin::Live,
+                        state.session_id.clone(),
+                        Some(aid),
+                        None,
+                        AcpEvent::TurnEnded {
+                            stop_reason: StopReason::Cancelled,
+                        },
+                    ) {
                         return exit;
                     }
                 }
@@ -1507,7 +1964,7 @@ fn run_connection(
                 }
             }
             if active_prompt_id.is_none()
-                && let Some(content) = state.queued_prompt.take()
+                && let Some((attempt_id, content)) = state.queued_prompt.take()
             {
                 let unsupported = content.iter().find_map(|block| {
                     match block["type"].as_str()? {
@@ -1519,9 +1976,17 @@ fn run_connection(
                     }
                 });
                 if let Some(label) = unsupported {
-                    if let Err(exit) = emit(AcpEvent::TurnFailed {
-                        message: format!("Prime Agent does not support {label}."),
-                    }) {
+                    if let Err(exit) = emit(
+                        state,
+                        seq,
+                        EventOrigin::Live,
+                        Some(sid.clone()),
+                        Some(attempt_id),
+                        None,
+                        AcpEvent::TurnFailed {
+                            message: format!("Prime Agent does not support {label}."),
+                        },
+                    ) {
                         return exit;
                     }
                     continue;
@@ -1531,14 +1996,15 @@ fn run_connection(
                     &mut child.input,
                     &wire::session_prompt_request(prompt_id, &sid, &content),
                 ) {
-                    state.in_flight_prompt = Some(content);
+                    state.in_flight_prompt = Some((attempt_id, content));
                     return ConnectionExit::Recoverable {
                         reason: e.to_string(),
                         stderr_tail: None,
                     };
                 }
-                state.in_flight_prompt = Some(content);
+                state.in_flight_prompt = Some((attempt_id, content));
                 active_prompt_id = Some(prompt_id);
+                active_attempt_id = Some(attempt_id);
                 pending.insert(
                     prompt_id,
                     PendingRequest {
@@ -1546,8 +2012,19 @@ fn run_connection(
                         deadline: None,
                     },
                 );
-                if let Err(exit) = emit(AcpEvent::PromptAccepted) {
-                    return exit;
+                if state.prompt_accepted_for_attempt != Some(attempt_id) {
+                    state.prompt_accepted_for_attempt = Some(attempt_id);
+                    if let Err(exit) = emit(
+                        state,
+                        seq,
+                        EventOrigin::Live,
+                        Some(sid.clone()),
+                        Some(attempt_id),
+                        Some(prompt_id),
+                        AcpEvent::PromptAccepted,
+                    ) {
+                        return exit;
+                    }
                 }
             }
         }

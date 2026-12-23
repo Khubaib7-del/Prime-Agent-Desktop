@@ -106,6 +106,22 @@ impl ToolPatch {
             .as_ref()
             .and_then(|m| m[context_info::NAMESPACE]["diffCount"].as_u64())
     }
+
+    /// Returns `_meta["ai.primeintellect.prime-agent"].attachments` when present on supported
+    /// ACP tool frames. Never synthesises inspection metadata absent from the wire.
+    pub fn attachments_meta(&self) -> Option<&Value> {
+        self.meta
+            .as_ref()
+            .and_then(|m| m[context_info::NAMESPACE].get("attachments"))
+            .filter(|v| !v.is_null())
+    }
+
+    pub fn is_terminal_status(&self) -> bool {
+        matches!(
+            self.status.as_deref(),
+            Some("completed" | "failed" | "error" | "cancelled" | "interrupted")
+        )
+    }
 }
 
 impl From<crate::agent::ToolPatch> for ToolPatch {
@@ -135,6 +151,34 @@ impl From<crate::agent::ToolPatch> for ToolPatch {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EventOrigin {
+    Live,
+    HistoryReplay,
+    Reconnect,
+}
+
+/// Authoritative local ownership envelope stamped at the ACP adapter boundary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EventMeta {
+    pub workspace_key: String,
+    pub local_session_key: String,
+    pub connection_gen: u64,
+    pub seq: u64,
+    pub remote_session_id: Option<String>,
+    pub attempt_id: Option<u64>,
+    pub request_id: Option<u64>,
+    pub origin: EventOrigin,
+}
+
+/// An [`AcpEvent`] bound to its owning workspace, conversation, connection generation,
+/// remote session, attempt, and origin.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AcpEnvelope {
+    pub meta: EventMeta,
+    pub event: AcpEvent,
+}
+
 #[derive(Clone, PartialEq)]
 pub enum AcpEvent {
     Connected {
@@ -145,6 +189,9 @@ pub enum AcpEvent {
         session_id: String,
         config: Vec<ConfigOption>,
         replaying: bool,
+    },
+    ReplayStarted {
+        session_id: String,
     },
     ReplayDone,
     UserChunk {
@@ -220,6 +267,10 @@ impl fmt::Debug for AcpEvent {
                 .field("session_id", session_id)
                 .field("config", config)
                 .field("replaying", replaying)
+                .finish(),
+            Self::ReplayStarted { session_id } => f
+                .debug_struct("ReplayStarted")
+                .field("session_id", session_id)
                 .finish(),
             Self::ReplayDone => f.write_str("ReplayDone"),
             Self::UserChunk { message_id, text } => f
@@ -329,6 +380,53 @@ pub fn coalesce_events(events: impl IntoIterator<Item = AcpEvent>) -> Vec<AcpEve
     out
 }
 
+/// Coalesces consecutive `Text` or `Thought` envelopes only when both `message_id` and all
+/// owning identity fields match, preserving order and advancing `seq` to the latest merged frame.
+pub fn coalesce_envelopes(envelopes: impl IntoIterator<Item = AcpEnvelope>) -> Vec<AcpEnvelope> {
+    let mut out: Vec<AcpEnvelope> = Vec::new();
+    for env in envelopes {
+        let same_owner = out.last().is_some_and(|prev| {
+            prev.meta.workspace_key == env.meta.workspace_key
+                && prev.meta.local_session_key == env.meta.local_session_key
+                && prev.meta.connection_gen == env.meta.connection_gen
+                && prev.meta.remote_session_id == env.meta.remote_session_id
+                && prev.meta.attempt_id == env.meta.attempt_id
+                && prev.meta.origin == env.meta.origin
+        });
+        if same_owner
+            && let Some(prev) = out.last_mut()
+        {
+            match (&mut prev.event, &env.event) {
+                (
+                    AcpEvent::Text {
+                        message_id: prev_id,
+                        text: prev_text,
+                    },
+                    AcpEvent::Text { message_id, text },
+                ) if *prev_id == *message_id => {
+                    prev_text.push_str(text);
+                    prev.meta.seq = env.meta.seq;
+                    continue;
+                }
+                (
+                    AcpEvent::Thought {
+                        message_id: prev_id,
+                        text: prev_text,
+                    },
+                    AcpEvent::Thought { message_id, text },
+                ) if *prev_id == *message_id => {
+                    prev_text.push_str(text);
+                    prev.meta.seq = env.meta.seq;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push(env);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -382,5 +480,38 @@ mod tests {
             !dbg.contains("SECRET_PAYLOAD_SHOULD_NOT_APPEAR"),
             "AcpEvent::Thought Debug leaked payload: {dbg}"
         );
+    }
+
+    #[test]
+    fn coalesce_envelopes_never_merges_across_owner_or_origin() {
+        let make = |conn_gen: u64, seq: u64, attempt: Option<u64>, origin, text: &str| AcpEnvelope {
+            meta: EventMeta {
+                workspace_key: "ws".into(),
+                local_session_key: "k1".into(),
+                connection_gen: conn_gen,
+                seq,
+                remote_session_id: Some("s1".into()),
+                attempt_id: attempt,
+                request_id: Some(1),
+                origin,
+            },
+            event: AcpEvent::Text {
+                message_id: Some("m1".into()),
+                text: text.into(),
+            },
+        };
+        let merged = coalesce_envelopes([
+            make(1, 1, Some(1), EventOrigin::Live, "a"),
+            make(1, 2, Some(1), EventOrigin::Live, "b"),
+            make(1, 3, Some(2), EventOrigin::Live, "c"),
+            make(2, 1, Some(2), EventOrigin::Live, "d"),
+            make(2, 2, Some(2), EventOrigin::HistoryReplay, "e"),
+        ]);
+        assert_eq!(merged.len(), 4);
+        assert!(matches!(&merged[0].event, AcpEvent::Text { text, .. } if text == "ab"));
+        assert_eq!(merged[0].meta.seq, 2);
+        assert!(matches!(&merged[1].event, AcpEvent::Text { text, .. } if text == "c"));
+        assert!(matches!(&merged[2].event, AcpEvent::Text { text, .. } if text == "d"));
+        assert!(matches!(&merged[3].event, AcpEvent::Text { text, .. } if text == "e"));
     }
 }

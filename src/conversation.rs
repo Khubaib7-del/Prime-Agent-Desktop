@@ -3,7 +3,7 @@
 //! prompt response.
 
 use crate::{
-    acp::{AcpEvent, StopReason, ToolContent, ToolPatch},
+    acp::{AcpEvent, RunState, StopReason, ToolContent, ToolLocation, ToolPatch},
     checkpoints::FileChange,
     clock,
     stream::StreamDoc,
@@ -129,6 +129,12 @@ pub struct Tool {
     pub command: Option<String>,
     #[serde(default)]
     pub locations: Vec<String>,
+    /// Structured location metadata including optional line numbers (not serialized in compact history).
+    #[serde(skip)]
+    pub tool_locations: Vec<ToolLocation>,
+    /// Terminal IDs emitted via `ToolContent::Terminal` (not serialized in compact history).
+    #[serde(skip)]
+    pub terminals: Vec<String>,
     /// Python-cell diff count reported via `_meta["ai.primeintellect.prime-agent"].diffCount`.
     #[serde(default)]
     pub diff_count: Option<u64>,
@@ -615,6 +621,15 @@ impl Conversation {
             .position(|step| matches!(step, Step::Tool(tool) if tool.id == id))
     }
 
+    /// Synchronizes cached lifecycle flags on `Conversation` from the single authoritative
+    /// `RunState` owner.
+    pub fn sync_from_run_state(&mut self, run: &RunState) {
+        self.busy = run.is_busy();
+        self.stopping = run.is_stopping();
+        self.connecting = run.is_connecting();
+        self.reconnecting = run.reconnecting_progress();
+    }
+
     pub fn apply(&mut self, event: AcpEvent) {
         match &event {
             AcpEvent::Reconnecting {
@@ -638,6 +653,7 @@ impl Conversation {
                 return;
             }
             AcpEvent::Disconnected { .. } => {
+                self.connecting = false;
                 self.reconnecting = None;
                 self.roster.stop_clocks(clock::now_ms());
             }
@@ -876,6 +892,8 @@ fn apply_tool(steps: &mut Vec<Step>, patch: ToolPatch, now: Option<u64>) {
             target: None,
             command: None,
             locations: Vec::new(),
+            tool_locations: Vec::new(),
+            terminals: Vec::new(),
             diff_count: None,
             diffs: Vec::new(),
             code: None,
@@ -887,6 +905,7 @@ fn apply_tool(steps: &mut Vec<Step>, patch: ToolPatch, now: Option<u64>) {
     let Step::Tool(tool) = &mut steps[index] else {
         return;
     };
+    let was_terminal = !tool.live() && !tool.status.is_empty();
     if let Some(title) = patch.title {
         tool.title = title;
     }
@@ -905,35 +924,60 @@ fn apply_tool(steps: &mut Vec<Step>, patch: ToolPatch, now: Option<u64>) {
         }
     }
     if !patch.locations.is_empty() {
+        for loc in &patch.locations {
+            if !tool.tool_locations.contains(loc) {
+                tool.tool_locations.push(loc.clone());
+            }
+        }
         tool.locations = patch.locations.into_iter().map(|l| l.path).collect();
     }
     if let Some(count) = diff_count {
         tool.diff_count = Some(count);
     }
     for item in patch.content {
-        if let ToolContent::Diff {
-            path,
-            old_text,
-            new_text,
-        } = item
-        {
-            tool.diffs.push((path, old_text, new_text));
+        match item {
+            ToolContent::Diff {
+                path,
+                old_text,
+                new_text,
+            } => {
+                let entry = (path, old_text, new_text);
+                if !tool.diffs.contains(&entry) {
+                    tool.diffs.push(entry);
+                }
+            }
+            ToolContent::Terminal { terminal_id } => {
+                if !tool.terminals.contains(&terminal_id) {
+                    tool.terminals.push(terminal_id);
+                }
+            }
+            ToolContent::Text(_) => {}
         }
     }
     if let Some(status) = patch.status {
-        tool.status = status;
-        if let Some(now) = now
-            && !tool.live()
-            && tool.ended_at.is_none()
-        {
-            tool.ended_at = Some(now);
+        let incoming_live = matches!(status.as_str(), "pending" | "in_progress");
+        // Never allow a late non-terminal update to regress a settled tool back to live.
+        if !(was_terminal && incoming_live) {
+            tool.status = status;
+            if let Some(now) = now
+                && !tool.live()
+                && tool.ended_at.is_none()
+            {
+                tool.ended_at = Some(now);
+            }
         }
     }
     if !patch.output.is_empty() {
-        if !tool.output.is_empty() {
-            tool.output.push('\n');
+        let dup = tool.output == patch.output
+            || (tool.output.ends_with(&patch.output)
+                && (tool.output.len() == patch.output.len()
+                    || tool.output.as_bytes()[tool.output.len() - patch.output.len() - 1] == b'\n'));
+        if !dup {
+            if !tool.output.is_empty() {
+                tool.output.push('\n');
+            }
+            tool.output.push_str(&patch.output);
         }
-        tool.output.push_str(&patch.output);
     }
     if let Some(raw_out) = &patch.raw_output {
         if let Some(err) = raw_out["stderr"]
@@ -941,10 +985,16 @@ fn apply_tool(steps: &mut Vec<Step>, patch: ToolPatch, now: Option<u64>) {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            if !tool.stderr.is_empty() {
-                tool.stderr.push('\n');
+            let dup = tool.stderr == err
+                || (tool.stderr.ends_with(err)
+                    && (tool.stderr.len() == err.len()
+                        || tool.stderr.as_bytes()[tool.stderr.len() - err.len() - 1] == b'\n'));
+            if !dup {
+                if !tool.stderr.is_empty() {
+                    tool.stderr.push('\n');
+                }
+                tool.stderr.push_str(err);
             }
-            tool.stderr.push_str(err);
         }
         if let Some(code) = ["exitCode", "exit_code", "code"]
             .iter()
@@ -1527,5 +1577,68 @@ mod tests {
                 "malformed/structured opaque payload leaked: {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn tool_updates_are_idempotent_and_never_regress_terminal_status() {
+        let mut conv = Conversation::default();
+        conv.submit("Inspect file".into(), Vec::new(), false);
+        let diff = ToolContent::Diff {
+            path: "src/main.rs".into(),
+            old_text: Some("a".into()),
+            new_text: "b".into(),
+        };
+        conv.apply(AcpEvent::Tool(ToolPatch {
+            id: "call-1".into(),
+            title: Some("Edit main".into()),
+            kind: Some("edit".into()),
+            status: Some("in_progress".into()),
+            locations: vec![crate::acp::ToolLocation {
+                path: "src/main.rs".into(),
+                line: Some(10),
+            }],
+            content: vec![diff.clone(), ToolContent::Terminal { terminal_id: "term-1".into() }],
+            output: "line 1".into(),
+            ..ToolPatch::default()
+        }));
+        conv.apply(AcpEvent::Tool(ToolPatch {
+            id: "call-1".into(),
+            status: Some("completed".into()),
+            content: vec![diff.clone(), ToolContent::Terminal { terminal_id: "term-1".into() }],
+            output: "line 1".into(),
+            ..ToolPatch::default()
+        }));
+        // Late non-terminal update must not flip completed -> in_progress or duplicate diffs/output.
+        conv.apply(AcpEvent::Tool(ToolPatch {
+            id: "call-1".into(),
+            status: Some("in_progress".into()),
+            content: vec![diff, ToolContent::Terminal { terminal_id: "term-1".into() }],
+            output: "line 1".into(),
+            ..ToolPatch::default()
+        }));
+        let Step::Tool(tool) = &conv.turns[0].steps[0] else {
+            panic!("expected tool step");
+        };
+        assert_eq!(tool.status, "completed");
+        assert_eq!(tool.diffs.len(), 1);
+        assert_eq!(tool.terminals, vec!["term-1"]);
+        assert_eq!(tool.output, "line 1");
+        assert_eq!(tool.tool_locations.len(), 1);
+        assert_eq!(tool.tool_locations[0].line, Some(10));
+    }
+
+    #[test]
+    fn disconnect_before_first_turn_clears_connecting_and_reconnecting() {
+        let mut conv = Conversation {
+            connecting: true,
+            reconnecting: Some((2, 5)),
+            ..Conversation::default()
+        };
+        conv.apply(AcpEvent::Disconnected {
+            message: "offline".into(),
+            stderr_tail: None,
+        });
+        assert!(!conv.connecting);
+        assert_eq!(conv.reconnecting, None);
     }
 }

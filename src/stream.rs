@@ -14,12 +14,17 @@ use std::ops::Range;
 
 use prime_ui_core::chat::markdown::{Block, Inline, parse};
 
-use crate::acp::{AcpEvent, coalesce_events};
+use crate::acp::{AcpEnvelope, AcpEvent, coalesce_envelopes as core_coalesce_envelopes, coalesce_events};
 
 /// Merges consecutive `Text` chunks and consecutive `Thought` chunks, keeping every other event
 /// and the order of all of them.
 pub fn coalesce(events: impl IntoIterator<Item = AcpEvent>) -> Vec<AcpEvent> {
     coalesce_events(events)
+}
+
+/// Merges consecutive owned envelopes only when identity and origin match.
+pub fn coalesce_envelopes(events: impl IntoIterator<Item = AcpEnvelope>) -> Vec<AcpEnvelope> {
+    core_coalesce_envelopes(events)
 }
 
 /// An answer's markdown, parsed as it streams.
