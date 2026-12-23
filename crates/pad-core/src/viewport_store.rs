@@ -360,13 +360,29 @@ impl ViewportStore {
     }
 
     /// Removes the persisted slot for `(workspace, session_key)` when a conversation is deleted.
+    /// Acquires the slot lock and retries transient Windows sharing violations.
     pub fn delete_slot(&self, workspace: &Path, session_key: &str) -> io::Result<()> {
+        let _lock = match self.acquire_lock(workspace, session_key) {
+            Ok(lock) => Some(lock),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(err) => return Err(err),
+        };
         let path = self.slot_path(workspace, session_key);
-        match fs::remove_file(&path) {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(err),
+        for attempt in 0..RENAME_MAX_ATTEMPTS {
+            match fs::remove_file(&path) {
+                Ok(()) => return Ok(()),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(err)
+                    if cfg!(windows)
+                        && err.kind() == io::ErrorKind::PermissionDenied
+                        && attempt + 1 < RENAME_MAX_ATTEMPTS =>
+                {
+                    thread::sleep(LOCK_RETRY_SLEEP);
+                }
+                Err(err) => return Err(err),
+            }
         }
+        Ok(())
     }
 }
 

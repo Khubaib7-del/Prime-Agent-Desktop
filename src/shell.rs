@@ -73,7 +73,7 @@ use crate::{
     project::{self, ProjectPreset, ProjectStore},
     providers::{self, ProvidersFile},
     secret,
-    session::History,
+    session::{History, RetireOutcome},
     session_link::{self, SessionLink, SessionLinkKind},
     session_merge::{EngineSessionEntry, LocalSessionEntry, SessionOrigin, merge_sessions},
     settings::{self, Page, SettingsEvent, SettingsView},
@@ -640,6 +640,11 @@ struct Session {
     last_layout_size: Rc<Cell<(f32, f32)>>,
     /// Guard preventing duplicate deferred post-layout reconciliations in the same frame.
     layout_reconcile_pending: Rc<Cell<bool>>,
+    /// True when this session's local history JSON is known to exist on disk.
+    persisted_on_disk: bool,
+    /// Armed only after an explicit persistence-reason removal (unpin, unarchive, clear title)
+    /// drops `should_persist` from true to false for a persisted empty session.
+    pending_retirement: bool,
     /// Deleted from the sidebar: hidden, never saved again.
     deleted: bool,
 }
@@ -941,6 +946,7 @@ impl Session {
             initial_expansion.expanded_code_blocks.into_iter().collect();
         let plan_collapsed = initial_expansion.plan_collapsed;
         let plan_minimized = initial_expansion.plan_minimized;
+        let persisted_on_disk = history.loaded_from_disk;
         let run_state = RunState::new(
             canonical_workspace_key(&history.workspace),
             history.key.clone(),
@@ -1034,6 +1040,8 @@ impl Session {
             viewport_flush_gen: 0,
             last_layout_size: Rc::new(Cell::new((0., 0.))),
             layout_reconcile_pending: Rc::new(Cell::new(false)),
+            persisted_on_disk,
+            pending_retirement: false,
             deleted: false,
         }
     }
@@ -5526,17 +5534,26 @@ impl Shell {
         }
     }
 
-    /// Writes a session when it holds turns, a non-empty draft, or user metadata (name/pin/archive).
-    /// Untouched empty 0-turn shells are never persisted.
+    /// Writes a session when it holds turns or meaningful metadata (name/pin/archive/plan/link).
+    /// When an explicit metadata removal drops `should_persist` to false on a persisted empty
+    /// session, safely retires the stale record under lock while protecting recoverable drafts.
     fn save_session(&mut self, index: usize, cx: &App) {
-        let draft = self.sessions[index].draft_input.read(cx).text().to_owned();
+        let (draft, draft_sel, draft_rev) = {
+            let read = self.sessions[index].draft_input.read(cx);
+            let (sel, rev) = read.selection();
+            (read.text().to_owned(), sel, rev)
+        };
         let mut sync_prefs = false;
         let session = &mut self.sessions[index];
         session.history.draft = draft.clone();
-        if session.replay.is_none()
-            && !session.deleted
-            && session.history.should_persist(&session.conversation.turns, &draft)
+        if session.replay.is_some() || session.deleted {
+            return;
+        }
+        if session
+            .history
+            .should_persist(&session.conversation.turns, &draft)
         {
+            session.pending_retirement = false;
             let key = session.history.key.clone();
             let archived = session.history.meta.archived;
             match session.history.save(
@@ -5546,7 +5563,12 @@ impl Shell {
                 &draft,
             ) {
                 Ok(()) => {
-                    if self.storage_error.as_deref().is_some_and(|e| e.starts_with("History · ")) {
+                    session.persisted_on_disk = true;
+                    if self
+                        .storage_error
+                        .as_deref()
+                        .is_some_and(|e| e.starts_with("History · "))
+                    {
                         self.storage_error = None;
                     }
                     if index == self.active
@@ -5556,6 +5578,121 @@ impl Shell {
                     {
                         sync_prefs = true;
                     }
+                }
+                Err(error) => {
+                    self.storage_error = Some(format!("History · {error}"));
+                }
+            }
+        } else if session.pending_retirement && session.persisted_on_disk {
+            // Guard against incomplete loads, replay, busy turns, or engine-only shells.
+            if session.replaying
+                || session.run_state.is_busy()
+                || session.conversation.busy
+                || session.pending_send_draft.is_some()
+                || session.origin == SessionOrigin::Engine
+                || (session.history.resume.is_some()
+                    && matches!(
+                        session.connection,
+                        Connection::Connecting | Connection::Reconnecting { .. }
+                    ))
+            {
+                return;
+            }
+            let ws = session.history.workspace.clone();
+            let key = session.history.key.clone();
+            // Protect recoverable drafts before retiring the session JSON so no draft is deleted
+            // or stranded in an unreachable `Conversation(key)` slot.
+            let conv_target = DraftTarget::Conversation(key.clone());
+            if session.draft_target == conv_target {
+                let disk_conv_draft = self
+                    .draft_store
+                    .load(&ws, &conv_target)
+                    .ok()
+                    .flatten()
+                    .filter(|r| !r.text.is_empty());
+                let recoverable = if !draft.is_empty() {
+                    Some((draft.clone(), draft_sel, draft_rev))
+                } else {
+                    disk_conv_draft.map(|rec| {
+                        let (sel, rev) = rec.normalized_selection();
+                        (rec.text, sel, rev)
+                    })
+                };
+                if let Some((text, sel, rev)) = recoverable {
+                    let existing_new = self
+                        .draft_store
+                        .load(&ws, &DraftTarget::NewChat)
+                        .ok()
+                        .flatten();
+                    let new_is_empty = existing_new
+                        .as_ref()
+                        .is_none_or(|r| r.text.is_empty());
+                    if new_is_empty {
+                        let base = existing_new.map_or(0, |r| r.revision);
+                        match self.draft_store.save(
+                            &ws,
+                            &DraftTarget::NewChat,
+                            &text,
+                            sel.clone(),
+                            rev,
+                            base,
+                            &self.window_writer_id,
+                        ) {
+                            Ok(SaveOutcome::Saved { revision }) => {
+                                session.draft_target = DraftTarget::NewChat;
+                                session.draft_base_revision = revision;
+                                session.draft_last_saved = (text, sel, rev);
+                                session.draft_dirty = false;
+                            }
+                            Ok(SaveOutcome::RejectedStale { .. }) | Ok(SaveOutcome::Cleared { .. }) => {
+                                // Concurrent edit to NewChat: never clobber either draft or retire.
+                                return;
+                            }
+                            Err(error) => {
+                                self.storage_error = Some(format!("Draft · {error}"));
+                                return;
+                            }
+                        }
+                    } else {
+                        // A different non-empty NewChat draft already exists: preserve both slots.
+                        return;
+                    }
+                } else {
+                    // No recoverable draft in Conversation(key): switch target cleanly to NewChat
+                    // without writing or clobbering any existing NewChat draft on disk.
+                    let new_base = self
+                        .draft_store
+                        .load(&ws, &DraftTarget::NewChat)
+                        .ok()
+                        .flatten()
+                        .map_or(0, |r| r.revision);
+                    session.draft_target = DraftTarget::NewChat;
+                    session.draft_base_revision = new_base;
+                    session.draft_last_saved = (String::new(), 0..0, false);
+                    session.draft_dirty = false;
+                }
+            }
+            match session.history.retire_if_stale() {
+                Ok(RetireOutcome::Retired | RetireOutcome::AlreadyAbsent) => {
+                    session.persisted_on_disk = false;
+                    session.pending_retirement = false;
+                    if self
+                        .storage_error
+                        .as_deref()
+                        .is_some_and(|e| e.starts_with("History · "))
+                    {
+                        self.storage_error = None;
+                    }
+                    let _ = self.viewport_store.delete_slot(&ws, &key);
+                    session.viewport_base_revision = 0;
+                    if index == self.active
+                        || self.prefs.last_active_session.as_deref() == Some(key.as_str())
+                    {
+                        sync_prefs = true;
+                    }
+                }
+                Ok(RetireOutcome::SkippedNewerOnDisk) => {
+                    session.pending_retirement = false;
                 }
                 Err(error) => {
                     self.storage_error = Some(format!("History · {error}"));
@@ -6065,9 +6202,20 @@ impl Shell {
         }
     }
 
-    /// Changes a thread's sidebar marks and saves them with its history.
+    /// Changes a thread's sidebar marks and saves (or safely retires) its history.
     fn update_meta(&mut self, index: usize, cx: &App, change: impl FnOnce(&mut threads::Meta)) {
+        let was_persisting = self.sessions[index]
+            .history
+            .should_persist(&self.sessions[index].conversation.turns, "");
         change(&mut self.sessions[index].history.meta);
+        let now_persisting = self.sessions[index]
+            .history
+            .should_persist(&self.sessions[index].conversation.turns, "");
+        if was_persisting && !now_persisting && self.sessions[index].persisted_on_disk {
+            self.sessions[index].pending_retirement = true;
+        } else if now_persisting {
+            self.sessions[index].pending_retirement = false;
+        }
         self.save_session(index, cx);
     }
 
@@ -6093,6 +6241,14 @@ impl Shell {
             // Leaving the shown title as it was keeps following the first prompt.
             let unchanged = session.history.meta.title.is_none() && text.trim() == session.title();
             if !unchanged && session.history.meta.rename(&text) {
+                let now_persisting = session
+                    .history
+                    .should_persist(&session.conversation.turns, "");
+                if !now_persisting && session.persisted_on_disk {
+                    session.pending_retirement = true;
+                } else if now_persisting {
+                    session.pending_retirement = false;
+                }
                 self.save_session(index, cx);
             }
         }
@@ -15549,7 +15705,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pad-d02-corrupt-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let h_ok = saved_turn_history(workspace.clone(), "sess-healthy", "Healthy");
+        let mut h_ok = saved_turn_history(workspace.clone(), "sess-healthy", "Healthy");
         h_ok.save_to(&dir, &h_ok.turns, &h_ok.pickers, &h_ok.ledger, "")
             .unwrap();
         std::fs::write(dir.join("0000-broken.json"), b"{corrupt").unwrap();

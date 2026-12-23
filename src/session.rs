@@ -1,12 +1,14 @@
 use std::{
     env,
-    fs::{self, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use pad_core::draft_store::canonical_workspace_key;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -20,6 +22,109 @@ use crate::{
 };
 
 static NEXT_SEQ: AtomicU64 = AtomicU64::new(0);
+const LOCK_MAX_ATTEMPTS: usize = 100;
+const LOCK_RETRY_SLEEP: Duration = Duration::from_millis(5);
+const LOCK_STALE_AGE: Duration = Duration::from_secs(5);
+const FS_RETRY_MAX_ATTEMPTS: usize = 20;
+const FS_RETRY_SLEEP: Duration = Duration::from_millis(10);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetireOutcome {
+    Retired,
+    AlreadyAbsent,
+    SkippedNewerOnDisk,
+}
+
+fn fingerprint_bytes(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+struct HistoryLock {
+    path: PathBuf,
+}
+
+impl Drop for HistoryLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn acquire_lock(dir: &Path, key: &str) -> io::Result<HistoryLock> {
+    fs::create_dir_all(dir)?;
+    let path = dir.join(format!("{key}.lock"));
+    for attempt in 0..LOCK_MAX_ATTEMPTS {
+        match OpenOptions::new().create_new(true).write(true).open(&path) {
+            Ok(mut file) => {
+                let _ = write!(file, "{}", std::process::id());
+                return Ok(HistoryLock { path });
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                if let Ok(meta) = fs::metadata(&path)
+                    && let Ok(modified) = meta.modified()
+                    && modified.elapsed().unwrap_or_default() > LOCK_STALE_AGE
+                {
+                    let _ = fs::remove_file(&path);
+                    continue;
+                }
+                if attempt + 1 < LOCK_MAX_ATTEMPTS {
+                    thread::sleep(LOCK_RETRY_SLEEP);
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "timed out acquiring session history lock",
+    ))
+}
+
+fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
+    for attempt in 0..FS_RETRY_MAX_ATTEMPTS {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(err)
+                if cfg!(windows)
+                    && matches!(
+                        err.kind(),
+                        io::ErrorKind::PermissionDenied | io::ErrorKind::AlreadyExists
+                    )
+                    && attempt + 1 < FS_RETRY_MAX_ATTEMPTS =>
+            {
+                let _ = File::open(to);
+                thread::sleep(FS_RETRY_SLEEP);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    fs::rename(from, to)
+}
+
+fn remove_with_retry(path: &Path) -> io::Result<()> {
+    for attempt in 0..FS_RETRY_MAX_ATTEMPTS {
+        match fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err)
+                if cfg!(windows)
+                    && err.kind() == io::ErrorKind::PermissionDenied
+                    && attempt + 1 < FS_RETRY_MAX_ATTEMPTS =>
+            {
+                thread::sleep(FS_RETRY_SLEEP);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    match fs::remove_file(path) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
+        _ => Ok(()),
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 pub struct History {
@@ -27,6 +132,15 @@ pub struct History {
     pub workspace: PathBuf,
     pub resume: Option<String>,
     pub turns: Vec<Turn>,
+    /// Monotonic local revision incremented on every save for cross-window CAS retirement.
+    #[serde(default)]
+    pub revision: u64,
+    /// True when this record is known to have been loaded from or saved to disk (not serialized).
+    #[serde(skip)]
+    pub loaded_from_disk: bool,
+    /// FNV-1a fingerprint of the raw JSON bytes last loaded or written (not serialized).
+    #[serde(skip)]
+    pub disk_fingerprint: Option<u64>,
     /// The right pane's tabs for this session (files from before tabs get the default).
     #[serde(default)]
     pub pane: PaneTabs,
@@ -68,6 +182,9 @@ impl History {
             workspace,
             resume: None,
             turns: Vec::new(),
+            revision: 0,
+            loaded_from_disk: false,
+            disk_fingerprint: None,
             pane: PaneTabs::default(),
             meta: Meta::default(),
             pickers: Pickers::default(),
@@ -129,6 +246,8 @@ impl History {
                         .unwrap_or_default()
                         .to_string_lossy()
                         .into_owned();
+                    history.loaded_from_disk = true;
+                    history.disk_fingerprint = Some(fingerprint_bytes(&bytes));
                     sessions.push(history);
                 }
                 Err(error) => skipped.push(format!("{name}: {error}")),
@@ -137,12 +256,12 @@ impl History {
         Ok((sessions, skipped))
     }
 
-    pub fn save(&self, turns: &[Turn], pickers: &Pickers, ledger: &Ledger, draft: &str) -> io::Result<()> {
+    pub fn save(&mut self, turns: &[Turn], pickers: &Pickers, ledger: &Ledger, draft: &str) -> io::Result<()> {
         self.save_to(&directory()?, turns, pickers, ledger, draft)
     }
 
     pub fn save_to(
-        &self,
+        &mut self,
         dir: &Path,
         turns: &[Turn],
         pickers: &Pickers,
@@ -155,6 +274,7 @@ impl History {
             workspace: &'a PathBuf,
             resume: &'a Option<String>,
             turns: &'a [Turn],
+            revision: u64,
             pane: &'a PaneTabs,
             meta: &'a Meta,
             pickers: &'a Pickers,
@@ -165,8 +285,14 @@ impl History {
             project_id: &'a Option<String>,
             link: &'a Option<SessionLink>,
         }
-        fs::create_dir_all(dir)?;
+        let _lock = acquire_lock(dir, &self.key)?;
         let target = dir.join(format!("{}.json", self.key));
+        let disk_rev = match fs::read(&target) {
+            Ok(bytes) => serde_json::from_slice::<Self>(&bytes).map_or(0, |h| h.revision),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => 0,
+            Err(_) => 0,
+        };
+        let next_rev = self.revision.max(disk_rev).saturating_add(1);
         let seq = NEXT_SEQ.fetch_add(1, Ordering::Relaxed);
         let temporary = dir.join(format!("{}.{}.{seq}.tmp", self.key, std::process::id()));
         let data = serde_json::to_vec(&Stored {
@@ -174,6 +300,7 @@ impl History {
             workspace: &self.workspace,
             resume: &self.resume,
             turns,
+            revision: next_rev,
             pane: &self.pane,
             meta: &self.meta,
             pickers,
@@ -192,22 +319,69 @@ impl History {
             file.write_all(&data)?;
             file.sync_all()?;
             drop(file);
-            fs::rename(&temporary, &target)
+            rename_with_retry(&temporary, &target)
         })();
         if res.is_err() {
             let _ = fs::remove_file(&temporary);
+        } else {
+            self.revision = next_rev;
+            self.loaded_from_disk = true;
+            self.disk_fingerprint = Some(fingerprint_bytes(&data));
         }
         res
+    }
+
+    /// Safely removes a stale empty session file under lock after verifying the on-disk record
+    /// has not been concurrently updated with a newer revision, different bytes, turns, plan,
+    /// link, or another workspace's data.
+    pub fn retire_if_stale(&mut self) -> io::Result<RetireOutcome> {
+        self.retire_if_stale_in(&directory()?)
+    }
+
+    pub fn retire_if_stale_in(&mut self, dir: &Path) -> io::Result<RetireOutcome> {
+        let _lock = acquire_lock(dir, &self.key)?;
+        let target = dir.join(format!("{}.json", self.key));
+        let bytes = match fs::read(&target) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                self.loaded_from_disk = false;
+                self.disk_fingerprint = None;
+                return Ok(RetireOutcome::AlreadyAbsent);
+            }
+            Err(err) => return Err(err),
+        };
+        let on_disk: Self = serde_json::from_slice(&bytes)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        if canonical_workspace_key(&on_disk.workspace) != canonical_workspace_key(&self.workspace) {
+            return Ok(RetireOutcome::SkippedNewerOnDisk);
+        }
+        if on_disk.revision > self.revision {
+            return Ok(RetireOutcome::SkippedNewerOnDisk);
+        }
+        if let Some(expected_fp) = self.disk_fingerprint
+            && fingerprint_bytes(&bytes) != expected_fp
+        {
+            return Ok(RetireOutcome::SkippedNewerOnDisk);
+        }
+        if !on_disk.turns.is_empty() || on_disk.plan.is_some() || on_disk.link.is_some() {
+            return Ok(RetireOutcome::SkippedNewerOnDisk);
+        }
+        remove_with_retry(&target)?;
+        self.loaded_from_disk = false;
+        self.disk_fingerprint = None;
+        Ok(RetireOutcome::Retired)
     }
 }
 
 impl History {
     /// Deletes this session's history file (nothing to do when it was never saved).
-    pub fn delete(&self) -> io::Result<()> {
-        match fs::remove_file(directory()?.join(format!("{}.json", self.key))) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-            _ => Ok(()),
-        }
+    pub fn delete(&mut self) -> io::Result<()> {
+        let dir = directory()?;
+        let _lock = acquire_lock(&dir, &self.key)?;
+        remove_with_retry(&dir.join(format!("{}.json", self.key)))?;
+        self.loaded_from_disk = false;
+        self.disk_fingerprint = None;
+        Ok(())
     }
 }
 
@@ -286,6 +460,157 @@ mod tests {
         .unwrap();
         let (loaded2, _) = History::read_all_from(&dir).unwrap();
         assert_eq!(loaded2.len(), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pin_empty_restart_unpin_restart_twice_retires_stale_file() {
+        let dir = scratch("unpin_cycle");
+        let ws = PathBuf::from(r"D:\repo");
+        let mut h = History::new(ws.clone());
+        h.meta.toggle_pin();
+        assert!(h.should_persist(&[], ""));
+        h.save_to(&dir, &[], &Pickers::default(), &Ledger::default(), "")
+            .unwrap();
+        assert!(h.loaded_from_disk);
+        let key = h.key.clone();
+
+        // Restart #1: reloads pinned empty session.
+        let (mut loaded1, _) = History::read_all_from(&dir).unwrap();
+        assert_eq!(loaded1.len(), 1);
+        assert_eq!(loaded1[0].key, key);
+        assert!(loaded1[0].meta.pinned);
+        assert!(loaded1[0].loaded_from_disk);
+
+        // Unpin removes the last persistence reason -> retire stale file safely.
+        loaded1[0].meta.toggle_pin();
+        assert!(!loaded1[0].should_persist(&[], ""));
+        assert_eq!(loaded1[0].retire_if_stale_in(&dir).unwrap(), RetireOutcome::Retired);
+        assert!(!loaded1[0].loaded_from_disk);
+        assert!(!dir.join(format!("{key}.json")).exists());
+
+        // Restart #2 and #3: session stays gone with zero ghost files.
+        let (loaded2, skipped2) = History::read_all_from(&dir).unwrap();
+        assert!(loaded2.is_empty());
+        assert!(skipped2.is_empty());
+        let (loaded3, skipped3) = History::read_all_from(&dir).unwrap();
+        assert!(loaded3.is_empty());
+        assert!(skipped3.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retire_rejects_concurrent_newer_write_and_protects_meaningful_data() {
+        let dir = scratch("retire_cas");
+        let ws = PathBuf::from(r"D:\repo");
+        let mut win_a = History::new(ws.clone());
+        win_a.meta.toggle_pin();
+        win_a
+            .save_to(&dir, &[], &Pickers::default(), &Ledger::default(), "")
+            .unwrap();
+        let (mut loaded, _) = History::read_all_from(&dir).unwrap();
+        let mut win_b = History::read_all_from(&dir).unwrap().0.pop().unwrap();
+        win_a = loaded.pop().unwrap();
+
+        // Window B adds a title and saves a newer revision.
+        win_b.meta.rename("Kept by Window B");
+        win_b
+            .save_to(&dir, &[], &Pickers::default(), &Ledger::default(), "")
+            .unwrap();
+
+        // Window A unpins its stale snapshot; retirement MUST refuse to delete Window B's write.
+        win_a.meta.toggle_pin();
+        assert_eq!(
+            win_a.retire_if_stale_in(&dir).unwrap(),
+            RetireOutcome::SkippedNewerOnDisk
+        );
+        let (after, _) = History::read_all_from(&dir).unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].meta.title.as_deref(), Some("Kept by Window B"));
+
+        // Different workspace guard.
+        let mut wrong_ws = after[0].clone_meta_stub_for_test(PathBuf::from(r"D:\other-repo"));
+        assert_eq!(
+            wrong_ws.retire_if_stale_in(&dir).unwrap(),
+            RetireOutcome::SkippedNewerOnDisk
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    impl History {
+        fn clone_meta_stub_for_test(&self, workspace: PathBuf) -> Self {
+            Self {
+                key: self.key.clone(),
+                workspace,
+                resume: self.resume.clone(),
+                turns: Vec::new(),
+                revision: self.revision,
+                loaded_from_disk: self.loaded_from_disk,
+                disk_fingerprint: self.disk_fingerprint,
+                pane: PaneTabs::default(),
+                meta: self.meta.clone(),
+                pickers: Pickers::default(),
+                ledger: Ledger::default(),
+                draft: String::new(),
+                permission_mode: None,
+                plan: None,
+                project_id: None,
+                link: None,
+            }
+        }
+    }
+
+    #[test]
+    fn retire_preserves_corrupt_file_and_reports_error() {
+        let dir = scratch("retire_corrupt");
+        let mut h = History::new(PathBuf::from(r"D:\repo"));
+        h.loaded_from_disk = true;
+        let path = dir.join(format!("{}.json", h.key));
+        fs::write(&path, b"{broken json").unwrap();
+        assert!(h.retire_if_stale_in(&dir).is_err());
+        assert!(path.exists(), "corrupt file must not be deleted by stale retirement");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retire_never_deletes_history_with_turns_plan_or_link() {
+        let dir = scratch("retire_meaningful");
+        let ws = PathBuf::from(r"D:\repo");
+        let mut with_plan = History::new(ws.clone());
+        with_plan.plan = Some(PlanState {
+            title: Some("Task".into()),
+            steps: Vec::new(),
+        });
+        with_plan
+            .save_to(&dir, &[], &Pickers::default(), &Ledger::default(), "")
+            .unwrap();
+        assert_eq!(
+            with_plan.retire_if_stale_in(&dir).unwrap(),
+            RetireOutcome::SkippedNewerOnDisk
+        );
+        assert!(dir.join(format!("{}.json", with_plan.key)).exists());
+
+        let mut with_link = History::new(ws);
+        with_link.link = Some(SessionLink {
+            parent_key: "p".into(),
+            parent_session_id: None,
+            root_key: "r".into(),
+            kind: crate::session_link::SessionLinkKind::Handoff,
+            parent_title: Some("Parent".into()),
+            source_turn_id: None,
+            source_git_sha: None,
+            phase_label: None,
+            created_at_ms: 1,
+        });
+        with_link
+            .save_to(&dir, &[], &Pickers::default(), &Ledger::default(), "")
+            .unwrap();
+        assert_eq!(
+            with_link.retire_if_stale_in(&dir).unwrap(),
+            RetireOutcome::SkippedNewerOnDisk
+        );
+        assert!(dir.join(format!("{}.json", with_link.key)).exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }
