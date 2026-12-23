@@ -8,10 +8,16 @@ About (`SettingsView::updates_row`).
 1. **Check**: 5 s after start-up, then every 6 h, while `checkUpdates` (app.json, default `true`)
    is on; or Settings' **Check for updates**. `GET
    https://api.github.com/repos/Khubaib7-del/Prime-Agent-Desktop/releases/latest` through the
-   system `curl` (no token). The tag is compared with `CARGO_PKG_VERSION` as semver
-   (`v1.10.0 > v1.9.0`; a pre-release is older than its release). Drafts, pre-releases and
-   releases without `PrimeAgentDesktop-Setup-x64.exe` are ignored. A failed check is silent: no
-   pill; Settings shows the reason.
+   system `curl` (no token) over HTTPS only, using conditional `If-None-Match` requests backed by
+   a validated atomic cache at `%LOCALAPPDATA%\Prime Agent Desktop\update-cache.json` (schema v1).
+   The tag is compared with `CARGO_PKG_VERSION` as semver (`v1.10.0 > v1.9.0`; a pre-release is
+   older than its release). Drafts, pre-releases, releases without `PrimeAgentDesktop-Setup-x64.exe`,
+   and assets outside allowlisted HTTPS GitHub hosts are rejected. HTTP `403` responses are
+   classified from sanitized response headers and body evidence: quota/abuse evidence is reported
+   as rate limiting with bounded backoff (`Retry-After` / `X-RateLimit-Reset`, clamped to
+   60 s–60 min), while plain `403`/`401` responses are reported as access denied. Raw `curl`
+   stderr is never shown in Settings. A failed check is silent: no pill; Settings shows the
+   sanitized reason.
 2. **Update** (pill): curl downloads the installer to
    `%TEMP%\PrimeAgentDesktop-update\<tag>\PrimeAgentDesktop-Setup-x64.exe.part`. The pill's
    percentage and bar are the bytes on disk against the asset's `size` from the API (no size:
