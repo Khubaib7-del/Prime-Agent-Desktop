@@ -15577,6 +15577,8 @@ mod tests {
                 target: None,
                 command: None,
                 locations: Vec::new(),
+                tool_locations: Vec::new(),
+                terminals: Vec::new(),
                 code: None,
                 diff_count: None,
                 diffs: Vec::new(),
@@ -15935,7 +15937,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut h_ok = saved_turn_history(workspace.clone(), "sess-healthy", "Healthy");
-        h_ok.save_to(&dir, &h_ok.turns, &h_ok.pickers, &h_ok.ledger, "")
+        let turns = std::mem::take(&mut h_ok.turns);
+        let pickers = h_ok.pickers.clone();
+        let ledger = h_ok.ledger.clone();
+        h_ok.save_to(&dir, &turns, &pickers, &ledger, "")
             .unwrap();
         std::fs::write(dir.join("0000-broken.json"), b"{corrupt").unwrap();
         let (loaded, skipped) = History::read_all_from(&dir).unwrap();
